@@ -10,6 +10,18 @@ import { readConfig } from "../utils/config.ts";
 
 /** 默认预警冷却时间（分钟） */
 export const DEFAULT_ALERT_COOLDOWN_MINUTES = 15;
+export const GLOBAL_STATE_TODAY_ALERTS_KEY = "marketlens.todayAlerts.v1";
+const MAX_TODAY_ALERT_HISTORY = 100;
+
+export interface AlertHistoryEntry {
+  timestamp: number;
+  symbol: string;
+  name: string;
+  type: AlertTriggerEvent["type"];
+  currentValue: number;
+  thresholdValue: number;
+  currency?: string | undefined;
+}
 
 function readConfigFallback(): Partial<MarketLensConfig> {
   try {
@@ -19,6 +31,7 @@ function readConfigFallback(): Partial<MarketLensConfig> {
       alerts: {},
       alertNotificationMode: "notification",
       alertCooldownMinutes: DEFAULT_ALERT_COOLDOWN_MINUTES,
+      autoVolatilityAlert: true,
     };
   }
 }
@@ -42,9 +55,79 @@ export class AlertManager {
   private readonly limitUpState = new Map<string, string>();
   // 构造参数可缺省（无状态栏场景），存入的真是 `undefined` 而非「键不存在」
   private readonly statusBar: StatusBar | undefined;
+  private readonly globalState: vscode.Memento | undefined;
+  private todayAlertDate = "";
+  private todayAlertHistory: AlertHistoryEntry[] = [];
 
-  constructor(statusBar?: StatusBar) {
+  constructor(statusBar?: StatusBar, globalState?: vscode.Memento) {
     this.statusBar = statusBar;
+    this.globalState = globalState;
+    this.restoreTodayHistory();
+  }
+
+  private getShanghaiDateStr(ts: number = Date.now()): string {
+    return new Intl.DateTimeFormat("en-CA", {
+      timeZone: "Asia/Shanghai",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+    }).format(ts);
+  }
+
+  private restoreTodayHistory(): void {
+    const today = this.getShanghaiDateStr();
+    this.todayAlertDate = today;
+    if (!this.globalState) return;
+    try {
+      const saved = this.globalState.get<{ date?: string; entries?: AlertHistoryEntry[] }>(GLOBAL_STATE_TODAY_ALERTS_KEY);
+      if (saved && saved.date === today && Array.isArray(saved.entries)) {
+        this.todayAlertHistory = saved.entries.slice(-MAX_TODAY_ALERT_HISTORY);
+      }
+    } catch (err) {
+      logger.warn("[AlertManager] 恢复今日预警记录失败", err);
+    }
+  }
+
+  private appendTodayHistory(events: AlertTriggerEvent[], now: number): void {
+    const today = this.getShanghaiDateStr(now);
+    if (this.todayAlertDate !== today) {
+      this.todayAlertDate = today;
+      this.todayAlertHistory = [];
+    }
+    for (const e of events) {
+      this.todayAlertHistory.push({
+        timestamp: now,
+        symbol: e.item.symbol,
+        name: e.item.name || e.item.symbol,
+        type: e.type,
+        currentValue: e.currentValue,
+        thresholdValue: e.thresholdValue,
+        currency: e.item.currency,
+      });
+    }
+    if (this.todayAlertHistory.length > MAX_TODAY_ALERT_HISTORY) {
+      this.todayAlertHistory = this.todayAlertHistory.slice(-MAX_TODAY_ALERT_HISTORY);
+    }
+    if (this.globalState) {
+      void Promise.resolve(
+        this.globalState.update(GLOBAL_STATE_TODAY_ALERTS_KEY, {
+          date: today,
+          entries: this.todayAlertHistory,
+        })
+      ).catch((err) => {
+        logger.warn("[AlertManager] 持久化今日预警记录失败", err);
+      });
+    }
+  }
+
+  /** 获取今日触发的预警记录（按时间倒序，跨日自动清空） */
+  public getTodayAlertHistory(now: number = Date.now()): AlertHistoryEntry[] {
+    const today = this.getShanghaiDateStr(now);
+    if (this.todayAlertDate !== today) {
+      this.todayAlertDate = today;
+      this.todayAlertHistory = [];
+    }
+    return [...this.todayAlertHistory].reverse();
   }
 
   /**
@@ -109,7 +192,8 @@ export class AlertManager {
 
     const config = customConfig || readConfigFallback();
     const alerts = config.alerts || {};
-    if (Object.keys(alerts).length === 0) {
+    const autoVolatilityAlert = config.autoVolatilityAlert !== false;
+    if (Object.keys(alerts).length === 0 && !autoVolatilityAlert) {
       return [];
     }
 
@@ -120,12 +204,7 @@ export class AlertManager {
 
     const cooldownMs = Math.max(1, config.alertCooldownMinutes || DEFAULT_ALERT_COOLDOWN_MINUTES) * 60 * 1000;
     const now = Date.now();
-    const aShareToday = new Intl.DateTimeFormat("en-CA", {
-      timeZone: "Asia/Shanghai",
-      year: "numeric",
-      month: "2-digit",
-      day: "2-digit",
-    }).format(now);
+    const aShareToday = this.getShanghaiDateStr(now);
     const triggeredEvents: AlertTriggerEvent[] = [];
 
     for (const q of quotes) {
@@ -136,19 +215,25 @@ export class AlertManager {
       const rawTicker = stripMarketPrefix(q.symbol);
 
       // 多键尝试匹配预警规则
-      const matchedKey =
+      const explicitKey =
         (normSym && alerts[normSym] ? normSym : undefined) ||
         (normId && alerts[normId] ? normId : undefined) ||
         (alerts[q.symbol] ? q.symbol : undefined) ||
         (alerts[q.symbol.toLowerCase()] ? q.symbol.toLowerCase() : undefined) ||
         (rawTicker && alerts[rawTicker] ? rawTicker : undefined);
 
-      if (!matchedKey) continue;
-      const rule = alerts[matchedKey];
-      if (!rule || rule.enabled === false) continue;
+      const explicitRule = explicitKey ? alerts[explicitKey] : undefined;
+      if (explicitKey) {
+        if (!explicitRule || explicitRule.enabled === false) continue;
+      } else if (!autoVolatilityAlert) {
+        continue;
+      }
 
-      // 1. 检查突破上限
-      if (rule.above !== undefined && Number.isFinite(rule.above) && q.price > 0 && q.price >= rule.above) {
+      const matchedKey = explicitKey || normSym || normId || q.symbol.toLowerCase();
+      const rule: PriceAlertItem = explicitRule || { symbol: q.symbol, enabled: true };
+
+      // 1. 检查突破上限（仅显式配置规则）
+      if (explicitRule && rule.above !== undefined && Number.isFinite(rule.above) && q.price > 0 && q.price >= rule.above) {
         const cKey = `${matchedKey}:above`;
         const cooldownExpiry = this.cooldownMap.get(cKey) || 0;
         if (now >= cooldownExpiry) {
@@ -164,8 +249,8 @@ export class AlertManager {
         }
       }
 
-      // 2. 检查跌破下限
-      if (rule.below !== undefined && Number.isFinite(rule.below) && q.price > 0 && q.price <= rule.below) {
+      // 2. 检查跌破下限（仅显式配置规则）
+      if (explicitRule && rule.below !== undefined && Number.isFinite(rule.below) && q.price > 0 && q.price <= rule.below) {
         const cKey = `${matchedKey}:below`;
         const cooldownExpiry = this.cooldownMap.get(cKey) || 0;
         if (now >= cooldownExpiry) {
@@ -181,8 +266,9 @@ export class AlertManager {
         }
       }
 
-      // 3. 检查单日剧烈涨跌幅绝对值突破
+      // 3. 检查单日剧烈涨跌幅绝对值突破（仅显式配置规则）
       if (
+        explicitRule &&
         rule.changePercent !== undefined &&
         Number.isFinite(rule.changePercent) &&
         rule.changePercent > 0 &&
@@ -245,16 +331,19 @@ export class AlertManager {
       }
 
       // 5. 盘中短时快速急拉/跳水与 DEX 5m 突变异动
+      // 显式配置 rule.rapidMove 时尊重用户设定值（不再被 5.0 下限吞噬）；
+      // 未配置时，DEX 链上代币默认 ±10.0%，股票/主流加密币默认 ±3.0%。
+      const isDexToken = q.type === "BSC_TOKEN" || q.type === "ALPHA_TOKEN";
+      const defaultRapidThreshold = isDexToken ? 10.0 : 3.0;
       const rapidThreshold = rule.rapidMove !== undefined && Number.isFinite(rule.rapidMove) && rule.rapidMove > 0
         ? rule.rapidMove
-        : 3.0; // 默认 3.0% 短时异动阈值
+        : defaultRapidThreshold;
 
-      // 5.1 DEX 链上代币 5m 突变直接利用原生指标（与滑动窗口解耦：m5 未达阈值不阻断采样，
-      // 否则 DEX 标的自定义 <5% 阈值永不生效；同轮双触发由同一 rapidMove 冷却键合并）
+      // 5.1 DEX 链上代币 5m 突变直接利用原生指标（与滑动窗口解耦；同轮双触发由同一 rapidMove 冷却键合并）
       if (
         q.priceChangeMulti?.m5 !== undefined &&
         Number.isFinite(q.priceChangeMulti.m5) &&
-        Math.abs(q.priceChangeMulti.m5) >= Math.max(5.0, rapidThreshold)
+        Math.abs(q.priceChangeMulti.m5) >= rapidThreshold
       ) {
         const cKey = `${matchedKey}:rapidMove`;
         const cooldownExpiry = this.cooldownMap.get(cKey) || 0;
@@ -266,7 +355,7 @@ export class AlertManager {
             rule,
             type: "rapidMove",
             currentValue: q.priceChangeMulti.m5,
-            thresholdValue: Math.max(5.0, rapidThreshold),
+            thresholdValue: rapidThreshold,
           });
         }
       }
@@ -332,6 +421,11 @@ export class AlertManager {
           this.limitUpState.delete(key);
         }
       }
+    }
+
+    // 记录今日触发历史（供“查看今日预警记录”回溯）
+    if (triggeredEvents.length > 0) {
+      this.appendTodayHistory(triggeredEvents, now);
     }
 
     // 分发触发通知：单条直接推送，多条执行防风暴合并汇总 (T1-1)
@@ -496,6 +590,7 @@ export class AlertManager {
     // 右下角轻量非模态浮窗通道：脱敏态下完全静音，严防摸鱼露馅
     if (!masked && (mode === "notification" || mode === "both")) {
       const muteAction = `静音 ${config.alertCooldownMinutes || 15} 分钟`;
+      const historyAction = "今日记录";
       const settingsAction = "管理预警";
       const notifyFn = (evt.type === "below" || evt.type === "limitUpBroken")
         ? vscode.window?.showWarningMessage
@@ -505,13 +600,15 @@ export class AlertManager {
         // 通知浮窗是「尽力而为」的旁路：宿主在关闭窗口时可能 reject，而 `.then` 链不接住就会
         // 冒成未处理 Promise（§5.6 异步与生命周期）。预警本身已经落库，这里只需静默收敛。
         // VS Code 的 Thenable 没有 `.catch`，因此先转成原生 Promise 再挂收敛。
-        void Promise.resolve(notifyFn(alertMessage, muteAction, settingsAction))
+        void Promise.resolve(notifyFn(alertMessage, muteAction, historyAction, settingsAction))
           .then((action?: string) => {
             if (action === muteAction) {
               this.mute(evt.symbolKey, config.alertCooldownMinutes || 15);
               if (!masked) {
                 emitStatusMessage(`$(bell-slash) 已静音 ${displayName} 预警 ${config.alertCooldownMinutes || 15} 分钟`, 3000);
               }
+            } else if (action === historyAction) {
+              void vscode.commands?.executeCommand("marketlens.showTodayAlerts");
             } else if (action === settingsAction) {
               void vscode.commands?.executeCommand("marketlens.openSettings");
             }

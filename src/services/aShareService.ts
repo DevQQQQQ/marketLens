@@ -30,6 +30,8 @@ const F = {
   LIMIT_DOWN:   48,  // 跌停价
   VOLUME_RATIO: 49,  // 量比
   AVG_PRICE:    51,  // 日内均价
+  PREMIUM_RATE: 77,  // 场内 ETF 溢价率 %
+  IOPV:         78,  // 场内 ETF 实时参考净值 (IOPV)
 } as const;
 
 export class AShareService extends TencentBaseService {
@@ -103,6 +105,13 @@ export class AShareService extends TencentBaseService {
       const rawAvgPrice  = parseOptionalFloat(f[F.AVG_PRICE]);
       const avgPrice     = (rawAvgPrice !== undefined && rawAvgPrice > 0) ? rawAvgPrice : undefined;
 
+      const rawIopv      = parseOptionalFloat(f[F.IOPV]);
+      const iopv         = (rawIopv !== undefined && rawIopv > 0) ? rawIopv : undefined;
+      const rawPremium   = parseOptionalFloat(f[F.PREMIUM_RATE]);
+      const premiumRate  = iopv !== undefined
+        ? (rawPremium !== undefined ? rawPremium : (price > 0 ? Number((((price - iopv) / iopv) * 100).toFixed(2)) : undefined))
+        : undefined;
+
       items.push({
         id:           fullCode,
         name:         f[F.NAME] || f[F.CODE],
@@ -128,6 +137,8 @@ export class AShareService extends TencentBaseService {
         limitDown,
         volumeRatio,
         avgPrice,
+        iopv,
+        premiumRate,
       });
     }
 

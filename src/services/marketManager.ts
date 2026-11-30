@@ -25,6 +25,7 @@ export class MarketManager {
   private binanceService: BinanceService;
   private safeTradeService: SafeTradeService;
   private dexScreenerService: DexScreenerService;
+  private lastTencentFailedSections: string[] = [];
 
   constructor() {
     this.aShareService = new AShareService();
@@ -33,6 +34,10 @@ export class MarketManager {
     this.binanceService = new BinanceService();
     this.safeTradeService = new SafeTradeService();
     this.dexScreenerService = new DexScreenerService();
+  }
+
+  public getLastTencentFailedSections(): string[] {
+    return [...this.lastTencentFailedSections];
   }
 
   public clearInvalidCache(): void {
@@ -68,40 +73,51 @@ export class MarketManager {
     const safeTradeSymbols = cryptos.filter((s) => /^safetrade:/i.test(s));
 
     const [fundRes, aShareRes, hkRes, usRes, cryptoRes, safeTradeRes, bscRes] = await Promise.allSettled([
-      funds.length ? this.aShareService.fetchQuotes(funds, fundOptions) : Promise.resolve([]),
-      aShares.length ? this.aShareService.fetchQuotes(aShares, aShareOptions) : Promise.resolve([]),
-      hkStocks.length ? this.hkStockService.fetchQuotes(hkStocks, hkStockOptions) : Promise.resolve([]),
-      usStocks.length ? this.usStockService.fetchQuotes(usStocks, usStockOptions) : Promise.resolve([]),
+      funds.length ? this.aShareService.fetchQuotesWithResult(funds, fundOptions) : Promise.resolve({ quotes: [], hadError: false }),
+      aShares.length ? this.aShareService.fetchQuotesWithResult(aShares, aShareOptions) : Promise.resolve({ quotes: [], hadError: false }),
+      hkStocks.length ? this.hkStockService.fetchQuotesWithResult(hkStocks, hkStockOptions) : Promise.resolve({ quotes: [], hadError: false }),
+      usStocks.length ? this.usStockService.fetchQuotesWithResult(usStocks, usStockOptions) : Promise.resolve({ quotes: [], hadError: false }),
       binanceSymbols.length ? this.binanceService.fetchQuotes(binanceSymbols, binanceOptions) : Promise.resolve([]),
       safeTradeSymbols.length ? this.safeTradeService.fetchQuotes(safeTradeSymbols, binanceOptions) : Promise.resolve([]),
       bscTokens.length ? this.dexScreenerService.fetchQuotes(bscTokens, alphaOptions) : Promise.resolve([]),
     ]);
 
     const aggregated: MarketItem[] = [];
+    const failedTencentSections: string[] = [];
 
     if (fundRes.status === "fulfilled") {
-      aggregated.push(...fundRes.value);
+      aggregated.push(...fundRes.value.quotes);
+      if (fundRes.value.hadError) failedTencentSections.push("基金");
     } else {
+      failedTencentSections.push("基金");
       logger.error("[MarketManager] Fund fetch failed:", fundRes.reason);
     }
 
     if (aShareRes.status === "fulfilled") {
-      aggregated.push(...aShareRes.value);
+      aggregated.push(...aShareRes.value.quotes);
+      if (aShareRes.value.hadError) failedTencentSections.push("A股");
     } else {
+      failedTencentSections.push("A股");
       logger.error("[MarketManager] AShare fetch failed:", aShareRes.reason);
     }
 
     if (hkRes.status === "fulfilled") {
-      aggregated.push(...hkRes.value);
+      aggregated.push(...hkRes.value.quotes);
+      if (hkRes.value.hadError) failedTencentSections.push("港股");
     } else {
+      failedTencentSections.push("港股");
       logger.error("[MarketManager] HKStock fetch failed:", hkRes.reason);
     }
 
     if (usRes.status === "fulfilled") {
-      aggregated.push(...usRes.value);
+      aggregated.push(...usRes.value.quotes);
+      if (usRes.value.hadError) failedTencentSections.push("美股");
     } else {
+      failedTencentSections.push("美股");
       logger.error("[MarketManager] USStock fetch failed:", usRes.reason);
     }
+
+    this.lastTencentFailedSections = failedTencentSections;
 
     if (cryptoRes.status === "fulfilled") {
       aggregated.push(...cryptoRes.value);

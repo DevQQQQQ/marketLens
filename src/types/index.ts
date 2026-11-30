@@ -57,6 +57,8 @@ export interface MarketItem {
   limitDown?: number | undefined;              // 跌停价
   volumeRatio?: number | undefined;            // 量比
   avgPrice?: number | undefined;               // 日内成交均价
+  iopv?: number | undefined;                   // 场内 ETF 实时参考净值 (IOPV)
+  premiumRate?: number | undefined;            // 场内 ETF 溢价率 %
 
   // ── Alpha 链上代币专属字段 ──
   chain?: string | undefined;      // 公链标识，如 "bsc", "solana", "base", "ethereum"
@@ -129,7 +131,14 @@ export interface MarketLensConfig {
   maskMode: boolean;
   colorNeutral: boolean;
   colorScheme: ColorScheme;
-  statusBar: { enabled: boolean; holdingEnabled?: boolean; holdingInterval?: number; compact?: boolean | undefined };
+  statusBar: {
+    enabled: boolean;
+    holdingEnabled?: boolean;
+    holdingInterval?: number;
+    carouselInterval?: number;
+    inlineMax?: number;
+    compact?: boolean | undefined;
+  };
   autoCollapseClosedGroups?: boolean;
   proxyPort?: number;
   proxyUrl?: string;
@@ -149,6 +158,7 @@ export interface MarketLensConfig {
   alerts: AlertsConfig;
   alertNotificationMode: "notification" | "statusBarOnly" | "both";
   alertCooldownMinutes: number;
+  autoVolatilityAlert?: boolean;
 
   // ── 今日打新与申购提醒 ──
   ipoReminder: IpoReminderConfig;

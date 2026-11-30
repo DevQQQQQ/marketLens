@@ -70,6 +70,8 @@ export class RefreshScheduler implements vscode.Disposable {
 
   public readonly quoteCache = new Map<string, MarketItem>();
   public readonly alertManager: AlertManager;
+  private consecutiveTencentFailures = 0;
+  private tencentFailedSections: string[] = [];
 
   private readonly marketManager: MarketManager;
   private readonly treeProvider: WatchlistProvider;
@@ -84,7 +86,7 @@ export class RefreshScheduler implements vscode.Disposable {
     this.treeView = context.treeView;
     this.globalState = context.globalState;
     this.fxRateFetcher = context.fxRateFetcher;
-    this.alertManager = new AlertManager(this.statusBar);
+    this.alertManager = new AlertManager(this.statusBar, this.globalState);
   }
 
   /**
@@ -406,6 +408,10 @@ export class RefreshScheduler implements vscode.Disposable {
 
     const statusBarQuotes = extractStatusBarQuotes(config.watchlist, this.quoteCache, filterOptions);
 
+    this.statusBar.setCarouselConfig?.(
+      config.statusBar?.carouselInterval ?? 3,
+      config.statusBar?.inlineMax ?? 3
+    );
     this.statusBar.setQuotes(statusBarQuotes);
     if (statusBarQuotes.length > 0) {
       this.statusBar.show();
@@ -588,6 +594,17 @@ export class RefreshScheduler implements vscode.Disposable {
         targets.usStocks.length > 0 ||
         targets.cryptos.length > 0 ||
         targets.bscTokens.length > 0;
+
+      const polledTencent =
+        targets.funds.length + targets.aShares.length + targets.hkStocks.length + targets.usStocks.length > 0;
+      const failedTencentSections = this.marketManager.getLastTencentFailedSections?.() ?? [];
+      if (failedTencentSections.length > 0) {
+        this.consecutiveTencentFailures++;
+        this.tencentFailedSections = failedTencentSections;
+      } else if (polledTencent) {
+        this.consecutiveTencentFailures = 0;
+        this.tencentFailedSections = [];
+      }
 
       if (quotes.length > 0) {
         this.consecutiveNetworkFailures = 0;
@@ -817,6 +834,7 @@ export class RefreshScheduler implements vscode.Disposable {
       this.consecutiveNetworkFailures,
       this.consecutiveNetworkFailures >= 2 && config.autoRefresh ? Math.round(delay / 1000) : 0
     );
+    this.statusBar.setTencentStatus?.(this.consecutiveTencentFailures, this.tencentFailedSections);
 
     // 如果关闭了自动刷新，则不调度下一次轮询
     if (!config.autoRefresh) {
@@ -858,8 +876,11 @@ export class RefreshScheduler implements vscode.Disposable {
     this.isThrottled = false;
     this.consecutiveUnchangedCount = 0;
     this.consecutiveNetworkFailures = 0;
+    this.consecutiveTencentFailures = 0;
+    this.tencentFailedSections = [];
     this.clearProxySuspensions();
     this.statusBar.setNetworkBackoff?.(0, 0);
+    this.statusBar.setTencentStatus?.(0, []);
   }
 
   public dispose(): void {

@@ -106,7 +106,7 @@ export function readConfig(): MarketLensConfig {
     refreshInterval: cfg.get<number>("refreshInterval", 5000),
     maskMode:        cfg.get<boolean>("maskMode", false),
     colorNeutral:    cfg.get<boolean>("colorNeutral", false),
-    colorScheme:     cfg.get<"greenUpRedDown" | "redUpGreenDown">("colorScheme", "greenUpRedDown"),
+    colorScheme:     cfg.get<"greenUpRedDown" | "redUpGreenDown">("colorScheme", "redUpGreenDown"),
     proxyPort,
     proxyUrl:        globalProxy,
 
@@ -116,6 +116,14 @@ export function readConfig(): MarketLensConfig {
       holdingInterval: Math.min(
         60,
         Math.max(1, Math.round(cfg.get<number>("statusBar.holdingInterval", 3)) || 3)
+      ),
+      carouselInterval: Math.min(
+        60,
+        Math.max(1, Math.round(cfg.get<number>("statusBar.carouselInterval", 3)) || 3)
+      ),
+      inlineMax: Math.min(
+        5,
+        Math.max(1, Math.round(cfg.get<number>("statusBar.inlineMax", 3)) || 3)
       ),
       compact: cfg.get<boolean>("statusBar.compact", false),
     },
@@ -132,6 +140,7 @@ export function readConfig(): MarketLensConfig {
     alerts: sanitizeAlerts(cfg.get("alerts", {})),
     alertNotificationMode: cfg.get<"notification" | "statusBarOnly" | "both">("alertNotificationMode", "notification"),
     alertCooldownMinutes: cfg.get<number>("alertCooldownMinutes", 15),
+    autoVolatilityAlert: cfg.get<boolean>("autoVolatilityAlert", true),
 
     ipoReminder: {
       enabled: cfg.get<boolean>("ipoReminder.enabled", true),
@@ -217,6 +226,52 @@ export async function migrateLegacyBinanceGroup(context: vscode.ExtensionContext
   } finally {
     // 锁定迁移标记，保障用户未来自定义改名的自由，绝不再重复干预
     await context.globalState.update(MIGRATION_BINANCE_GROUP_KEY, true);
+  }
+  return migrated;
+}
+
+export const MIGRATION_COLOR_SCHEME_KEY = "migrated_legacy_color_scheme_v1";
+
+/**
+ * 老用户涨跌配色平滑兼容（一次性幂等执行）
+ * v1.4.3 起将 `marketlens.colorScheme` 默认值由 `greenUpRedDown` 调整为 `redUpGreenDown`。
+ * 若检测到老用户（已有历史缓存/迁移标记/自选/预警/持仓配置）且从未显式配置过 `colorScheme`，
+ * 为其保留原有的 `"greenUpRedDown"`，避免升级后盘面红绿突然反转；全新安装用户直接使用 `"redUpGreenDown"`。
+ */
+export async function migrateLegacyColorScheme(context: vscode.ExtensionContext): Promise<boolean> {
+  if (context.globalState.get<boolean>(MIGRATION_COLOR_SCHEME_KEY)) {
+    return false;
+  }
+
+  let migrated = false;
+  try {
+    const cfg = getConfiguration("marketlens");
+    const inspected = cfg.inspect<string>("colorScheme");
+    const hasExplicitColorScheme =
+      inspected?.globalValue !== undefined ||
+      inspected?.workspaceValue !== undefined ||
+      inspected?.workspaceFolderValue !== undefined;
+
+    if (!hasExplicitColorScheme) {
+      const hasLegacyState =
+        Boolean(context.globalState.get(MIGRATION_BINANCE_GROUP_KEY)) ||
+        context.globalState.get("marketlens.quoteCache.v1") !== undefined ||
+        context.globalState.get("marketlens.groupSortModes") !== undefined ||
+        context.globalState.get("marketlens.lastIpoRemindDate") !== undefined ||
+        cfg.inspect("watchlist")?.globalValue !== undefined ||
+        cfg.inspect("alerts")?.globalValue !== undefined ||
+        cfg.inspect("holdings")?.globalValue !== undefined;
+
+      if (hasLegacyState) {
+        await cfg.update("colorScheme", "greenUpRedDown", getGlobalTarget());
+        migrated = true;
+        logger.info('[Migration] 检测到老用户未显式配置 colorScheme，已保留原有 "greenUpRedDown"（绿涨红跌）');
+      }
+    }
+  } catch (err) {
+    logger.error("[Migration] 迁移老用户 colorScheme 失败:", err);
+  } finally {
+    await context.globalState.update(MIGRATION_COLOR_SCHEME_KEY, true);
   }
   return migrated;
 }

@@ -5,6 +5,15 @@
 import { smartNetworkGet } from "./network.ts";
 import type { CryptoNetworkOptions } from "./network.ts";
 import { extractFxPrice } from "./fxRateService.ts";
+import {
+  getZonedTimeParts,
+  isAShareHoliday,
+  isAShareMarketOpen,
+  isHKHoliday,
+  isHKMarketOpen,
+  isUSHoliday,
+  isUSMarketOpen,
+} from "../utils/marketHours.ts";
 import { decodeGbk } from "../utils/symbolHelper.ts";
 import type { MarketDistributionBins, FearGreedData } from "../utils/panoramaSvg.ts";
 import type { TreemapInputItem } from "../utils/treemap.ts";
@@ -14,6 +23,8 @@ export interface ASharePanoramaData {
   readonly sectors: readonly TreemapInputItem[];
   readonly topInflows: readonly TreemapInputItem[];
   readonly topOutflows: readonly TreemapInputItem[];
+  readonly indices: readonly IndexCardItem[];
+  readonly topSectors: readonly PanoramaRankCardItem[];
 }
 
 export interface CryptoRankItem {
@@ -29,6 +40,7 @@ export interface CryptoPanoramaData {
   readonly heatmap: readonly TreemapInputItem[];
   readonly topGainers: readonly CryptoRankItem[];
   readonly topLosers: readonly CryptoRankItem[];
+  readonly topVolume: readonly CryptoRankItem[];
 }
 
 export interface IndexCardItem {
@@ -39,32 +51,56 @@ export interface IndexCardItem {
   readonly changeAmount: number;
 }
 
+export interface GlobalMarketStatusItem {
+  readonly name: string;
+  readonly region: string;
+  readonly isOpen: boolean;
+  readonly statusText: string;
+  readonly localTime: string;
+}
+
 export interface GlobalPanoramaData {
   readonly indices: readonly IndexCardItem[];
   readonly commodities: readonly IndexCardItem[];
+  readonly fxRates: readonly IndexCardItem[];
+  readonly marketStatuses: readonly GlobalMarketStatusItem[];
+}
+
+export interface PanoramaRankCardItem {
+  readonly symbol: string;
+  readonly name: string;
+  readonly price: number;
+  readonly change: number;
+  readonly metricLabel: string;
 }
 
 export interface HKPanoramaData {
   readonly indices: readonly IndexCardItem[];
   readonly leaders: readonly TreemapInputItem[];
+  readonly topTurnover: readonly PanoramaRankCardItem[];
 }
 
 export interface USPanoramaData {
   readonly indices: readonly IndexCardItem[];
   readonly mag7: readonly TreemapInputItem[];
+  readonly topMarketCap: readonly PanoramaRankCardItem[];
 }
 
 export interface FundPanoramaData {
+  readonly benchmarkEtfs: readonly IndexCardItem[];
   readonly popularEtfs: readonly TreemapInputItem[];
+  readonly topTurnover: readonly PanoramaRankCardItem[];
 }
 
 function formatAmount(amountYuan: number): string {
-  if (amountYuan >= 1e12) {
-    return `${(amountYuan / 1e12).toFixed(2)}万亿`;
-  } else if (amountYuan >= 1e8) {
-    return `${(amountYuan / 1e8).toFixed(1)}亿`;
-  } else if (amountYuan >= 1e4) {
-    return `${(amountYuan / 1e4).toFixed(0)}万`;
+  const sign = amountYuan < 0 ? "-" : "";
+  const abs = Math.abs(amountYuan);
+  if (abs >= 1e12) {
+    return `${sign}${(abs / 1e12).toFixed(2)}万亿`;
+  } else if (abs >= 1e8) {
+    return `${sign}${(abs / 1e8).toFixed(1)}亿`;
+  } else if (abs >= 1e4) {
+    return `${sign}${(abs / 1e4).toFixed(0)}万`;
   }
   return `${Math.round(amountYuan)}`;
 }
@@ -143,6 +179,12 @@ export async function fetchASharePanorama(
       timeout: 3000,
     }),
   ]);
+
+  const aIndexUrl = "https://qt.gtimg.cn/q=s_sh000001,s_sz399001,s_sz399006,s_sh000688,s_sh000300,s_bj899050";
+  const aIndexReq = smartNetworkGet<ArrayBuffer>(aIndexUrl, options, {
+    responseType: "arraybuffer",
+    timeout: 5000,
+  }).catch(() => undefined);
 
   // 1. 两市大盘统计 (上证 1.000001, 深证 0.399001)
   const ulistResp = await ulistReq;
@@ -250,11 +292,35 @@ export async function fetchASharePanorama(
     turnover: formatAmount(turnoverYuan),
   };
 
+  const indices: IndexCardItem[] = [];
+  const aIndexResp = await aIndexReq;
+  if (aIndexResp?.data) {
+    const text = decodeGbk(aIndexResp.data);
+    for (const line of text.split(";")) {
+      const item = parseTencentSimpleLine(line.trim());
+      if (item) indices.push(item);
+    }
+  }
+
+  const topSectors: PanoramaRankCardItem[] = [...rawSectors]
+    .filter((s) => s.f14 && typeof s.f6 === "number" && s.f6 > 0 && typeof s.f3 === "number")
+    .sort((a, b) => (b.f3 || 0) - (a.f3 || 0))
+    .slice(0, 6)
+    .map((s) => ({
+      symbol: s.f12 || "",
+      name: s.f14!,
+      price: typeof s.f2 === "number" ? s.f2 : 0,
+      change: s.f3 || 0,
+      metricLabel: `成交 ${formatAmount(s.f6 || 0)}`,
+    }));
+
   return {
     distribution,
     sectors,
     topInflows,
     topOutflows,
+    indices,
+    topSectors,
   };
 }
 
@@ -306,16 +372,18 @@ export async function fetchCryptoPanorama(
   const heatmap: TreemapInputItem[] = [];
   const topGainers: CryptoRankItem[] = [];
   const topLosers: CryptoRankItem[] = [];
+  const topVolume: CryptoRankItem[] = [];
 
-  const binanceUrl = "https://api.binance.com/api/v3/ticker/24hr";
+  const binanceUrl = "https://api.binance.com/api/v3/ticker/24hr?type=MINI";
   const binanceReq = smartNetworkGet<
     Array<{
       symbol: string;
       lastPrice: string;
-      priceChangePercent: string;
+      openPrice?: string;
+      priceChangePercent?: string;
       quoteVolume: string;
     }>
-  >(binanceUrl, options, { timeout: 5000 }).catch(() => undefined);
+  >(binanceUrl, options, { timeout: 8000 }).catch(() => undefined);
 
   const fngResp = await fngReq;
   const fngList = fngResp?.data?.data;
@@ -340,11 +408,19 @@ export async function fetchCryptoPanorama(
     const candidateRanks: CryptoRankItem[] = [];
 
     for (const t of tickers) {
+      const parsedPct = t.priceChangePercent !== undefined ? parseFloat(t.priceChangePercent) : NaN;
+      const price = parseFloat(t.lastPrice) || 0;
+      const openPrice = t.openPrice !== undefined ? parseFloat(t.openPrice) : NaN;
+      const computedPct = Number.isFinite(parsedPct)
+        ? parsedPct
+        : Number.isFinite(openPrice) && openPrice > 0 && price > 0
+          ? ((price - openPrice) / openPrice) * 100
+          : NaN;
+
       if (TARGET_SYMBOLS.has(t.symbol)) {
         const cleanName = t.symbol.replace(/USDT$/, "");
         const volume = parseFloat(t.quoteVolume) || 1;
-        const change = parseFloat(t.priceChangePercent) || 0;
-        const price = parseFloat(t.lastPrice) || 0;
+        const change = Number.isFinite(computedPct) ? computedPct : 0;
 
         heatmap.push({
           id: t.symbol,
@@ -359,14 +435,12 @@ export async function fetchCryptoPanorama(
         const cleanName = t.symbol.replace(/USDT$/, "");
         if (!STABLECOIN_NAMES.has(cleanName) && !/UP$|DOWN$|BEAR$|BULL$/.test(cleanName)) {
           const volume = parseFloat(t.quoteVolume) || 0;
-          const price = parseFloat(t.lastPrice) || 0;
-          const change = parseFloat(t.priceChangePercent);
-          if (volume >= 500_000 && price > 0 && Number.isFinite(change)) {
+          if (volume >= 500_000 && price > 0 && Number.isFinite(computedPct)) {
             candidateRanks.push({
               symbol: t.symbol,
               name: cleanName,
               price,
-              change,
+              change: computedPct,
               volume,
             });
           }
@@ -379,6 +453,9 @@ export async function fetchCryptoPanorama(
     const sortedByChange = [...candidateRanks].sort((a, b) => b.change - a.change);
     topGainers.push(...sortedByChange.filter((c) => c.change > 0).slice(0, 5));
     topLosers.push(...sortedByChange.filter((c) => c.change < 0).slice(-5).reverse());
+
+    const sortedByVolume = [...candidateRanks].sort((a, b) => b.volume - a.volume);
+    topVolume.push(...sortedByVolume.slice(0, 10));
   }
 
   return {
@@ -386,6 +463,7 @@ export async function fetchCryptoPanorama(
     heatmap,
     topGainers,
     topLosers,
+    topVolume,
   };
 }
 
@@ -402,6 +480,173 @@ function parseTencentSimpleLine(line: string): IndexCardItem | null {
   return { symbol, name, price, change, changeAmount };
 }
 
+const GLOBAL_SINA_INDICES: ReadonlyArray<{
+  key: string;
+  symbol: string;
+  name: string;
+}> = [
+  { key: "b_UKX", symbol: "UKX", name: "英国富时100" },
+  { key: "b_DAX", symbol: "DAX", name: "德国DAX" },
+  { key: "b_CAC", symbol: "CAC", name: "法国CAC40" },
+  { key: "b_NKY", symbol: "NKY", name: "日经225" },
+  { key: "b_KOSPI", symbol: "KOSPI", name: "韩国KOSPI" },
+  { key: "b_TWSE", symbol: "TWSE", name: "台湾加权" },
+];
+
+function parseSinaGlobalIndexLine(
+  text: string,
+  listKey: string,
+  symbol: string,
+  displayName: string
+): IndexCardItem | undefined {
+  const match = text.match(new RegExp(`hq_str_${listKey}="([^"]+)"`));
+  if (!match || !match[1]) return undefined;
+  const parts = match[1].split(",");
+  const price = parseFloat(parts[1] || "");
+  const changeAmount = parseFloat(parts[2] || "");
+  const change = parseFloat(parts[3] || "");
+  if (!Number.isFinite(price) || price <= 0) return undefined;
+  return {
+    symbol,
+    name: displayName,
+    price,
+    change: Number.isFinite(change) ? change : 0,
+    changeAmount: Number.isFinite(changeAmount) ? changeAmount : 0,
+  };
+}
+
+function parseSinaFuturesLine(
+  text: string,
+  code: string,
+  symbol: string,
+  name: string
+): IndexCardItem | undefined {
+  const match = text.match(new RegExp(`hq_str_${code}="([^"]+)"`));
+  if (!match || !match[1]) return undefined;
+  const parts = match[1].split(",");
+  const cur = parseFloat(parts[0] || "");
+  if (!Number.isFinite(cur) || cur <= 0) return undefined;
+  const prevRaw = parseFloat(parts[7] || "");
+  const prev = Number.isFinite(prevRaw) && prevRaw > 0 ? prevRaw : cur;
+  const chg = prev > 0 ? ((cur - prev) / prev) * 100 : 0;
+  return { symbol, name, price: cur, change: chg, changeAmount: cur - prev };
+}
+
+const GLOBAL_FX_PAIRS: ReadonlyArray<{
+  key: string;
+  symbol: string;
+  name: string;
+}> = [
+  { key: "fx_seurusd", symbol: "EURUSD", name: "欧元/美元" },
+  { key: "fx_sgbpusd", symbol: "GBPUSD", name: "英镑/美元" },
+  { key: "fx_susdjpy", symbol: "USDJPY", name: "美元/日元" },
+  { key: "fx_saudusd", symbol: "AUDUSD", name: "澳元/美元" },
+  { key: "fx_seurcnh", symbol: "EURCNH", name: "欧元/离岸人民币" },
+  { key: "fx_shkdcnh", symbol: "HKDCNH", name: "港元/离岸人民币" },
+];
+
+function parseSinaFxLine(
+  text: string,
+  code: string,
+  symbol: string,
+  name: string
+): IndexCardItem | undefined {
+  const match = text.match(new RegExp(`hq_str_${code}="([^"]+)"`));
+  const cur = extractFxPrice(text, code);
+  if (!match || !match[1] || cur === undefined) return undefined;
+  const parts = match[1].split(",");
+  const prevRaw = parseFloat(parts[3] || "");
+  const prev = Number.isFinite(prevRaw) && prevRaw > 0 ? prevRaw : cur;
+  const chg = prev > 0 ? ((cur - prev) / prev) * 100 : 0;
+  return { symbol, name, price: cur, change: chg, changeAmount: cur - prev };
+}
+
+function formatZonedClock(timeZone: string, date: Date): string {
+  try {
+    const parts = new Intl.DateTimeFormat("en-GB", {
+      timeZone,
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false,
+    }).formatToParts(date);
+    const hour = parts.find((p) => p.type === "hour")?.value || "00";
+    const minute = parts.find((p) => p.type === "minute")?.value || "00";
+    return `${hour === "24" ? "00" : hour}:${minute}`;
+  } catch {
+    return "--:--";
+  }
+}
+
+function isWeekdayWindowOpen(timeZone: string, startMin: number, endMin: number, date: Date): boolean {
+  try {
+    const fmt = new Intl.DateTimeFormat("en-US", {
+      timeZone,
+      weekday: "short",
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false,
+    });
+    const { day, totalMinutes } = getZonedTimeParts(fmt, date);
+    if (day === 0 || day === 6) return false;
+    return totalMinutes >= startMin && totalMinutes <= endMin;
+  } catch {
+    return false;
+  }
+}
+
+function buildGlobalMarketStatuses(now: Date = new Date()): GlobalMarketStatusItem[] {
+  const aOpen = isAShareMarketOpen(now);
+  const hkOpen = isHKMarketOpen(now);
+  const usOpen = isUSMarketOpen(now);
+  const euOpen = isWeekdayWindowOpen("Europe/London", 8 * 60, 16 * 60 + 30, now);
+  const jpOpen = isWeekdayWindowOpen("Asia/Tokyo", 9 * 60, 15 * 60 + 30, now);
+
+  return [
+    {
+      name: "A 股市场",
+      region: "沪深京",
+      isOpen: aOpen,
+      statusText: aOpen ? "交易中" : isAShareHoliday(now) ? "节假日休市" : "已休市",
+      localTime: `北京时间 ${formatZonedClock("Asia/Shanghai", now)}`,
+    },
+    {
+      name: "港股市场",
+      region: "HKEX",
+      isOpen: hkOpen,
+      statusText: hkOpen ? "交易中" : isHKHoliday(now) ? "节假日休市" : "已休市",
+      localTime: `香港时间 ${formatZonedClock("Asia/Hong_Kong", now)}`,
+    },
+    {
+      name: "美股市场",
+      region: "NYSE / NASDAQ",
+      isOpen: usOpen,
+      statusText: usOpen ? "交易中" : isUSHoliday(now) ? "节假日休市" : "已休市",
+      localTime: `美东时间 ${formatZonedClock("America/New_York", now)}`,
+    },
+    {
+      name: "欧洲市场",
+      region: "LSE / DAX / CAC",
+      isOpen: euOpen,
+      statusText: euOpen ? "交易时段" : "已休市",
+      localTime: `伦敦时间 ${formatZonedClock("Europe/London", now)}`,
+    },
+    {
+      name: "日韩市场",
+      region: "TSE / KRX",
+      isOpen: jpOpen,
+      statusText: jpOpen ? "交易时段" : "已休市",
+      localTime: `东京时间 ${formatZonedClock("Asia/Tokyo", now)}`,
+    },
+    {
+      name: "加密货币",
+      region: "7×24 全天候",
+      isOpen: true,
+      statusText: "7×24 交易中",
+      localTime: `UTC ${formatZonedClock("UTC", now)}`,
+    },
+  ];
+}
+
 /**
  * 获取全球宏观核心股指与大宗外汇数据
  */
@@ -411,12 +656,22 @@ export async function fetchGlobalPanorama(
   const symbols = "s_usDJI,s_usIXIC,s_usINX,s_hkHSI,s_hkHSTECH,s_sh000001";
   const url = `https://qt.gtimg.cn/q=${symbols}`;
 
-  // 腾讯股指与新浪商品外汇无依赖，并发发起
+  // 腾讯股指与新浪国际股指/商品外汇无依赖，并发发起
   const tencentReq = smartNetworkGet<ArrayBuffer>(url, options, {
     responseType: "arraybuffer",
     timeout: 5000,
   }).catch(() => undefined);
-  const sinaUrl = "https://hq.sinajs.cn/list=hf_GC,hf_CL,fx_susdcnh";
+  const sinaKeys = [
+    ...GLOBAL_SINA_INDICES.map((item) => item.key),
+    "hf_GC",
+    "hf_SI",
+    "hf_CL",
+    "hf_OIL",
+    "fx_susdcnh",
+    "DINIW",
+    ...GLOBAL_FX_PAIRS.map((item) => item.key),
+  ].join(",");
+  const sinaUrl = `https://hq.sinajs.cn/list=${sinaKeys}`;
   const sinaReq = smartNetworkGet<ArrayBuffer>(sinaUrl, options, {
     responseType: "arraybuffer",
     timeout: 5000,
@@ -434,45 +689,69 @@ export async function fetchGlobalPanorama(
     }
   }
 
-  // 大宗商品与外汇（通过新浪期货/外汇公共接口）
+  // 国际股指（英/德/法/日/韩/台）与大宗商品、外汇（通过新浪公共接口）
   const commodities: IndexCardItem[] = [];
+  const fxRates: IndexCardItem[] = [];
   const sinaResp = await sinaReq;
   if (sinaResp) {
     const text = decodeGbk(sinaResp.data);
 
-    // 黄金 GC
-    const gcMatch = text.match(/hq_str_hf_GC="([^"]+)"/);
-    if (gcMatch && gcMatch[1]) {
-      const parts = gcMatch[1].split(",");
-      const cur = parseFloat(parts[0] || "0") || 0;
-      const prev = parseFloat(parts[7] || "0") || cur;
-      const chg = prev > 0 ? ((cur - prev) / prev) * 100 : 0;
-      commodities.push({ symbol: "GC", name: "纽约黄金 (COMEX)", price: cur, change: chg, changeAmount: cur - prev });
+    for (const idx of GLOBAL_SINA_INDICES) {
+      const item = parseSinaGlobalIndexLine(text, idx.key, idx.symbol, idx.name);
+      if (item) indices.push(item);
     }
 
-    // 原油 CL
-    const clMatch = text.match(/hq_str_hf_CL="([^"]+)"/);
-    if (clMatch && clMatch[1]) {
-      const parts = clMatch[1].split(",");
-      const cur = parseFloat(parts[0] || "0") || 0;
-      const prev = parseFloat(parts[7] || "0") || cur;
-      const chg = prev > 0 ? ((cur - prev) / prev) * 100 : 0;
-      commodities.push({ symbol: "CL", name: "WTI 原油", price: cur, change: chg, changeAmount: cur - prev });
-    }
+    const gcItem = parseSinaFuturesLine(text, "hf_GC", "GC", "纽约黄金 (COMEX)");
+    if (gcItem) commodities.push(gcItem);
+
+    const siItem = parseSinaFuturesLine(text, "hf_SI", "SI", "纽约白银 (COMEX)");
+    if (siItem) commodities.push(siItem);
+
+    const clItem = parseSinaFuturesLine(text, "hf_CL", "CL", "WTI 原油");
+    if (clItem) commodities.push(clItem);
+
+    const oilItem = parseSinaFuturesLine(text, "hf_OIL", "OIL", "布伦特原油");
+    if (oilItem) commodities.push(oilItem);
 
     // 离岸人民币 USD/CNH：现价走 fxRateService 共享出口（[8] 最新价、[1] 买价兜底），[3] 为昨收（实测报文核验）
-    const cnhMatch = text.match(/hq_str_fx_susdcnh="([^"]+)"/);
-    const cur = extractFxPrice(text, "fx_susdcnh");
-    if (cnhMatch && cnhMatch[1] && cur !== undefined) {
-      const parts = cnhMatch[1].split(",");
-      const prev = parseFloat(parts[3] || "0") || cur;
-      const chg = prev > 0 ? ((cur - prev) / prev) * 100 : 0;
-      commodities.push({ symbol: "USDCNH", name: "美元/离岸人民币", price: cur, change: chg, changeAmount: cur - prev });
+    const cnhItem = parseSinaFxLine(text, "fx_susdcnh", "USDCNH", "美元/离岸人民币");
+    if (cnhItem) commodities.push(cnhItem);
+
+    // 美元指数 DINIW：[1]/[8] 最新价，[3] 昨收
+    const dxyMatch = text.match(/hq_str_DINIW="([^"]+)"/);
+    if (dxyMatch && dxyMatch[1]) {
+      const parts = dxyMatch[1].split(",");
+      const dxyCur = parseFloat(parts[1] || parts[8] || "");
+      const dxyPrevRaw = parseFloat(parts[3] || "");
+      if (Number.isFinite(dxyCur) && dxyCur > 0) {
+        const dxyPrev = Number.isFinite(dxyPrevRaw) && dxyPrevRaw > 0 ? dxyPrevRaw : dxyCur;
+        const dxyChg = dxyPrev > 0 ? ((dxyCur - dxyPrev) / dxyPrev) * 100 : 0;
+        commodities.push({ symbol: "DXY", name: "美元指数", price: dxyCur, change: dxyChg, changeAmount: dxyCur - dxyPrev });
+      }
+    }
+
+    for (const fx of GLOBAL_FX_PAIRS) {
+      const fxItem = parseSinaFxLine(text, fx.key, fx.symbol, fx.name);
+      if (fxItem) fxRates.push(fxItem);
     }
   }
 
-  return { indices, commodities };
+  return {
+    indices,
+    commodities,
+    fxRates,
+    marketStatuses: buildGlobalMarketStatuses(),
+  };
 }
+
+const HK_INDEX_SYMBOLS: ReadonlySet<string> = new Set([
+  "HSI",
+  "HSTECH",
+  "HSCEI",
+  "HSCCI",
+  "VHSI",
+  "02800",
+]);
 
 /**
  * 获取港股宽基与核心重仓龙头资产
@@ -480,11 +759,14 @@ export async function fetchGlobalPanorama(
 export async function fetchHkPanorama(
   options: CryptoNetworkOptions = { mode: "direct" }
 ): Promise<HKPanoramaData> {
-  const indexSymbols = "s_hkHSI,s_hkHSTECH,s_hkHSCEI";
-  const leaderSymbols = "s_hk00700,s_hk03690,s_hk09988,s_hk01810,s_hk01024,s_hk00941,s_hk00005,s_hk01299,s_hk00981";
+  const indexSymbols = "s_hkHSI,s_hkHSTECH,s_hkHSCEI,s_hkHSCCI,s_hkVHSI,s_hk02800";
+  const leaderSymbols =
+    "s_hk00700,s_hk03690,s_hk09988,s_hk01810,s_hk01024,s_hk00941,s_hk00005,s_hk01299,s_hk00981," +
+    "s_hk09618,s_hk09999,s_hk09888,s_hk01211,s_hk02015,s_hk09868,s_hk00388,s_hk00939,s_hk01398,s_hk02318,s_hk00883";
 
   const indices: IndexCardItem[] = [];
   const leaders: TreemapInputItem[] = [];
+  const rankCandidates: Array<PanoramaRankCardItem & { sortVal: number }> = [];
 
   try {
     const resp = await smartNetworkGet<ArrayBuffer>(`https://qt.gtimg.cn/q=${indexSymbols},${leaderSymbols}`, options, {
@@ -507,7 +789,7 @@ export async function fetchHkPanorama(
       const changeAmount = parseFloat(p[4] || "0") || 0;
       const change = parseFloat(p[5] || "0") || 0;
 
-      if (symbol === "HSI" || symbol === "HSTECH" || symbol === "HSCEI") {
+      if (HK_INDEX_SYMBOLS.has(symbol)) {
         indices.push({ symbol, name, price, change, changeAmount });
       } else {
         // p[7] 在长度守卫之外：缺失/非法时跳过该龙头，禁止 || 1 假兜底把热力图退化为等权
@@ -520,26 +802,42 @@ export async function fetchHkPanorama(
           change,
           extra: `HK$${price.toFixed(2)} (${change >= 0 ? "+" : ""}${change.toFixed(2)}%)`,
         });
+        rankCandidates.push({
+          symbol,
+          name,
+          price,
+          change,
+          metricLabel: `成交 ${formatAmount(volume)}`,
+          sortVal: volume,
+        });
       }
     }
   } catch {
     // 回退
   }
 
-  return { indices, leaders };
+  const topTurnover: PanoramaRankCardItem[] = rankCandidates
+    .sort((a, b) => b.sortVal - a.sortVal)
+    .slice(0, 6)
+    .map(({ sortVal: _sortVal, ...rest }) => rest);
+
+  return { indices, leaders, topTurnover };
 }
 
 /**
- * 获取美股三大指数与科技七巨头 (Magnificent 7)
+ * 获取美股核心基准指数与权重龙头资产
  */
 export async function fetchUsPanorama(
   options: CryptoNetworkOptions = { mode: "direct" }
 ): Promise<USPanoramaData> {
-  const indexSymbols = "s_usDJI,s_usIXIC,s_usINX";
-  const mag7Symbols = "s_usAAPL,s_usMSFT,s_usNVDA,s_usGOOGL,s_usAMZN,s_usMETA,s_usTSLA";
+  const indexSymbols = "s_usDJI,s_usIXIC,s_usINX,s_usNDX,s_usVIX,s_usIWM";
+  const mag7Symbols =
+    "s_usAAPL,s_usMSFT,s_usNVDA,s_usGOOGL,s_usAMZN,s_usMETA,s_usTSLA," +
+    "s_usAVGO,s_usTSM,s_usLLY,s_usWMT,s_usJPM,s_usV,s_usAMD,s_usXOM,s_usCOST,s_usPLTR,s_usORCL,s_usUNH,s_usNFLX";
 
   const indices: IndexCardItem[] = [];
   const mag7: TreemapInputItem[] = [];
+  const rankCandidates: Array<PanoramaRankCardItem & { sortVal: number }> = [];
 
   try {
     const resp = await smartNetworkGet<ArrayBuffer>(`https://qt.gtimg.cn/q=${indexSymbols},${mag7Symbols}`, options, {
@@ -562,8 +860,10 @@ export async function fetchUsPanorama(
       const changeAmount = parseFloat(p[4] || "0") || 0;
       const change = parseFloat(p[5] || "0") || 0;
 
-      if (symbol.startsWith(".")) {
-        indices.push({ symbol, name, price, change, changeAmount });
+      if (symbol.startsWith(".") || symbol === "IWM.AM") {
+        const displaySymbol = symbol === "IWM.AM" ? "IWM" : symbol;
+        const displayName = symbol === "IWM.AM" ? "罗素2000ETF" : name;
+        indices.push({ symbol: displaySymbol, name: displayName, price, change, changeAmount });
       } else {
         // p[8] 是市值（亿美元），在长度守卫之外：缺失/非法时跳过，禁止 || 1 假兜底
         const marketCap = p.length > 8 ? parseFloat(p[8] || "") : NaN;
@@ -576,14 +876,36 @@ export async function fetchUsPanorama(
           change,
           extra: `$${price.toFixed(2)} ｜ 市值 $${(marketCap / 1e4).toFixed(2)}万亿`,
         });
+        rankCandidates.push({
+          symbol: cleanName,
+          name,
+          price,
+          change,
+          metricLabel: `市值 $${(marketCap / 1e4).toFixed(2)}万亿`,
+          sortVal: marketCap,
+        });
       }
     }
   } catch {
     // 回退
   }
 
-  return { indices, mag7 };
+  const topMarketCap: PanoramaRankCardItem[] = rankCandidates
+    .sort((a, b) => b.sortVal - a.sortVal)
+    .slice(0, 6)
+    .map(({ sortVal: _sortVal, ...rest }) => rest);
+
+  return { indices, mag7, topMarketCap };
 }
+
+const FUND_BENCHMARK_SYMBOLS: ReadonlySet<string> = new Set([
+  "510300",
+  "588000",
+  "159915",
+  "510500",
+  "513180",
+  "518880",
+]);
 
 /**
  * 获取全市场热门 ETF 榜
@@ -591,8 +913,12 @@ export async function fetchUsPanorama(
 export async function fetchFundPanorama(
   options: CryptoNetworkOptions = { mode: "direct" }
 ): Promise<FundPanoramaData> {
-  const etfSymbols = "s_sh510050,s_sh510300,s_sh588000,s_sz159915,s_sh512480,s_sh512880,s_sh513180,s_sh513100,s_sh518880,s_sh515080";
+  const etfSymbols =
+    "s_sh510050,s_sh510300,s_sh588000,s_sz159915,s_sh512480,s_sh512880,s_sh513180,s_sh513100,s_sh518880,s_sh515080," +
+    "s_sh510500,s_sh512100,s_sh513050,s_sh512800,s_sh512690,s_sh510880,s_sh513060,s_sz159928,s_sh512170,s_sh512010,s_sh512660,s_sh515790";
+  const benchmarkEtfs: IndexCardItem[] = [];
   const popularEtfs: TreemapInputItem[] = [];
+  const rankCandidates: Array<PanoramaRankCardItem & { sortVal: number }> = [];
 
   try {
     const resp = await smartNetworkGet<ArrayBuffer>(`https://qt.gtimg.cn/q=${etfSymbols}`, options, {
@@ -612,9 +938,14 @@ export async function fetchFundPanorama(
       const name = p[1] || "";
       const symbol = p[2] || "";
       const price = parseFloat(p[3] || "0") || 0;
+      const changeAmount = parseFloat(p[4] || "0") || 0;
       const change = parseFloat(p[5] || "0") || 0;
       const turnoverWan = parseFloat(p[7] || ""); // 万元成交额；缺失/非法跳过，禁止 || 1 假兜底
       if (!Number.isFinite(turnoverWan) || turnoverWan <= 0) continue;
+
+      if (FUND_BENCHMARK_SYMBOLS.has(symbol)) {
+        benchmarkEtfs.push({ symbol, name, price, change, changeAmount });
+      }
 
       popularEtfs.push({
         id: symbol,
@@ -623,10 +954,23 @@ export async function fetchFundPanorama(
         change,
         extra: `净值: ${price.toFixed(3)} ｜ 成交: ${formatAmount(turnoverWan * 1e4)}`,
       });
+      rankCandidates.push({
+        symbol,
+        name,
+        price,
+        change,
+        metricLabel: `成交 ${formatAmount(turnoverWan * 1e4)}`,
+        sortVal: turnoverWan,
+      });
     }
   } catch {
     // 回退
   }
 
-  return { popularEtfs };
+  const topTurnover: PanoramaRankCardItem[] = rankCandidates
+    .sort((a, b) => b.sortVal - a.sortVal)
+    .slice(0, 6)
+    .map(({ sortVal: _sortVal, ...rest }) => rest);
+
+  return { benchmarkEtfs, popularEtfs, topTurnover };
 }

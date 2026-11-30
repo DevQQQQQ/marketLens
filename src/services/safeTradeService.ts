@@ -3,17 +3,24 @@ import type { MarketItem } from "../types";
 import { cryptoGet, DEFAULT_PROXY_URL, type CryptoNetworkOptions } from "./network.ts";
 import { logger, describeForLog } from "../utils/logger.ts";
 
-export interface SafeTradeTickerResponse {
+export interface SafeTradeTickerFields {
+  buy?: string;
+  sell?: string;
+  low?: string;
+  high?: string;
+  open?: string;
+  last?: string;
+  vol?: string;
+  volume?: string;
+  amount?: string;
+  price_change_percent?: string;
+}
+
+export interface SafeTradeTickerResponse extends SafeTradeTickerFields {
   at?: number;
-  ticker?: {
-    buy?: string;
-    sell?: string;
-    low?: string;
-    high?: string;
-    last?: string;
-    vol?: string;
-    price_change_percent?: string;
-  };
+  id?: string;
+  name?: string;
+  ticker?: SafeTradeTickerFields;
 }
 
 export class SafeTradeService {
@@ -62,17 +69,22 @@ export class SafeTradeService {
   }
 
   public parseTicker(rawSymbol: string, market: string, data: SafeTradeTickerResponse): MarketItem | null {
-    if (!data || !data.ticker) return null;
-    const t = data.ticker;
+    if (!data || typeof data !== "object") return null;
+    // SafeTrade /api/v2/trade/public/tickers/:market 直接返回扁平字段，同时兼容旧版 { at, ticker } 嵌套结构
+    const t = data.ticker ?? data;
     const lastPrice = parseFloat(t.last ?? "");
     if (!Number.isFinite(lastPrice) || lastPrice <= 0) return null;
 
     const rawHigh = parseFloat(t.high ?? "");
     const rawLow = parseFloat(t.low ?? "");
-    const rawVol = parseFloat(t.vol ?? "");
+    const rawOpen = parseFloat(t.open ?? "");
+    const rawVol = parseFloat(t.volume ?? t.vol ?? "");
+    const rawAmount = parseFloat(t.amount ?? "");
     const high = Number.isFinite(rawHigh) ? rawHigh : undefined;
     const low = Number.isFinite(rawLow) ? rawLow : undefined;
+    const open = Number.isFinite(rawOpen) ? rawOpen : undefined;
     const volume = Number.isFinite(rawVol) ? rawVol : undefined;
+    const turnover = Number.isFinite(rawAmount) ? rawAmount : undefined;
 
     let changePercent = 0;
     if (t.price_change_percent) {
@@ -90,7 +102,7 @@ export class SafeTradeService {
       }
     }
 
-    const name = this.formatDisplayName(market);
+    const name = (typeof data.name === "string" && data.name.trim()) ? data.name.trim() : this.formatDisplayName(market);
     const updateTime = data.at ? data.at * 1000 : Date.now();
 
     const upper = market.toUpperCase();
@@ -110,9 +122,11 @@ export class SafeTradeService {
       price: lastPrice,
       changePercent,
       change,
+      open,
       high,
       low,
       volume,
+      turnover,
       currency,
       updateTime,
       dataSource: "SafeTrade",

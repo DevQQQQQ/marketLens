@@ -184,9 +184,18 @@ export const US_HOLIDAYS = new Set<string>([
   "2026-01-01", "2026-01-19", "2026-02-16", "2026-04-03", "2026-05-25", "2026-06-19",
   "2026-07-03", "2026-09-07", "2026-11-26", "2026-12-25",
 
-  // 2027 (已对照 NYSE / NASDAQ 官方 2027 假日日历核准，共 10 个全天休市日；11-26 提前收盘不列入)
+  // 2027 (已对照 NYSE / NASDAQ 官方 2027 假日日历核准，共 10 个全天休市日；11-26 提前收盘见 US_HALF_DAYS)
   "2027-01-01", "2027-01-18", "2027-02-15", "2027-03-26", "2027-05-31", "2027-06-18",
   "2027-07-05", "2027-09-06", "2027-11-25", "2027-12-24",
+]);
+
+/**
+ * 美股半日市日历（NYSE / NASDAQ Early Close，13:00 ET 提前收盘）：
+ * 仅覆盖当前至 2027 年底（2026 感恩节次日/平安夜、2027 感恩节次日；2027-12-24 为全天休市）。
+ */
+export const US_HALF_DAYS = new Set<string>([
+  "2026-11-27", "2026-12-24",
+  "2027-11-26",
 ]);
 
 export const MAX_COVERED_HOLIDAY_YEAR = 2027;
@@ -230,6 +239,25 @@ export function checkHolidayCoverage(
     );
   }
   return true;
+}
+
+/**
+ * 供状态栏 Tooltip 展示日历覆盖健康状态：
+ * - "expired"：已超过 MAX_COVERED_HOLIDAY_YEAR
+ * - "expiring"：已进入最后覆盖年份的 Q4（10~12 月）
+ * - "ok"：日历覆盖充足
+ */
+export function getHolidayCalendarStatus(date: Date = new Date()): "ok" | "expiring" | "expired" {
+  const dateStr = getZonedDateString(beijingDateFormatter, date);
+  const year = Number(dateStr.slice(0, 4));
+  const month = Number(dateStr.slice(5, 7));
+  if (year > MAX_COVERED_HOLIDAY_YEAR) {
+    return "expired";
+  }
+  if (year === MAX_COVERED_HOLIDAY_YEAR && month >= 10) {
+    return "expiring";
+  }
+  return "ok";
 }
 
 export function isAShareHoliday(date: Date = new Date()): boolean {
@@ -306,7 +334,7 @@ export function isHKMarketOpen(date?: Date): boolean {
 /**
  * 校验当前是否处于美股交易时段（严格按美东时间 America/New_York 判定）：
  * - 排除周末与法定休市日
- * - 规则：美东时间周一至周五 09:00 ~ 16:30（覆盖盘前缓冲、09:30~16:00 常规交易及收盘清算）
+ * - 规则：美东时间周一至周五 09:00 ~ 16:30（半日市 09:00 ~ 13:30）
  * - 优势：底层由时区数据库自适应夏令时与冬令时，无需复杂跨天推算，周六日全天闭市。
  */
 export function isUSMarketOpen(date?: Date): boolean {
@@ -316,6 +344,9 @@ export function isUSMarketOpen(date?: Date): boolean {
   }
   const { day, totalMinutes } = getZonedTimeParts(newYorkFormatter, targetDate);
   if (day === 0 || day === 6) { return false; }
+  if (US_HALF_DAYS.has(getZonedDateString(newYorkDateFormatter, targetDate))) {
+    return totalMinutes >= 9 * 60 && totalMinutes <= 13 * 60 + 30;
+  }
   return totalMinutes >= 9 * 60 && totalMinutes <= 16 * 60 + 30;
 }
 

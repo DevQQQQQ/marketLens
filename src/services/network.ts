@@ -23,6 +23,8 @@ export interface ProxyStatus {
 export interface NetworkRequestConfig {
   timeout?: number;
   maxRedirects?: number;
+  /** 单次响应体允许的最大字节数（默认 MAX_RESPONSE_BYTES = 20MB），超限立即中断并拒绝 */
+  maxResponseBytes?: number;
   headers?: Record<string, string>;
   responseType?: "json" | "text" | "arraybuffer";
   proxy?: { host: string; port: number; protocol?: string; auth?: { username: string; password: string } } | false;
@@ -103,6 +105,8 @@ export const QUICK_PROXY_PROBE_TIMEOUT_MS = 1500;
 export const PORT_PROBE_TIMEOUT_MS = 600;
 /** 行情请求最大重定向跳数 */
 export const MAX_REDIRECTS = 3;
+/** 单次 HTTP 响应体最大允许字节数（20 MB，防止异常/恶意超大响应导致内存溢出） */
+export const MAX_RESPONSE_BYTES = 20 * 1024 * 1024;
 
 /** 网关透明代理探活超时（毫秒） */
 export const GATEWAY_PROBE_TIMEOUT_MS = 1500;
@@ -497,11 +501,38 @@ async function executeNativeGet<T>(
   }
 
   return new Promise((resolve, reject) => {
+    const maxBytes = config.maxResponseBytes ?? MAX_RESPONSE_BYTES;
+    let settled = false;
+    const settleReject = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    };
+    const settleResolve = (val: NetworkResponse<T>) => {
+      if (settled) return;
+      settled = true;
+      resolve(val);
+    };
+
     const client = isHttps ? https : http;
     const req = client.request(reqOptions, (res) => {
       const chunks: Buffer[] = [];
-      res.on("data", (chunk: Buffer) => chunks.push(chunk));
+      let totalBytes = 0;
+
+      res.on("data", (chunk: Buffer) => {
+        if (settled) return;
+        totalBytes += chunk.length;
+        if (totalBytes > maxBytes) {
+          res.destroy();
+          req.destroy();
+          settleReject(new Error(`Response body exceeded maximum allowed size (${maxBytes} bytes)`));
+          return;
+        }
+        chunks.push(chunk);
+      });
+
       res.on("end", () => {
+        if (settled) return;
         const rawBuffer = Buffer.concat(chunks);
         const respHeaders: Record<string, string> = {};
         for (const [k, v] of Object.entries(res.headers)) {
@@ -513,19 +544,27 @@ async function executeNativeGet<T>(
         const statusCode = res.statusCode || 200;
         const statusText = res.statusMessage || "OK";
 
-        // 自动跟随 301 / 302 / 307 / 308 重定向
+        // 自动跟随 301 / 302 / 307 / 308 重定向（仅允许 http / https 协议）
         if (
           statusCode >= 300 &&
           statusCode < 400 &&
           res.headers.location &&
           redirectsRemaining > 0
         ) {
+          let nextUrlObj: URL | undefined;
           try {
-            const nextUrl = new URL(res.headers.location, targetUrlStr).toString();
-            executeNativeGet<T>(nextUrl, config, proxy, redirectsRemaining - 1).then(resolve, reject);
-            return;
+            nextUrlObj = new URL(res.headers.location, targetUrlStr);
           } catch {
-            // URL 格式异常时继续向下按常规状态码处理
+            nextUrlObj = undefined;
+          }
+          if (nextUrlObj) {
+            if (nextUrlObj.protocol !== "http:" && nextUrlObj.protocol !== "https:") {
+              settleReject(new Error(`Unsupported redirect protocol: ${nextUrlObj.protocol}`));
+              return;
+            }
+            settled = true;
+            executeNativeGet<T>(nextUrlObj.toString(), config, proxy, redirectsRemaining - 1).then(resolve, reject);
+            return;
           }
         }
 
@@ -555,11 +594,11 @@ async function executeNativeGet<T>(
 
         // 若 HTTP 状态码不是 2xx，抛出 HttpError 以对齐 AxiosError 契约
         if (statusCode < 200 || statusCode >= 300) {
-          reject(new HttpError(statusCode, statusText, parsedData, respHeaders));
+          settleReject(new HttpError(statusCode, statusText, parsedData, respHeaders));
           return;
         }
 
-        resolve({
+        settleResolve({
           data: parsedData as T,
           status: statusCode,
           statusText,
@@ -569,10 +608,10 @@ async function executeNativeGet<T>(
       });
     });
 
-    req.on("error", reject);
+    req.on("error", (err) => settleReject(err instanceof Error ? err : new Error(String(err))));
     req.on("timeout", () => {
       req.destroy();
-      reject(new Error(`Request timeout after ${timeoutMs}ms: ${targetUrlStr}`));
+      settleReject(new Error(`Request timeout after ${timeoutMs}ms: ${targetUrlStr}`));
     });
 
     req.end();

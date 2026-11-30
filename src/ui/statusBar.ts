@@ -6,6 +6,7 @@ import type { MarketItem } from "../types/index.ts";
 import { getProxyStatus } from "../services/network.ts";
 import { escapeMarkdownInline, toMarkdownCodeSpan, currencyPrefix, currencySuffix, type HoldingItemQuote } from "../utils/symbolHelper.ts";
 import { isDisplayMasked } from "../utils/maskState.ts";
+import { isAShareMarketOpen, isHKMarketOpen, isUSMarketOpen, getHolidayCalendarStatus } from "../utils/marketHours.ts";
 import { closePortfolioHud } from "./portfolioHud.ts";
 import { MarketPanoramaWebviewPanel } from "./panoramaWebview.ts";
 import {
@@ -70,6 +71,18 @@ function camoBranch(item: MarketItem): string {
   return CAMO_BRANCHES[symbolHash(item.symbol) % CAMO_BRANCHES.length];
 }
 
+const STALE_THRESHOLD_MS = 180_000;
+
+function isQuoteMarketOpen(q: MarketItem, now: Date): boolean {
+  if (q.type === "CRYPTO" || q.type === "BSC_TOKEN" || q.type === "ALPHA_TOKEN") {
+    return true;
+  }
+  if (q.type === "A_SHARE") return isAShareMarketOpen(now);
+  if (q.type === "HK_STOCK") return isHKMarketOpen(now);
+  if (q.type === "US_STOCK") return isUSMarketOpen(now);
+  return false;
+}
+
 // ────────────────────────────────────────────────────────────────
 //  StatusBar 主类
 // ────────────────────────────────────────────────────────────────
@@ -109,26 +122,29 @@ export class StatusBar implements vscode.Disposable {
   // 网络退避状态（用于状态栏 Tooltip 提示）
   private networkBackoffFailures = 0;
   private networkBackoffSeconds = 0;
+  private tencentFailures = 0;
+  private tencentFailedSections: string[] = [];
 
   // 轮播
   private carouselIndex = 0;
   private carouselTimer: ReturnType<typeof setInterval> | undefined;
-  private static readonly CAROUSEL_INTERVAL = 3000;
-  private static readonly INLINE_MAX = 3; // ≤3 个时全部显示，>3 时轮播
+  private carouselIntervalSeconds = 3;
+  private carouselTimerIntervalSeconds: number | undefined;
+  private inlineMax = 3; // ≤inlineMax 个时全部显示，>inlineMax 时轮播
 
   // ── 构造 ────────────────────────────────────────────────────────
 
   constructor(options: StatusBarOptions) {
     this.maskMode    = options.maskMode;
     this.colorNeutral = options.colorNeutral;
-    this.colorScheme  = options.colorScheme || "greenUpRedDown";
+    this.colorScheme  = options.colorScheme || "redUpGreenDown";
 
     // 1. 行情条 (priority 100)
     this.barItem = vscode.window.createStatusBarItem(
       vscode.StatusBarAlignment.Left,
       100
     );
-    this.barItem.command = "marketlens.refresh";
+    this.barItem.command = "marketlens.watchlist.focus";
     this.barItem.text    = "$(graph-line) MarketLens…";
     this.barItem.show();
 
@@ -137,7 +153,7 @@ export class StatusBar implements vscode.Disposable {
       vscode.StatusBarAlignment.Left,
       99
     );
-    this.holdingBarItem.command = "marketlens.openSettings";
+    this.holdingBarItem.command = "marketlens.showPortfolioSummary";
     this.holdingBarItem.text    = "";
   }
 
@@ -157,12 +173,53 @@ export class StatusBar implements vscode.Disposable {
     }
   }
 
+  /** 同步腾讯行情通道局部故障状态到状态栏悬停提示 */
+  setTencentStatus(consecutiveFailures: number, failedSections: string[] = []): void {
+    const nextFailures = Math.max(0, consecutiveFailures);
+    const nextSections = failedSections.join("、");
+    if (this.tencentFailures === nextFailures && this.tencentFailedSections.join("、") === nextSections) {
+      return;
+    }
+    this.tencentFailures = nextFailures;
+    this.tencentFailedSections = [...failedSections];
+    if (!this.bossKeyActive && this.quotes.length > 0 && !this.flashAlertTimer) {
+      this.render();
+    }
+  }
+
+  /** 更新状态栏行情轮播间隔（秒）与平铺上限 */
+  setCarouselConfig(intervalSeconds: number, inlineMax: number): void {
+    const nextInterval = Number.isFinite(intervalSeconds)
+      ? Math.min(60, Math.max(1, Math.round(intervalSeconds)))
+      : 3;
+    const nextInlineMax = Number.isFinite(inlineMax)
+      ? Math.min(5, Math.max(1, Math.round(inlineMax)))
+      : 3;
+    if (nextInterval === this.carouselIntervalSeconds && nextInlineMax === this.inlineMax) {
+      return;
+    }
+    this.carouselIntervalSeconds = nextInterval;
+    this.inlineMax = nextInlineMax;
+    if (!this.bossKeyActive && this.quotes.length > 0) {
+      this.restartCarousel();
+      if (!this.flashAlertTimer) {
+        this.render();
+      }
+    }
+  }
+
   /** 更新全量行情数据，触发显示刷新 */
   setQuotes(quotes: MarketItem[]): void {
     const prevCount = this.quotes.length;
     this.quotes = quotes;
     if (this.quotes.length > 0) {
-      this.lastFetchTimestamp = Date.now();
+      let maxUpdateTime = 0;
+      for (const q of this.quotes) {
+        if (typeof q.updateTime === "number" && Number.isFinite(q.updateTime) && q.updateTime > maxUpdateTime) {
+          maxUpdateTime = q.updateTime;
+        }
+      }
+      this.lastFetchTimestamp = maxUpdateTime > 0 ? maxUpdateTime : Date.now();
     }
     if (this.quotes.length === 0) {
       this.carouselIndex = 0;
@@ -307,9 +364,9 @@ export class StatusBar implements vscode.Disposable {
     }
   }
 
-  /** 切换涨跌配色方案（绿涨红跌 / 红涨绿跌） */
+  /** 切换涨跌配色方案（红涨绿跌 / 绿涨红跌） */
   setColorScheme(scheme: "greenUpRedDown" | "redUpGreenDown"): void {
-    this.colorScheme = scheme || "greenUpRedDown";
+    this.colorScheme = scheme || "redUpGreenDown";
     this.render();
     if (!this.displayMasked && this.holdings.length > 0) {
       this.renderHolding();
@@ -384,14 +441,17 @@ export class StatusBar implements vscode.Disposable {
       this.stopCarousel();
       return;
     }
-    if (this.quotes.length > StatusBar.INLINE_MAX) {
-      if (!this.carouselTimer) {
-        this.carouselTimer = setInterval(() => {
-          this.carouselIndex =
-            (this.carouselIndex + 1) % this.quotes.length;
-          this.render();
-        }, StatusBar.CAROUSEL_INTERVAL);
+    if (this.quotes.length > this.inlineMax) {
+      if (this.carouselTimer !== undefined && this.carouselTimerIntervalSeconds === this.carouselIntervalSeconds) {
+        return;
       }
+      this.stopCarousel();
+      this.carouselTimerIntervalSeconds = this.carouselIntervalSeconds;
+      this.carouselTimer = setInterval(() => {
+        this.carouselIndex =
+          (this.carouselIndex + 1) % this.quotes.length;
+        this.render();
+      }, this.carouselIntervalSeconds * 1000);
     } else {
       this.stopCarousel();
     }
@@ -401,10 +461,27 @@ export class StatusBar implements vscode.Disposable {
     if (this.carouselTimer !== undefined) {
       clearInterval(this.carouselTimer);
       this.carouselTimer = undefined;
+      this.carouselTimerIntervalSeconds = undefined;
     }
   }
 
   // ── 渲染 ────────────────────────────────────────────────────────
+
+  private hasStaleActiveQuote(nowMs: number = Date.now()): boolean {
+    const now = new Date(nowMs);
+    for (const q of this.quotes) {
+      if (
+        typeof q.updateTime === "number" &&
+        Number.isFinite(q.updateTime) &&
+        q.updateTime > 0 &&
+        isQuoteMarketOpen(q, now) &&
+        nowMs - q.updateTime > STALE_THRESHOLD_MS
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
 
   private render(): void {
     if (this.bossKeyActive || this.quotes.length === 0) {
@@ -416,7 +493,7 @@ export class StatusBar implements vscode.Disposable {
 
     // 决定要显示哪些条目
     let visible: MarketItem[];
-    const needCarousel = this.quotes.length > StatusBar.INLINE_MAX;
+    const needCarousel = this.quotes.length > this.inlineMax;
     if (needCarousel) {
       visible = [this.quotes[this.carouselIndex]]; // 轮播模式：一次显示 1 条
     } else {
@@ -447,12 +524,22 @@ export class StatusBar implements vscode.Disposable {
       ? ` (${this.carouselIndex + 1}/${this.quotes.length})`
       : "";
 
-    this.barItem.text = `$(graph-line) ${parts.join("  |  ")}${suffix}`;
+    const isStale = this.hasStaleActiveQuote();
+    const prefixIcon = isStale ? "$(warning)" : "$(graph-line)";
+    this.barItem.command = "marketlens.watchlist.focus";
+    this.barItem.text = `${prefixIcon} ${parts.join("  |  ")}${suffix}`;
 
-    let tip = "MarketLens — 点击立即刷新";
+    let tip = "MarketLens — 点击定位自选看板";
     if (this.lastFetchTimestamp) {
-      const timeStr = new Date(this.lastFetchTimestamp).toLocaleTimeString("zh-CN", { hour12: false });
+      const tsDate = new Date(this.lastFetchTimestamp);
+      const isSameDay = tsDate.toDateString() === new Date().toDateString();
+      const timeStr = isSameDay
+        ? tsDate.toLocaleTimeString("zh-CN", { hour12: false })
+        : tsDate.toLocaleString("zh-CN", { hour12: false });
       tip += `\n🕒 最后刷新: ${timeStr}`;
+    }
+    if (isStale) {
+      tip += `\n⏳ 数据陈旧：交易时段内已超过 3 分钟未更新（可能为离线缓存或网络延迟）`;
     }
     const proxyStatus = getProxyStatus();
     if (proxyStatus.inCooldown) {
@@ -465,24 +552,37 @@ export class StatusBar implements vscode.Disposable {
     if (this.networkBackoffFailures >= 2) {
       const retryHint = this.networkBackoffSeconds > 0 ? `，${this.networkBackoffSeconds}s 后重试` : "";
       tip += `\n⚠️ 行情连接异常，已进入退避重试 (连续失败 ${this.networkBackoffFailures} 次${retryHint})`;
+    } else if (this.tencentFailures >= 2 && this.tencentFailedSections.length > 0) {
+      tip += `\n⚠️ 腾讯行情通道异常 (${this.tencentFailedSections.join("、")} 连续失败 ${this.tencentFailures} 次)`;
+    }
+    const calStatus = getHolidayCalendarStatus();
+    if (calStatus === "expired") {
+      tip += `\n📅 休市日历已超出覆盖年份，请升级插件以防假日误判`;
+    } else if (calStatus === "expiring") {
+      tip += `\n📅 休市日历即将到期，建议年底前升级插件`;
     }
     this.barItem.tooltip = tip;
     this.applyColor(visible[0]);
   }
 
   /**
-   * 伪装模式：把价格、名称全部替换为 git/build 风格文本。
-   * 示例：git:(main) build: 79.6k | dep: 2.5k  [1/5]
+   * 伪装模式：把价格、名称全部替换为 git/build 风格文本，并用 diff 行数无损编码涨跌方向与幅度。
+   * 示例：git:(main) build: 79.6k (+21) | dep: 2.5k (-15)  [1/5]
    */
   private renderCamouflage(visible: MarketItem[], carousel: boolean): void {
     const branch = camoBranch(visible[0]);
-    const parts  = visible.map((q) => `${camoLabel(q)}: ${toCamoPrice(q.price)}`);
+    const parts = visible.map((q) => {
+      const pct = Number.isFinite(q.changePercent) ? q.changePercent : 0;
+      const diffLines = Math.round(Math.abs(pct) * 10);
+      const diffTag = pct > 0 ? `+${diffLines}` : pct < 0 ? `-${diffLines}` : "+0";
+      return `${camoLabel(q)}: ${toCamoPrice(q.price)} (${diffTag})`;
+    });
     const countPart = carousel
       ? ` [${this.carouselIndex + 1}/${this.quotes.length}]`
       : "";
     this.barItem.text = `$(git-branch) ${branch}${countPart}  ${parts.join("  |  ")}`;
-    // 伪装态下 tooltip 必须一并收敛：文本已伪装成 git 分支，若 tooltip 仍写「MarketLens」
-    // 则鼠标悬停即自曝，伪装防线形同虚设（AGENTS.md §5.4）。
+    // 伪装态下 tooltip 与点击命令必须一并收敛，防止悬停或误触自曝（AGENTS.md §5.4）
+    this.barItem.command = undefined;
     this.barItem.tooltip = undefined;
     // 伪装模式下强制无色
     this.barItem.backgroundColor = undefined;
@@ -493,8 +593,8 @@ export class StatusBar implements vscode.Disposable {
    * 应用涨跌颜色
    * - colorNeutral 开启时：强制无色（白色/主题默认色），不刺眼
    * - 正常时：
-   *   - greenUpRedDown (默认，国际习惯)：下跌使用状态栏红色背景，上涨恢复默认
-   *   - redUpGreenDown (国内习惯)：上涨使用状态栏红色背景，下跌恢复默认
+   *   - redUpGreenDown (默认，国内习惯)：上涨使用状态栏红色背景，下跌恢复默认
+   *   - greenUpRedDown (国际习惯)：下跌使用状态栏红色背景，上涨恢复默认
    */
   private applyColor(quote: MarketItem | undefined): void {
     if (!quote || this.colorNeutral) {
@@ -744,7 +844,7 @@ export class StatusBar implements vscode.Disposable {
       md.appendMarkdown(`- **${escapeMarkdownInline(h.name)}** (${toMarkdownCodeSpan(h.symbol)}): 成本 ${s}${toDisplayPrice(h.cost)}${suf} ｜ 现价 ${s}${toDisplayPrice(h.price)}${suf} ｜ 浮盈: **${pSign}${s}${pFmt}${suf} (${rSign}${rFmt}%)**${currentIndicator}\n`);
     }
 
-    md.appendMarkdown(`\n_点击打开「通用与全局设置」调整持仓轮播开关与间隔 (当前 ${this.holdingInterval}s)_`);
+    md.appendMarkdown(`\n_点击查看持仓总资产总账 (Alt+P) · 轮播间隔 ${this.holdingInterval}s_`);
     return md;
   }
 

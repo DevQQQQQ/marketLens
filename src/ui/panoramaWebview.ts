@@ -16,12 +16,16 @@ import {
   fetchFundPanorama,
 } from "../services/panoramaService.ts";
 import { logger } from "../utils/logger.ts";
+import type { ColorScheme } from "../types/index.ts";
+import { readConfig } from "../utils/config.ts";
 
 // 与 panoramaHtml.ts 的 data-tab 集合一致；Webview 消息按不可信输入处理
 const PANORAMA_TABS: ReadonlySet<string> = new Set(["ashare", "crypto", "global", "hk", "us", "fund"]);
 
 export class MarketPanoramaWebviewPanel {
   public static currentPanel: MarketPanoramaWebviewPanel | undefined;
+  private static readonly TAB_CACHE_TTL_MS = 15_000;
+  private static readonly _tabCache = new Map<string, { data: Record<string, unknown>; fetchedAt: number }>();
   private readonly _panel: vscode.WebviewPanel;
   private readonly _disposables: vscode.Disposable[] = [];
   private _activeTab: string = "ashare";
@@ -30,6 +34,7 @@ export class MarketPanoramaWebviewPanel {
   private _containerWidth: number = 600;
   private _fullWidth: number = 1000;
   private _containerHeight: number = 420;
+  private _colorScheme: ColorScheme = "redUpGreenDown";
   private readonly _tabRefreshSeq = new Map<string, number>();
 
   public static createOrShow(extensionUri: vscode.Uri): void {
@@ -63,13 +68,28 @@ export class MarketPanoramaWebviewPanel {
     }
   }
 
+  /**
+   * 实时同步涨跌配色方案到已打开的行情中心面板
+   */
+  public static setColorScheme(colorScheme: ColorScheme): void {
+    MarketPanoramaWebviewPanel._tabCache.delete("ashare");
+    const panel = MarketPanoramaWebviewPanel.currentPanel;
+    if (!panel || panel._isDisposed) return;
+    panel._colorScheme = colorScheme === "greenUpRedDown" ? "greenUpRedDown" : "redUpGreenDown";
+    void panel._panel.webview.postMessage({ type: "colorScheme", colorScheme: panel._colorScheme });
+    if (panel._activeTab === "ashare") {
+      void panel.refreshCurrentTab(true);
+    }
+  }
+
   private constructor(panel: vscode.WebviewPanel, _extensionUri: vscode.Uri) {
     this._panel = panel;
+    this._colorScheme = readConfig().colorScheme;
     this._panel.onDidDispose(() => this.dispose(), null, this._disposables);
 
     const nonce = crypto.randomBytes(16).toString("base64");
     const cspSource = this._panel.webview.cspSource;
-    this._panel.webview.html = getPanoramaHtml({ nonce, cspSource });
+    this._panel.webview.html = getPanoramaHtml({ nonce, cspSource, colorScheme: this._colorScheme });
 
     this._panel.webview.onDidReceiveMessage(
       async (message) => {
@@ -87,7 +107,11 @@ export class MarketPanoramaWebviewPanel {
             }
             break;
           case "refresh":
-            void this.refreshCurrentTab();
+            if (typeof message.tab === "string" && PANORAMA_TABS.has(message.tab)) {
+              this._activeTab = message.tab;
+            }
+            void this.refreshCurrentTab(true);
+            this.setupPolling();
             break;
           case "resize":
             if (typeof message.width === "number" && Number.isFinite(message.width) && message.width > 200) {
@@ -134,95 +158,106 @@ export class MarketPanoramaWebviewPanel {
     }, interval);
   }
 
-  public async refreshCurrentTab(): Promise<void> {
+  private postTabData(tab: string, data: Record<string, unknown>, skipCache: boolean = false): void {
+    if (!skipCache) {
+      MarketPanoramaWebviewPanel._tabCache.set(tab, { data, fetchedAt: Date.now() });
+    }
+    this._panel.webview.postMessage({ type: tab, data });
+  }
+
+  public async refreshCurrentTab(force: boolean = false): Promise<void> {
     if (this._isDisposed) return;
 
     const tab = this._activeTab;
+    const cached = MarketPanoramaWebviewPanel._tabCache.get(tab);
+    if (cached) {
+      this._panel.webview.postMessage({ type: tab, data: cached.data });
+      if (!force && Date.now() - cached.fetchedAt < MarketPanoramaWebviewPanel.TAB_CACHE_TTL_MS) {
+        return;
+      }
+    }
+
     const seq = (this._tabRefreshSeq.get(tab) ?? 0) + 1;
     this._tabRefreshSeq.set(tab, seq);
     const isStale = () => this._isDisposed || this._tabRefreshSeq.get(tab) !== seq;
 
     try {
+      const cfg = readConfig();
       if (tab === "ashare") {
-        const raw = await fetchASharePanorama();
+        const raw = await fetchASharePanorama({ mode: cfg.aShare.networkMode, proxyUrl: cfg.aShare.proxyUrl });
         if (isStale()) return;
 
         // 计算 SVG 直方图与 Treemap 几何布局
-        const distributionSvg = renderDistributionSvg(raw.distribution, 310, 160);
+        const distributionSvg = renderDistributionSvg(raw.distribution, 310, 160, this._colorScheme);
         const sectorRects = computeSquarifiedTreemap(raw.sectors, this._containerWidth, this._containerHeight);
 
-        this._panel.webview.postMessage({
-          type: "ashare",
-          data: {
-            distribution: raw.distribution,
-            distributionSvg,
-            sectors: sectorRects,
-            topInflows: raw.topInflows,
-            topOutflows: raw.topOutflows,
-          },
+        this.postTabData("ashare", {
+          distribution: raw.distribution,
+          distributionSvg,
+          sectors: sectorRects,
+          topInflows: raw.topInflows,
+          topOutflows: raw.topOutflows,
+          indices: raw.indices,
+          topSectors: raw.topSectors,
         });
       } else if (tab === "crypto") {
-        const raw = await fetchCryptoPanorama();
+        const raw = await fetchCryptoPanorama({ mode: cfg.binance.networkMode, proxyUrl: cfg.binance.proxyUrl });
         if (isStale()) return;
 
         const fearGreedSvg = renderFearGreedGaugeSvg(raw.fearGreed, 240, 140);
-        const cryptoRects = computeSquarifiedTreemap(raw.heatmap, this._containerWidth, this._containerHeight);
+        const cryptoRects = computeSquarifiedTreemap(raw.heatmap, this._fullWidth, this._containerHeight);
 
-        this._panel.webview.postMessage({
-          type: "crypto",
-          data: {
+        this.postTabData(
+          "crypto",
+          {
             fearGreed: raw.fearGreed,
             fearGreedSvg,
             heatmap: cryptoRects,
             topGainers: raw.topGainers,
             topLosers: raw.topLosers,
+            topVolume: raw.topVolume,
           },
-        });
+          raw.heatmap.length === 0 && raw.topVolume.length === 0
+        );
       } else if (tab === "global") {
-        const raw = await fetchGlobalPanorama();
+        const raw = await fetchGlobalPanorama({ mode: cfg.usStock.networkMode, proxyUrl: cfg.usStock.proxyUrl });
         if (isStale()) return;
 
-        this._panel.webview.postMessage({
-          type: "global",
-          data: {
-            indices: raw.indices,
-            commodities: raw.commodities,
-          },
+        this.postTabData("global", {
+          indices: raw.indices,
+          commodities: raw.commodities,
+          fxRates: raw.fxRates,
+          marketStatuses: raw.marketStatuses,
         });
       } else if (tab === "hk") {
-        const raw = await fetchHkPanorama();
+        const raw = await fetchHkPanorama({ mode: cfg.hkStock.networkMode, proxyUrl: cfg.hkStock.proxyUrl });
         if (isStale()) return;
 
         const leaderRects = computeSquarifiedTreemap(raw.leaders, this._fullWidth, this._containerHeight);
-        this._panel.webview.postMessage({
-          type: "hk",
-          data: {
-            indices: raw.indices,
-            leaders: leaderRects,
-          },
+        this.postTabData("hk", {
+          indices: raw.indices,
+          leaders: leaderRects,
+          topTurnover: raw.topTurnover,
         });
       } else if (tab === "us") {
-        const raw = await fetchUsPanorama();
+        const raw = await fetchUsPanorama({ mode: cfg.usStock.networkMode, proxyUrl: cfg.usStock.proxyUrl });
         if (isStale()) return;
 
         const mag7Rects = computeSquarifiedTreemap(raw.mag7, this._fullWidth, this._containerHeight);
-        this._panel.webview.postMessage({
-          type: "us",
-          data: {
-            indices: raw.indices,
-            mag7: mag7Rects,
-          },
+        this.postTabData("us", {
+          indices: raw.indices,
+          mag7: mag7Rects,
+          topMarketCap: raw.topMarketCap,
         });
       } else if (tab === "fund") {
-        const raw = await fetchFundPanorama();
+        const raw = await fetchFundPanorama({ mode: cfg.fund.networkMode, proxyUrl: cfg.fund.proxyUrl });
         if (isStale()) return;
 
         const etfRects = computeSquarifiedTreemap(raw.popularEtfs, this._fullWidth, this._containerHeight);
-        this._panel.webview.postMessage({
-          type: "fund",
-          data: {
-            popularEtfs: etfRects,
-          },
+        this.postTabData("fund", {
+          benchmarkEtfs: raw.benchmarkEtfs,
+          popularEtfs: etfRects,
+          topTurnover: raw.topTurnover,
         });
       }
     } catch (err) {

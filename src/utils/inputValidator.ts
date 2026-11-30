@@ -60,7 +60,7 @@ export function validateAndParseInput(input: string): { error?: string; parsed?:
     return { error: "检测到输入为链上交易详情 (Tx Hash)，请粘贴代币合约地址 (Token Contract) 或代币详情页链接" };
   }
 
-  // SafeTrade 网页 URL（如 https://safetrade.com/exchange/PRL-USDT 或 /trade/prlusdt）
+  // SafeTrade 网页 URL（如 https://safetrade.com/exchange/PEARL-USDT 或 /trade/pearlusdt）
   const safeTradeUrlMatch = trimmed.match(/safetrade\.com\/(?:exchange|trade)\/([a-zA-Z0-9_\-]+)/i);
   if (safeTradeUrlMatch && safeTradeUrlMatch[1]) {
     const market = safeTradeUrlMatch[1].toLowerCase().replace(/[\-_]/g, "");
@@ -74,7 +74,7 @@ export function validateAndParseInput(input: string): { error?: string; parsed?:
     };
   }
 
-  // SafeTrade 显式前缀（如 safetrade:prlusdt 或 safetrade:pearl-usdt）
+  // SafeTrade 显式前缀（如 safetrade:pearlusdt 或 safetrade:pearl-usdt）
   const safeTradeMatch = trimmed.match(/^safetrade:([a-zA-Z0-9_\-]+)$/i);
   if (safeTradeMatch && safeTradeMatch[1]) {
     const market = safeTradeMatch[1].toLowerCase().replace(/[\-_]/g, "");

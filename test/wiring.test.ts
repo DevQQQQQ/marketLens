@@ -83,7 +83,7 @@ void test("config - readConfig 端到端读取与默认值回退", async () => {
   assert.strictEqual(cfg1.refreshInterval, 5000);
   assert.strictEqual(cfg1.maskMode, false);
   assert.strictEqual(cfg1.colorNeutral, false);
-  assert.strictEqual(cfg1.colorScheme, "greenUpRedDown");
+  assert.strictEqual(cfg1.colorScheme, "redUpGreenDown");
   assert.strictEqual(cfg1.fund.networkMode, "direct");
   assert.strictEqual(cfg1.binance.networkMode, "proxy");
 
@@ -367,6 +367,70 @@ void test("StatusBar - 正常渲染、轮播、伪装与老板键模式", async 
   bar.hide();
   bar.dispose();
   assert.strictEqual(bar.isCarouselRunning(), false, "dispose 后轮播定时器必须停止");
+});
+
+void test("StatusBar - 点击命令、轮播上限配置与交易时段陈旧数据提示", async () => {
+  const { StatusBar } = await import("../src/ui/statusBar.ts");
+  const createdItems: any[] = [];
+  const origCreate = vscode.window.createStatusBarItem;
+  (vscode.window as any).createStatusBarItem = (alignment: any, priority: number) => {
+    const item = origCreate.call(vscode.window, alignment, priority);
+    createdItems.push(item);
+    return item;
+  };
+
+  try {
+    const bar = new StatusBar({
+      maskMode: false,
+      colorNeutral: false,
+      colorScheme: "redUpGreenDown",
+    });
+    const quoteBarItem = createdItems[0];
+    const holdingBarItem = createdItems[1];
+    assert.strictEqual(quoteBarItem.command, "marketlens.watchlist.focus", "行情条点击应聚焦自选看板");
+    assert.strictEqual(holdingBarItem.command, "marketlens.showPortfolioSummary", "持仓条点击应打开总账浮窗");
+
+    // 1. 新鲜行情（updateTime 为 10 秒前）：不显示陈旧标记，tooltip 展示真实时间
+    const freshTs = Date.now() - 10_000;
+    const freshQuotes: MarketItem[] = [
+      { id: "BTCUSDT", symbol: "BTCUSDT", name: "BTC", type: "CRYPTO", price: 65000, changePercent: 1.2, updateTime: freshTs },
+      { id: "ETHUSDT", symbol: "ETHUSDT", name: "ETH", type: "CRYPTO", price: 3200, changePercent: 0.5, updateTime: freshTs },
+      { id: "SOLUSDT", symbol: "SOLUSDT", name: "SOL", type: "CRYPTO", price: 150, changePercent: -0.3, updateTime: freshTs },
+      { id: "BNBUSDT", symbol: "BNBUSDT", name: "BNB", type: "CRYPTO", price: 600, changePercent: 0.8, updateTime: freshTs },
+    ];
+    bar.setCarouselConfig(5, 5);
+    bar.setQuotes(freshQuotes);
+    assert.strictEqual(bar.isCarouselRunning(), false, "4 只标的小于 inlineMax=5 时不应启动轮播");
+    assert.ok(String(quoteBarItem.text).startsWith("$(graph-line) "), "新鲜行情不应显示警告图标");
+    assert.ok(!String(quoteBarItem.tooltip).includes("数据陈旧"), "新鲜行情 tooltip 不应包含陈旧提示");
+
+    // 2. 下调 inlineMax 为 2 -> 启动轮播
+    bar.setCarouselConfig(2, 2);
+    assert.strictEqual(bar.isCarouselRunning(), true, "4 只标的大于 inlineMax=2 时应启动轮播");
+
+    // 3. 伪装模式下点击命令必须清空，且文本用 diff 行数编码涨跌方向
+    bar.setMaskMode(true);
+    assert.strictEqual(quoteBarItem.command, undefined, "伪装模式下行情条不得暴露点击命令");
+    assert.ok(String(quoteBarItem.text).includes("(+12)"), "伪装模式应编码上涨方向 (+12)");
+    bar.setMaskMode(false);
+    assert.strictEqual(quoteBarItem.command, "marketlens.watchlist.focus", "退出伪装模式后恢复点击命令");
+
+    // 4. 陈旧行情（7x24 加密市场 updateTime 为 10 分钟前）：状态栏与 tooltip 必须提示陈旧
+    const staleTs = Date.now() - 10 * 60_000;
+    bar.setQuotes([
+      { id: "BTCUSDT", symbol: "BTCUSDT", name: "BTC", type: "CRYPTO", price: 65000, changePercent: 1.2, updateTime: staleTs },
+    ]);
+    assert.ok(String(quoteBarItem.text).startsWith("$(warning) "), "交易时段内陈旧数据必须显示警告图标");
+    assert.ok(String(quoteBarItem.tooltip).includes("数据陈旧"), "陈旧数据 tooltip 必须包含陈旧提示");
+
+    // 5. 腾讯通道局部故障提示（不与全网退避重复）
+    bar.setTencentStatus(2, ["A股", "港股"]);
+    assert.ok(String(quoteBarItem.tooltip).includes("腾讯行情通道异常 (A股、港股 连续失败 2 次)"));
+
+    bar.dispose();
+  } finally {
+    (vscode.window as any).createStatusBarItem = origCreate;
+  }
 });
 
 void test("SettingsWebviewPanel - 白名单校验与面板生命周期", async () => {

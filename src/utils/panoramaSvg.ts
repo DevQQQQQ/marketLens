@@ -2,6 +2,8 @@
 // 纯原生 SVG 渲染工具：负责直方图（涨跌分布）、比例条与情绪仪表盘。
 // 0 外部图表库依赖，体积轻量（< 2KB），支持自适应色彩与深浅主题。
 
+import type { ColorScheme } from "../types/index.ts";
+
 export interface MarketDistributionBins {
   readonly upLimit: number; // 涨停
   readonly upHigh: number; // >5%
@@ -29,17 +31,25 @@ export interface FearGreedData {
 /**
  * 生成 A 股涨跌分布梯队直方图与比例条 SVG
  */
-export function renderDistributionSvg(data: MarketDistributionBins, width: number = 360, height: number = 180): string {
+export function renderDistributionSvg(
+  data: MarketDistributionBins,
+  width: number = 360,
+  height: number = 180,
+  colorScheme: ColorScheme = "redUpGreenDown"
+): string {
+  const isRedUp = colorScheme === "redUpGreenDown";
+  const upColor = isRedUp ? "#eb445a" : "#2dd36f";
+  const downColor = isRedUp ? "#2dd36f" : "#eb445a";
   const bins = [
-    { label: "涨停", count: data.upLimit, color: "#eb445a" },
-    { label: "&gt;5%", count: data.upHigh, color: "#eb445a" },
-    { label: "2~5%", count: data.upMid, color: "#eb445a" },
-    { label: "0~2%", count: data.upLow, color: "#eb445a" },
+    { label: "涨停", count: data.upLimit, color: upColor },
+    { label: "&gt;5%", count: data.upHigh, color: upColor },
+    { label: "2~5%", count: data.upMid, color: upColor },
+    { label: "0~2%", count: data.upLow, color: upColor },
     { label: "平", count: data.flat, color: "#8a919e" },
-    { label: "0~-2%", count: data.downLow, color: "#2dd36f" },
-    { label: "-2~-5%", count: data.downMid, color: "#2dd36f" },
-    { label: "&lt;-5%", count: data.downHigh, color: "#2dd36f" },
-    { label: "跌停", count: data.downLimit, color: "#2dd36f" },
+    { label: "0~-2%", count: data.downLow, color: downColor },
+    { label: "-2~-5%", count: data.downMid, color: downColor },
+    { label: "&lt;-5%", count: data.downHigh, color: downColor },
+    { label: "跌停", count: data.downLimit, color: downColor },
   ];
 
   const maxCount = Math.max(...bins.map((b) => b.count), 1);
@@ -81,12 +91,12 @@ export function renderDistributionSvg(data: MarketDistributionBins, width: numbe
       ${barsSvg}
       <!-- 底部比例分布条 -->
       <g transform="translate(10, ${barY})">
-        <rect x="0" y="0" width="${upW}" height="7" rx="3" fill="#eb445a" />
+        <rect x="0" y="0" width="${upW}" height="7" rx="3" fill="${upColor}" />
         ${flatW > 0 ? `<rect x="${upW + 2}" y="0" width="${Math.max(1, flatW - 4)}" height="7" rx="1" fill="#8a919e" />` : ""}
-        <rect x="${upW + flatW}" y="0" width="${downW}" height="7" rx="3" fill="#2dd36f" />
+        <rect x="${upW + flatW}" y="0" width="${downW}" height="7" rx="3" fill="${downColor}" />
       </g>
-      <text x="10" y="${height - 4}" font-size="11" font-weight="600" fill="#eb445a">上涨 ${data.upTotal} 只</text>
-      <text x="${width - 10}" y="${height - 4}" text-anchor="end" font-size="11" font-weight="600" fill="#2dd36f">${data.downTotal} 只 下跌</text>
+      <text x="10" y="${height - 4}" font-size="11" font-weight="600" fill="${upColor}">上涨 ${data.upTotal} 只</text>
+      <text x="${width - 10}" y="${height - 4}" text-anchor="end" font-size="11" font-weight="600" fill="${downColor}">${data.downTotal} 只 下跌</text>
     </svg>
   `.trim();
 }

@@ -15,6 +15,8 @@ export interface SettingsFormData {
 	statusBarCompact?: boolean;
 	statusBarHoldingEnabled?: boolean;
 	statusBarHoldingInterval?: number;
+	statusBarCarouselInterval?: number;
+	statusBarInlineMax?: number;
 	autoCollapseClosedGroups?: boolean;
 	proxyPort?: number;
 	proxyUrl?: string;
@@ -43,6 +45,7 @@ export interface SettingsFormData {
 	alerts?: AlertsConfig;
 	alertNotificationMode?: string;
 	alertCooldownMinutes?: number;
+	autoVolatilityAlert?: boolean;
 	ipoReminderEnabled?: boolean;
 	ipoReminderIncludeAShare?: boolean;
 	ipoReminderIncludeConvertibleBond?: boolean;
@@ -65,7 +68,7 @@ export function getSettingsWebviewHtml(
 		refreshInterval: initialData.refreshInterval || 5000,
 		maskMode: !!initialData.maskMode,
 		colorNeutral: !!initialData.colorNeutral,
-		colorScheme: initialData.colorScheme || 'greenUpRedDown',
+		colorScheme: initialData.colorScheme || 'redUpGreenDown',
 		statusBarEnabled:
 			initialData.statusBarEnabled !== undefined ? initialData.statusBarEnabled : true,
 		statusBarCompact:
@@ -74,6 +77,10 @@ export function getSettingsWebviewHtml(
 			initialData.statusBarHoldingEnabled !== undefined ? initialData.statusBarHoldingEnabled : true,
 		statusBarHoldingInterval:
 			initialData.statusBarHoldingInterval !== undefined ? initialData.statusBarHoldingInterval : 3,
+		statusBarCarouselInterval:
+			initialData.statusBarCarouselInterval !== undefined ? initialData.statusBarCarouselInterval : 3,
+		statusBarInlineMax:
+			initialData.statusBarInlineMax !== undefined ? initialData.statusBarInlineMax : 3,
 		autoCollapseClosedGroups:
 			initialData.autoCollapseClosedGroups !== undefined ? !!initialData.autoCollapseClosedGroups : true,
 		proxyPort: defaultPort,
@@ -124,6 +131,7 @@ export function getSettingsWebviewHtml(
 		alerts: initialData.alerts || {},
 		alertNotificationMode: initialData.alertNotificationMode || 'notification',
 		alertCooldownMinutes: initialData.alertCooldownMinutes || 15,
+		autoVolatilityAlert: initialData.autoVolatilityAlert !== undefined ? initialData.autoVolatilityAlert : true,
 		ipoReminderEnabled: initialData.ipoReminderEnabled !== undefined ? initialData.ipoReminderEnabled : true,
 		ipoReminderIncludeAShare:
 			initialData.ipoReminderIncludeAShare !== undefined ? initialData.ipoReminderIncludeAShare : true,
@@ -593,6 +601,22 @@ export function getSettingsWebviewHtml(
 
         <div class="card">
           <div class="card-info">
+            <div class="card-title">📊 行情轮播间隔 (秒)</div>
+            <div class="card-desc">底部状态栏自选行情在超出平铺上限后自动轮播切换的时间间隔（1 ~ 60 秒，默认 3 秒）。</div>
+          </div>
+          <input type="number" id="statusBarCarouselInterval" min="1" max="60" step="1" value="${d.statusBarCarouselInterval}" style="width: 110px;">
+        </div>
+
+        <div class="card">
+          <div class="card-info">
+            <div class="card-title">📊 状态栏平铺展示上限 (只)</div>
+            <div class="card-desc">底部状态栏最多同时平铺展示的标的数量（1 ~ 5 只，默认 3 只）；超出该数量时自动切换为单条轮播。</div>
+          </div>
+          <input type="number" id="statusBarInlineMax" min="1" max="5" step="1" value="${d.statusBarInlineMax}" style="width: 110px;">
+        </div>
+
+        <div class="card">
+          <div class="card-info">
             <div class="card-title">🌐 持仓总账基准货币</div>
             <div class="card-desc">跨市场持仓总资产统一折算的基准货币。<strong>需先在自选标的右键菜单中录入「成本价 + 持股数量」</strong>，仅同时具备这两项的标的会计入总账（未录入时总览组与状态栏第 0 帧不会出现数据，按 Alt + P 可查看引导）。汇率默认在线实时获取（约每 30 分钟刷新一次），拉取失败、数值失真或快照过期时自动回退内置静态参考值（USDT 锚定 USD，可能与实时牌价存在偏差）；实际生效牌价与来源见总账浮窗 / Tooltip。</div>
           </div>
@@ -657,11 +681,11 @@ export function getSettingsWebviewHtml(
         <div class="card">
           <div class="card-info">
             <div class="card-title">涨跌配色方案</div>
-            <div class="card-desc">选择符合您看盘习惯的涨跌视觉色彩。greenUpRedDown (绿涨红跌，国际/加密/美股习惯，默认) 或 redUpGreenDown (红涨绿跌，符合国内传统金融盘面习惯)。</div>
+            <div class="card-desc">选择符合您看盘习惯的涨跌视觉色彩。redUpGreenDown (红涨绿跌，国内 A股 传统金融盘面习惯，默认) 或 greenUpRedDown (绿涨红跌，国际/加密/美股习惯)。</div>
           </div>
           <select id="colorScheme" class="select-box" style="padding: 6px 12px; border-radius: 4px; background: var(--input-bg); color: var(--input-fg); border: 1px solid var(--card-border); font-size: 13px;">
-            <option value="greenUpRedDown" ${d.colorScheme === 'greenUpRedDown' ? 'selected' : ''}>🟢 绿涨红跌 (国际 / 加密货币 / 美股习惯，默认)</option>
-            <option value="redUpGreenDown" ${d.colorScheme === 'redUpGreenDown' ? 'selected' : ''}>🔴 红涨绿跌 (国内 A股 传统金融盘面习惯)</option>
+            <option value="redUpGreenDown" ${d.colorScheme === 'redUpGreenDown' ? 'selected' : ''}>🔴 红涨绿跌 (国内 A股 传统金融盘面习惯，默认)</option>
+            <option value="greenUpRedDown" ${d.colorScheme === 'greenUpRedDown' ? 'selected' : ''}>🟢 绿涨红跌 (国际 / 加密货币 / 美股习惯)</option>
           </select>
         </div>
 
@@ -704,6 +728,17 @@ export function getSettingsWebviewHtml(
             <div class="card-desc">同一标的触发预警后的冷静期（防止在关键点位来回震荡造成连续提示轰炸）。默认 15 分钟。</div>
           </div>
           <input type="number" id="alertCooldownMinutes" value="${d.alertCooldownMinutes}" min="1" max="1440" style="width: 80px; text-align: center; font-family: monospace; font-size: 13px; font-weight: 500; padding: 6px 8px; border-radius: 4px; background: var(--input-bg); color: var(--input-fg); border: 1px solid var(--border);">
+        </div>
+
+        <div class="card">
+          <div class="card-info">
+            <div class="card-title">开箱即盯异动监控</div>
+            <div class="card-desc">无需逐只配置规则，自动监控自选股盘中急拉/跳水（默认 ±3%，DEX 5m 默认 ±10%）与 A 股涨停封板/炸板；可在下方规则矩阵中对单只标的单独覆盖或关闭。</div>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="autoVolatilityAlert" ${d.autoVolatilityAlert !== false ? 'checked' : ''}>
+            <span class="slider"></span>
+          </label>
         </div>
 
         <div class="card" style="flex-direction: column; align-items: stretch; gap: 12px;">
@@ -800,7 +835,7 @@ export function getSettingsWebviewHtml(
           <div class="card-info">
             <div class="card-title">网络访问模式</div>
             <div class="card-desc">
-              腾讯财经接口属于境内正规服务，推荐选择<b>直连</b>（零延迟）。
+              腾讯财经接口属于境内正规服务，推荐选择<b>直连</b>（低网络延迟）。
               <div id="fundNetTag" class="${d.fundNetworkMode === 'proxy' ? 'security-tag' : 'direct-tag'}">${d.fundNetworkMode === 'proxy' ? '🛡️ 已启用代理（使用通用设置中的全局代理）' : '⚡ 当前为境内直连（推荐）'}</div>
             </div>
           </div>
@@ -847,7 +882,7 @@ export function getSettingsWebviewHtml(
           <div class="card-info">
             <div class="card-title">网络访问模式</div>
             <div class="card-desc">
-              腾讯财经接口属于境内正规服务，推荐选择<b>直连</b>（零延迟）。
+              腾讯财经接口属于境内正规服务，推荐选择<b>直连</b>（低网络延迟）。
               <div id="aShareNetTag" class="${d.aShareNetworkMode === 'proxy' ? 'security-tag' : 'direct-tag'}">${d.aShareNetworkMode === 'proxy' ? '🛡️ 已启用代理（使用通用设置中的全局代理）' : '⚡ 当前为境内直连（推荐）'}</div>
             </div>
           </div>
@@ -894,7 +929,7 @@ export function getSettingsWebviewHtml(
           <div class="card-info">
             <div class="card-title">网络访问模式</div>
             <div class="card-desc">
-              腾讯财经港股行情源境内畅通，推荐选择<b>直连</b>（零延迟）。
+              腾讯财经港股行情源境内畅通，推荐选择<b>直连</b>（低网络延迟，港股免费源存在常规行情延迟）。
               <div id="hkStockNetTag" class="${d.hkStockNetworkMode === 'proxy' ? 'security-tag' : 'direct-tag'}">${d.hkStockNetworkMode === 'proxy' ? '🛡️ 已启用代理（使用通用设置中的全局代理）' : '⚡ 当前为境内直连（推荐）'}</div>
             </div>
           </div>
@@ -963,7 +998,7 @@ export function getSettingsWebviewHtml(
         <div class="card">
           <div class="card-info">
             <div class="card-title">启用 加密货币 分组</div>
-            <div class="card-desc">是否在侧边栏显示主流加密货币与矿币行情（BTC、ETH、PRL 等）。</div>
+            <div class="card-desc">是否在侧边栏显示主流加密货币与矿币行情（BTC、ETH、PEARL 等）。</div>
           </div>
           <label class="switch"><input type="checkbox" id="binanceEnabled" ${d.binanceEnabled ? 'checked' : ''}><span class="slider"></span></label>
         </div>
@@ -1045,7 +1080,7 @@ export function getSettingsWebviewHtml(
               • <b>老板键一键隐蔽/恢复</b>: <code>Ctrl + Alt + M</code> 或 <code>Alt + M</code> (Mac: <code>Cmd + Alt + M</code>)<br>
               • <b>伪装摸鱼模式开关</b>: <code>Ctrl + Alt + K</code> 或 <code>Alt + K</code> (Mac: <code>Cmd + Alt + K</code>)<br>
               • <b>颜色脱敏模式开关</b>: <code>Ctrl + Alt + L</code> 或 <code>Alt + L</code> (Mac: <code>Cmd + Alt + L</code>)<br>
-              • <b>持仓总资产总账浮窗</b>: <code>Alt + P</code> (Mac: <code>Alt + P</code>)，随时查看跨市场统一折算的总资产、今日盈亏与板块分布<br>
+              • <b>持仓总资产总账浮窗</b>: <code>Ctrl + Alt + P</code> / <code>Alt + P</code> (Mac: <code>Cmd + Alt + P</code>)，随时查看跨市场统一折算的总资产、今日盈亏与板块分布<br>
               • <b>专注模式期间保持完全静默</b>: 不弹出任何状态栏提示、通知与设置面板；此期间按下 <code>Alt + K</code> 会先自动退出专注模式再关闭打码，点击活动栏图标重新打开看板同样会自动退出专注模式。<br>
               • <b>悬停详情卡片</b>: 鼠标放至任意资产上，即可查看今开、昨收、高低、涨跌与成交额。
             </div>
@@ -1541,6 +1576,20 @@ export function getSettingsWebviewHtml(
           showToast('⏱️ 持仓盈亏轮播间隔已更新为 ' + val + ' 秒');
         }
       });
+      on('statusBarCarouselInterval', 'change', function() {
+        var val = parseInt(this.value, 10);
+        if (!isNaN(val) && val >= 1 && val <= 60) {
+          sendUpdate('statusBar.carouselInterval', val);
+          showToast('⏱️ 行情轮播间隔已更新为 ' + val + ' 秒');
+        }
+      });
+      on('statusBarInlineMax', 'change', function() {
+        var val = parseInt(this.value, 10);
+        if (!isNaN(val) && val >= 1 && val <= 5) {
+          sendUpdate('statusBar.inlineMax', val);
+          showToast('📊 状态栏平铺上限已更新为 ' + val + ' 只');
+        }
+      });
       on('portfolioBaseCurrency', 'change', function() {
         var val = this.value === 'USD' ? 'USD' : 'CNY';
         sendUpdate('portfolio.baseCurrency', val);
@@ -1618,6 +1667,10 @@ export function getSettingsWebviewHtml(
         this.value = val;
         sendUpdate('alertCooldownMinutes', val);
         showToast('⚡ 预警冷却时间已更新为 ' + val + ' 分钟');
+      });
+      on('autoVolatilityAlert', 'change', function() {
+        sendUpdate('autoVolatilityAlert', this.checked);
+        showToast(this.checked ? '🚀 已开启开箱异动监控' : '⚪ 已关闭开箱异动监控');
       });
       on('ipoReminder.enabled', 'change', function() {
         sendUpdate('ipoReminder.enabled', this.checked);
@@ -1763,11 +1816,13 @@ export function getSettingsWebviewHtml(
           setValue('refreshInterval',    d.refreshInterval);
           setChecked('maskMode',         d.maskMode);
           setChecked('colorNeutral',     d.colorNeutral);
-          setValue('colorScheme',        d.colorScheme || 'greenUpRedDown');
+          setValue('colorScheme',        d.colorScheme || 'redUpGreenDown');
           setChecked('statusBarEnabled', d.statusBarEnabled);
           setChecked('statusBarCompact', d.statusBarCompact);
           setChecked('statusBarHoldingEnabled', d.statusBarHoldingEnabled !== false);
           setValue('statusBarHoldingInterval', d.statusBarHoldingInterval !== undefined ? d.statusBarHoldingInterval : 3);
+          setValue('statusBarCarouselInterval', d.statusBarCarouselInterval !== undefined ? d.statusBarCarouselInterval : 3);
+          setValue('statusBarInlineMax', d.statusBarInlineMax !== undefined ? d.statusBarInlineMax : 3);
           setChecked('autoCollapseClosedGroups', d.autoCollapseClosedGroups);
           var portVal = d.proxyPort || ${DEFAULT_PROXY_PORT};
           setValue('globalProxyPort', portVal);
@@ -1843,6 +1898,7 @@ export function getSettingsWebviewHtml(
           // 到价预警
           setValue('alertNotificationMode', d.alertNotificationMode || 'notification');
           setValue('alertCooldownMinutes', d.alertCooldownMinutes !== undefined ? d.alertCooldownMinutes : 15);
+          setChecked('autoVolatilityAlert', d.autoVolatilityAlert !== false);
           setChecked('ipoReminder.enabled', d.ipoReminderEnabled !== false);
           setChecked('ipoReminder.includeAShare', d.ipoReminderIncludeAShare !== false);
           setChecked('ipoReminder.includeConvertibleBond', d.ipoReminderIncludeConvertibleBond !== false);

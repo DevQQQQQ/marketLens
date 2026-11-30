@@ -2,13 +2,13 @@
 
 <p align="center">
   <b>📊 Professional real-time market dashboard, portfolio tracker, and stealth productivity tool built for developers</b><br>
-  Real-time tracking of Exchange-Traded Funds (ETFs) & Feeder Funds, Market Indices, A-Shares (SSE / SZSE / BSE), Hong Kong Stocks (HKEX), US Stocks (NASDAQ / S&P 500 / NYSE), mainstream cryptocurrency & mineable coins (BTC/ETH/SOL & SafeTrade PRL), and all-chain DEX tokens (Solana / BSC / Base / Ethereum, etc.), with multi-currency portfolio valuation.
+  Real-time tracking of Exchange-Traded Funds (ETFs) & Feeder Funds, Market Indices, A-Shares (SSE / SZSE / BSE), Hong Kong Stocks (HKEX), US Stocks (NASDAQ / S&P 500 / NYSE), mainstream cryptocurrency & mineable coins (BTC/ETH/SOL & SafeTrade PEARL), and all-chain DEX tokens (Solana / BSC / Base / Ethereum, etc.), with multi-currency portfolio valuation.
 </p>
 
 <p align="center">
   <img src="https://img.shields.io/badge/VS_Code-^1.85.0-007ACC?logo=visualstudiocode" alt="VS Code Version">
   <img src="https://img.shields.io/badge/License-MIT-green.svg" alt="License">
-  <img src="https://img.shields.io/badge/Release-v1.4.2-blue.svg" alt="Version">
+  <img src="https://img.shields.io/badge/Release-v1.4.3-blue.svg" alt="Version">
   <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-orange" alt="Platform">
 </p>
 
@@ -21,7 +21,7 @@ As developers, while focusing on writing code, we often need to keep an eye on o
 **MarketLens** deeply integrates multi-market tickers and productivity alerts directly into VS Code:
 
 - 🌲 **6-in-1 Unified Market Coverage**: On-field ETFs/funds, A-Shares, HK stocks, US stocks, Cryptocurrency (Binance & SafeTrade), and Alpha DEX tokens all in one place—say goodbye to multi-app switching.
-- ⛏️ **Mainstream Crypto & Mining Coins**: Enter standard symbols like `BTCUSDT` for Binance, or add mineable coins via `safetrade:prlusdt` or SafeTrade pair URLs (no API key required, transparent proxy compatible).
+- ⛏️ **Mainstream Crypto & Mining Coins**: Enter standard symbols like `BTCUSDT` for Binance, or add mineable coins via `safetrade:pearlusdt` or SafeTrade pair URLs such as `https://safetrade.com/exchange/PEARL-USDT` (no API key required, transparent proxy compatible).
 - 📡 **Full Data Traceability**: Hover over any watch item to view its explicit data source (`SafeTrade` / `Binance` / `DexScreener` / `Tencent Finance`) and second-level fresh timestamp.
 - 🎯 **Trading Day IPO & Subscription Calendar**: Intelligent reminders for today's A-share IPOs, convertible bonds, and HK IPOs during trading hours, one-click copy to clipboard with zero-spam protection.
 - ⚡ **Market Panorama Center**: One-click instant dashboard across 6 market tabs (A-share 9-tier distribution histogram, sector/leader/ETF/crypto Squarified treemap, global macro indices, commodities & forex, Fear & Greed gauge).
@@ -58,7 +58,7 @@ As developers, while focusing on writing code, we often need to keep an eye on o
     - Timezone-aware handling of US trading sessions and after-hours displays.
 - 🪙 **Cryptocurrency Section (Binance & SafeTrade Mineable Coins)**:
     - **Mainstream Coverage**: Full tracking for BTC, ETH, SOL, BNB, DOGE, and altcoins with 24/7 round-the-clock updates;
-    - **SafeTrade Mineable Coins**: Add unlisted mineable coins (e.g. `safetrade:prlusdt` or SafeTrade pair URL) to fetch real-time quotes without requiring an API key;
+    - **SafeTrade Mineable Coins**: Add unlisted mineable coins (e.g. `safetrade:pearlusdt` or `https://safetrade.com/exchange/PEARL-USDT`) to fetch real-time quotes without requiring an API key;
     - **Seamless Migration**: Default group normalized to "加密货币", automatically upgraded for existing users while preserving complete customization freedom.
 - 🦄 **Alpha On-Chain DEX Aggregation (All-Chain New Tokens)**:
     - Powered by DexScreener global decentralized exchange aggregation;
@@ -91,7 +91,8 @@ Stay focused on your code without watching tickers constantly. Receive accurate,
 - **Flexible & Comprehensive Alert Rules**:
     - **`A-Share Limit-Up Hit & Broken Alerts`**: Notifies instantly upon reaching limit-up ceiling, and alerts when limit-up opens to guard against profit retracement;
     - **`Intraday Rapid Surge / Plunge`**: Sliding-window 5-minute sampling detecting sharp intraday momentum within 3 minutes (default ±3%, customizable);
-    - **`DEX Token 5m Surge Sensing`**: Directly utilizes on-chain 5-minute price change metrics to catch rapid breakout moves;
+    - **`DEX Token 5m Surge Sensing`**: Directly utilizes on-chain 5-minute price change metrics (default ±10%, customizable) to catch rapid breakout moves;
+    - **`Out-of-the-Box Monitoring & Today's History`**: Automatically monitors A-share limit-up/broken-board and intraday rapid moves out of the box (toggleable globally or per symbol), with a `View Today's Alert History` command to review missed notifications;
     - **`Price Ceiling Alert (Break Above)`**: Triggers when current price >= target value (e.g., Kweichow Moutai >= 1800, BTC >= 75000);
     - **`Price Floor Alert (Drop Below)`**: Triggers when current price <= target value (e.g., Kweichow Moutai <= 1500, SOL <= 110);
     - **`Intraday Volatility Alert`**: Triggers when absolute percentage change exceeds the set threshold (e.g., daily move > 10%).
@@ -248,7 +249,7 @@ Designed for corporate network environments with firewall audits, DPI, and DNS l
 
 1. **Zero Credentials & Zero Data Collection**:
     - **Requires no API key, token, or account credentials**;
-    - Never collects, logs, or uploads user code, workspace info, device fingerprints, or watchlists. All data remains local in VS Code's `settings.json`.
+    - The extension operates no backend servers and never collects, logs, or uploads user code, workspace info, device fingerprints, or watchlists. All watchlists and holdings are stored in VS Code's `settings.json` (if you enable VS Code Settings Sync, they will sync via your Microsoft/GitHub account).
 2. **Mandatory Proxy Physical Blocker (No Direct Fallback)**:
     - When forced proxy is enabled for Web3 sections (Binance, Alpha), packets are dispatched strictly to the local loopback proxy port (e.g., `127.0.0.1:10808` or `7890`);
     - **Never silently falls back to direct connection**: If the proxy is down, the request fails safely rather than leaking requests to corporate gateways.
@@ -279,7 +280,9 @@ Click the **`⚙️`** gear icon at the top of the watchlist sidebar to open the
 | **Boss Key (Hide / Restore)** | `Ctrl + Alt + M`  | `Alt + M`          | `Cmd + Alt + M`   | Instantly hide or restore all sidebars and tickers |
 | **Disguise Stealth Mode**     | `Ctrl + Alt + K`  | `Alt + K`          | `Cmd + Alt + K`   | Disguise ticker as build logs / Git branch info |
 | **Color-Neutral Mode**        | `Ctrl + Alt + L`  | `Alt + L`          | `Cmd + Alt + L`   | Remove red/green indicators for neutral colors   |
-| **Portfolio Summary HUD**     | `Alt + P`         | -                  | `Alt + P`         | Cross-market total assets, today's P&L and per-section breakdown |
+| **Portfolio Summary HUD**     | `Ctrl + Alt + P`  | `Alt + P`          | `Cmd + Alt + P` / `Alt + P` | Cross-market total assets, today's P&L and per-section breakdown |
+
+> 💡 **Shortcut Conflicts**: If bare `Alt + M / K / L / P` conflicts with your terminal or other extensions, you can remove the bare `Alt + ...` binding in VS Code Keyboard Shortcuts and keep only `Ctrl + Alt + ...`.
 | **Configure Shortcuts**       | -                 | -                  | -                 | Click `[⌨️ Configure Shortcuts]` in Settings     |
 
 ---

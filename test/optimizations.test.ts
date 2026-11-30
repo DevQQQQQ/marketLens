@@ -276,6 +276,35 @@ void test("OPT-3 A 股净流入/流出榜按符号过滤 - 全净流入日流出
   }
 });
 
+void test("Binance ?type=MINI 轻量报文 - 无 priceChangePercent 时按 openPrice/lastPrice 计算涨跌幅", async () => {
+  let requestedUrl = "";
+  const miniTickers = [
+    { symbol: "BTCUSDT", lastPrice: "110", openPrice: "100", quoteVolume: "5000000" },
+    { symbol: "ETHUSDT", lastPrice: "90", openPrice: "100", quoteVolume: "3000000" },
+  ];
+  setCustomHttpExecutor(async (opts) => {
+    const url = String(opts.url ?? "");
+    if (url.includes("alternative.me")) {
+      return ok({ data: [{ value: "50", value_classification: "Neutral", timestamp: "1700000000" }] });
+    }
+    if (url.includes("binance")) {
+      requestedUrl = url;
+      return ok(miniTickers);
+    }
+    return ok({});
+  });
+  try {
+    const data = await fetchCryptoPanorama();
+    assert.ok(requestedUrl.includes("type=MINI"), "必须请求 ?type=MINI 轻量报文");
+    assert.strictEqual(data.topGainers[0]?.symbol, "BTCUSDT");
+    assert.ok(Math.abs((data.topGainers[0]?.change ?? 0) - 10) < 1e-6);
+    assert.strictEqual(data.topLosers[0]?.symbol, "ETHUSDT");
+    assert.ok(Math.abs((data.topLosers[0]?.change ?? 0) - (-10)) < 1e-6);
+  } finally {
+    setCustomHttpExecutor(undefined);
+  }
+});
+
 void test("OPT-3 混合行情两榜不重叠，流出榜按流出额降序", async () => {
   const sectors = [
     makeSector("BK0", "流入A", 3e8),
@@ -289,8 +318,38 @@ void test("OPT-3 混合行情两榜不重叠，流出榜按流出额降序", asy
     const data = await fetchASharePanorama();
     assert.deepStrictEqual(data.topInflows.map((s) => s.name), ["流入A", "流入B"]);
     assert.deepStrictEqual(data.topOutflows.map((s) => s.name), ["流出B", "流出C", "流出A"]);
+    assert.strictEqual(data.topOutflows[0]?.extra, "-5.0亿", "净流出金额必须格式化为带负号的亿/万单位");
     const overlap = data.topInflows.filter((i) => data.topOutflows.some((o) => o.name === i.name));
     assert.strictEqual(overlap.length, 0);
+  } finally {
+    setCustomHttpExecutor(undefined);
+  }
+});
+
+void test("Binance ?type=MINI 轻量报文 - 无 priceChangePercent 时按 openPrice/lastPrice 计算涨跌幅", async () => {
+  let requestedUrl = "";
+  const miniTickers = [
+    { symbol: "BTCUSDT", lastPrice: "110", openPrice: "100", quoteVolume: "5000000" },
+    { symbol: "ETHUSDT", lastPrice: "90", openPrice: "100", quoteVolume: "3000000" },
+  ];
+  setCustomHttpExecutor(async (opts) => {
+    const url = String(opts.url ?? "");
+    if (url.includes("alternative.me")) {
+      return ok({ data: [{ value: "50", value_classification: "Neutral", timestamp: "1700000000" }] });
+    }
+    if (url.includes("binance")) {
+      requestedUrl = url;
+      return ok(miniTickers);
+    }
+    return ok({});
+  });
+  try {
+    const data = await fetchCryptoPanorama();
+    assert.ok(requestedUrl.includes("type=MINI"), "必须请求 ?type=MINI 轻量报文");
+    assert.strictEqual(data.topGainers[0]?.symbol, "BTCUSDT");
+    assert.ok(Math.abs((data.topGainers[0]?.change ?? 0) - 10) < 1e-6);
+    assert.strictEqual(data.topLosers[0]?.symbol, "ETHUSDT");
+    assert.ok(Math.abs((data.topLosers[0]?.change ?? 0) - (-10)) < 1e-6);
   } finally {
     setCustomHttpExecutor(undefined);
   }
@@ -319,6 +378,35 @@ void test("OPT-1 fetchASharePanorama - 四路请求并发发起，不串行叠�
   }
 });
 
+void test("Binance ?type=MINI 轻量报文 - 无 priceChangePercent 时按 openPrice/lastPrice 计算涨跌幅", async () => {
+  let requestedUrl = "";
+  const miniTickers = [
+    { symbol: "BTCUSDT", lastPrice: "110", openPrice: "100", quoteVolume: "5000000" },
+    { symbol: "ETHUSDT", lastPrice: "90", openPrice: "100", quoteVolume: "3000000" },
+  ];
+  setCustomHttpExecutor(async (opts) => {
+    const url = String(opts.url ?? "");
+    if (url.includes("alternative.me")) {
+      return ok({ data: [{ value: "50", value_classification: "Neutral", timestamp: "1700000000" }] });
+    }
+    if (url.includes("binance")) {
+      requestedUrl = url;
+      return ok(miniTickers);
+    }
+    return ok({});
+  });
+  try {
+    const data = await fetchCryptoPanorama();
+    assert.ok(requestedUrl.includes("type=MINI"), "必须请求 ?type=MINI 轻量报文");
+    assert.strictEqual(data.topGainers[0]?.symbol, "BTCUSDT");
+    assert.ok(Math.abs((data.topGainers[0]?.change ?? 0) - 10) < 1e-6);
+    assert.strictEqual(data.topLosers[0]?.symbol, "ETHUSDT");
+    assert.ok(Math.abs((data.topLosers[0]?.change ?? 0) - (-10)) < 1e-6);
+  } finally {
+    setCustomHttpExecutor(undefined);
+  }
+});
+
 void test("OPT-3 加密领涨/领跌榜按符号过滤 - 普涨日领跌榜为空", async () => {
   const tickers = Array.from({ length: 12 }, (_, i) => ({
     symbol: `COIN${i}USDT`,
@@ -338,6 +426,35 @@ void test("OPT-3 加密领涨/领跌榜按符号过滤 - 普涨日领跌榜为�
     const data = await fetchCryptoPanorama();
     assert.strictEqual(data.topGainers.length, 5);
     assert.strictEqual(data.topLosers.length, 0, "没有真实下跌时不得把最小涨幅伪装成下跌");
+  } finally {
+    setCustomHttpExecutor(undefined);
+  }
+});
+
+void test("Binance ?type=MINI 轻量报文 - 无 priceChangePercent 时按 openPrice/lastPrice 计算涨跌幅", async () => {
+  let requestedUrl = "";
+  const miniTickers = [
+    { symbol: "BTCUSDT", lastPrice: "110", openPrice: "100", quoteVolume: "5000000" },
+    { symbol: "ETHUSDT", lastPrice: "90", openPrice: "100", quoteVolume: "3000000" },
+  ];
+  setCustomHttpExecutor(async (opts) => {
+    const url = String(opts.url ?? "");
+    if (url.includes("alternative.me")) {
+      return ok({ data: [{ value: "50", value_classification: "Neutral", timestamp: "1700000000" }] });
+    }
+    if (url.includes("binance")) {
+      requestedUrl = url;
+      return ok(miniTickers);
+    }
+    return ok({});
+  });
+  try {
+    const data = await fetchCryptoPanorama();
+    assert.ok(requestedUrl.includes("type=MINI"), "必须请求 ?type=MINI 轻量报文");
+    assert.strictEqual(data.topGainers[0]?.symbol, "BTCUSDT");
+    assert.ok(Math.abs((data.topGainers[0]?.change ?? 0) - 10) < 1e-6);
+    assert.strictEqual(data.topLosers[0]?.symbol, "ETHUSDT");
+    assert.ok(Math.abs((data.topLosers[0]?.change ?? 0) - (-10)) < 1e-6);
   } finally {
     setCustomHttpExecutor(undefined);
   }

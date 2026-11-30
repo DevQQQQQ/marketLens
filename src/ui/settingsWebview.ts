@@ -28,10 +28,13 @@ const GLOBAL_CONFIG_KEYS = [
   "statusBar.enabled",
   "statusBar.holdingEnabled",
   "statusBar.holdingInterval",
+  "statusBar.carouselInterval",
+  "statusBar.inlineMax",
   "statusBar.compact",
   "autoCollapseClosedGroups",
   "alertNotificationMode",
   "alertCooldownMinutes",
+  "autoVolatilityAlert",
   "ipoReminder.enabled",
   "ipoReminder.includeAShare",
   "ipoReminder.includeConvertibleBond",
@@ -79,6 +82,8 @@ export const NUMERIC_CONFIG_RANGES: Readonly<Record<string, readonly [number, nu
   proxyPort: [1, 65535],
   refreshInterval: [1000, 300000],
   "statusBar.holdingInterval": [1, 60],
+  "statusBar.carouselInterval": [1, 60],
+  "statusBar.inlineMax": [1, 5],
   alertCooldownMinutes: [1, 1440],
 };
 
@@ -100,6 +105,7 @@ export const BOOLEAN_CONFIG_KEYS = new Set<string>([
   "statusBar.holdingEnabled",
   "statusBar.compact",
   "autoCollapseClosedGroups",
+  "autoVolatilityAlert",
   "ipoReminder.enabled",
   "ipoReminder.includeAShare",
   "ipoReminder.includeConvertibleBond",
@@ -517,7 +523,7 @@ export class SettingsWebviewPanel {
       return false;
     }
     const confirm = await vscode.window.showWarningMessage(
-      "确定要将 MarketLens 恢复为出厂默认设置吗？\n所有自选标的列表将重置为初始预设（基金/A股/港股/美股/Binance/Alpha 各精选 5 只，共 30 个标的），所有价格预警规则与自定义配置也将全部还原。",
+      "确定要将 MarketLens 恢复为出厂默认设置吗？\n所有自选标的列表将重置为初始预设（基金/A股/港股/美股/加密货币各 5 只 + Alpha 示例 1 只，共 26 个标的），所有价格预警规则与自定义配置也将全部还原。",
       { modal: true },
       "确认恢复",
       "取消"
@@ -638,6 +644,8 @@ export class SettingsWebviewPanel {
       statusBarCompact:         config.statusBar.compact ?? false,
       statusBarHoldingEnabled:  config.statusBar.holdingEnabled ?? true,
       statusBarHoldingInterval: config.statusBar.holdingInterval ?? 3,
+      statusBarCarouselInterval: config.statusBar.carouselInterval ?? 3,
+      statusBarInlineMax:       config.statusBar.inlineMax ?? 3,
       autoCollapseClosedGroups: config.autoCollapseClosedGroups ?? true,
       proxyPort:                effectivePort,
       proxyUrl:                 proxyUrl,
@@ -666,6 +674,7 @@ export class SettingsWebviewPanel {
       alerts:                   config.alerts || {},
       alertNotificationMode:    config.alertNotificationMode,
       alertCooldownMinutes:     config.alertCooldownMinutes,
+      autoVolatilityAlert:      config.autoVolatilityAlert ?? true,
       ipoReminderEnabled:       config.ipoReminder?.enabled ?? true,
       ipoReminderIncludeAShare: config.ipoReminder?.includeAShare ?? true,
       ipoReminderIncludeConvertibleBond: config.ipoReminder?.includeConvertibleBond ?? true,

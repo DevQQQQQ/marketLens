@@ -232,7 +232,7 @@ export class StockItem extends vscode.TreeItem {
     colorNeutral: boolean = false,
     alertRule?: PriceAlertItem,
     confName?: string,
-    colorScheme: ColorScheme = "greenUpRedDown",
+    colorScheme: ColorScheme = "redUpGreenDown",
     cost?: number,
     shares?: number,
     showInStatusBar?: boolean,
@@ -360,6 +360,12 @@ export class StockItem extends vscode.TreeItem {
         const chainBadge = item.chain ? toMarkdownCodeSpan(item.chain) : "`DEX`";
         const dexBadge = item.dex ? toMarkdownCodeSpan(item.dex) : "`DEX`";
         const liqStr = formatLargeNumber(item.liquidity, false, alphaCur);
+        const liqWarn =
+          item.liquidity !== undefined && item.liquidity < 1000
+            ? " &nbsp;🚨 极低流动性"
+            : item.liquidity !== undefined && item.liquidity < 10_000
+              ? " &nbsp;⚠️ 低流动性 (<$10K)"
+              : "";
         const turnoverStr = formatLargeNumber(item.turnover, false, alphaCur);
         const openStr = item.open ? formatPrice(item.open, alphaCur) : "--";
 
@@ -398,7 +404,7 @@ export class StockItem extends vscode.TreeItem {
           multiChangeRow +
           `| **24h 涨跌额** | **${changeAmtStr}** |\n` +
           `| **开盘参考价** | ${openStr} |\n` +
-          `| **流动性池 (Liquidity)** | **${liqStr}** |\n` +
+          `| **流动性池 (Liquidity)** | **${liqStr}**${liqWarn} |\n` +
           `| **24h 成交额** | **${turnoverStr}** |\n` +
           `| **合约地址** | ${toMarkdownCodeSpan(item.id)} &nbsp;[📋 复制合约](${copyContractUri}) |\n` +
           holdingSection +
@@ -470,6 +476,15 @@ export class StockItem extends vscode.TreeItem {
           const circStr = formatLargeNumber(item.circulationMarketValue, false, currency);
           const totStr = formatLargeNumber(item.totalMarketValue, false, currency);
           tableRows.push(`| **流通 / 总市值** | ${circStr} / ${totStr} |`);
+        }
+
+        // 场内 ETF 实时参考净值 (IOPV) 与溢价率
+        if (item.iopv !== undefined) {
+          const iopvStr = formatPrice(item.iopv, currency);
+          const premStr = item.premiumRate !== undefined
+            ? `${item.premiumRate >= 0 ? "+" : ""}${item.premiumRate.toFixed(2)}%`
+            : "--";
+          tableRows.push(`| **ETF 估值 / 溢价** | ${iopvStr} / **${premStr}** |`);
         }
 
         const copyCmdUri = `command:marketlens.copyCode?${encodeURIComponent(JSON.stringify(item.symbol))}`;
@@ -792,7 +807,7 @@ export class WatchlistProvider
   constructor(
     maskMode: boolean,
     colorNeutral: boolean = false,
-    colorScheme: ColorScheme = "greenUpRedDown"
+    colorScheme: ColorScheme = "redUpGreenDown"
   ) {
     this.maskMode = maskMode;
     this.colorNeutral = colorNeutral;
@@ -974,7 +989,7 @@ export class WatchlistProvider
   }
 
   public setColorScheme(colorScheme: ColorScheme): void {
-    this.colorScheme = colorScheme || "greenUpRedDown";
+    this.colorScheme = colorScheme || "redUpGreenDown";
     for (const node of this.getAllUniqueNodes()) {
       node.refresh(node.item, this.isMasked(), this.colorNeutral, undefined, undefined, this.colorScheme);
     }

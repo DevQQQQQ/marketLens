@@ -18,12 +18,14 @@ import {
   isMarketSection,
   sanitizeAlerts,
   migrateLegacyBinanceGroup,
+  migrateLegacyColorScheme,
 } from "./utils/config.ts";
 import { RefreshScheduler } from "./scheduler.ts";
 import { fetchLiveFxRates } from "./services/fxRateService.ts";
 import { WatchlistOps } from "./watchlistOps.ts";
 import { registerCommands } from "./commands/index.ts";
 import { SettingsWebviewPanel } from "./ui/settingsWebview.ts";
+import { MarketPanoramaWebviewPanel } from "./ui/panoramaWebview.ts";
 import { checkAndTriggerIpoReminder, resetIpoCache } from "./services/ipoService.ts";
 
 // ── 模块级句柄：让 deactivate() 可以显式清理，防止热重载内存泄漏 ──
@@ -49,6 +51,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 
   // 老用户分组名称平滑迁移（Binance -> 加密货币，一生仅执行一次，未来保留自由改名权）
   await migrateLegacyBinanceGroup(context);
+  // 老用户默认配色平滑兼容（未显式配置过 colorScheme 的老用户保留绿涨红跌，新用户默认红涨绿跌）
+  await migrateLegacyColorScheme(context);
 
   let config = readConfig();
 
@@ -208,13 +212,27 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       applyStatusBarToAllSections(config, !!value);
     } else if (key === "statusBar.compact") {
       if (!config.statusBar) {
-        config.statusBar = { enabled: true, holdingEnabled: true, holdingInterval: 3, compact: false };
+        config.statusBar = { enabled: true, holdingEnabled: true, holdingInterval: 3, carouselInterval: 3, inlineMax: 3, compact: false };
       }
       config.statusBar.compact = !!value;
       statusBar.setCompact(config.statusBar.compact);
+    } else if (key === "statusBar.carouselInterval") {
+      if (!config.statusBar) {
+        config.statusBar = { enabled: true, holdingEnabled: true, holdingInterval: 3, carouselInterval: 3, inlineMax: 3, compact: false };
+      }
+      config.statusBar.carouselInterval = Number(value) || 3;
+      statusBar.setCarouselConfig(config.statusBar.carouselInterval, config.statusBar.inlineMax ?? 3);
+    } else if (key === "statusBar.inlineMax") {
+      if (!config.statusBar) {
+        config.statusBar = { enabled: true, holdingEnabled: true, holdingInterval: 3, carouselInterval: 3, inlineMax: 3, compact: false };
+      }
+      config.statusBar.inlineMax = Number(value) || 3;
+      statusBar.setCarouselConfig(config.statusBar.carouselInterval ?? 3, config.statusBar.inlineMax);
     } else if (key === "autoCollapseClosedGroups") {
       config.autoCollapseClosedGroups = !!value;
       treeProvider.setAutoCollapseClosedGroups(config.autoCollapseClosedGroups);
+    } else if (key === "autoVolatilityAlert") {
+      config.autoVolatilityAlert = !!value;
     } else if (key === "maskMode") {
       config.maskMode = !!value;
       // 入口语义对齐（与 `marketlens.toggleMask` 命令同源）：老板键激活期间 maskMode 被
@@ -232,12 +250,13 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       statusBar.setColorNeutral(config.colorNeutral);
       treeProvider.setColorNeutral(config.colorNeutral);
     } else if (key === "colorScheme") {
-      config.colorScheme = value === "redUpGreenDown" ? "redUpGreenDown" : "greenUpRedDown";
+      config.colorScheme = value === "greenUpRedDown" ? "greenUpRedDown" : "redUpGreenDown";
       config.colorNeutral = false;
       statusBar.setColorNeutral(false);
       treeProvider.setColorNeutral(false);
       statusBar.setColorScheme(config.colorScheme);
       treeProvider.setColorScheme(config.colorScheme);
+      MarketPanoramaWebviewPanel.setColorScheme(config.colorScheme);
     } else if (key === "autoRefresh") {
       config.autoRefresh = !!value;
       if (!config.autoRefresh) {
@@ -374,6 +393,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       statusBar.setColorNeutral(config.colorNeutral);
       statusBar.setColorScheme(config.colorScheme);
       statusBar.setCompact(config.statusBar?.compact ?? false);
+      MarketPanoramaWebviewPanel.setColorScheme(config.colorScheme);
 
       const isFromRecentWebview = Date.now() - lastWebviewUpdateTimestamp < 400;
       const watchlistContentChanged = oldFingerprint !== getWatchlistFingerprint(config.watchlist);

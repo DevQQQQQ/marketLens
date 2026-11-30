@@ -547,6 +547,40 @@ export function registerCommands(
         () => statusBar.isBossKeyActive() || statusBar.isMaskModeActive(),
         true
       );
+    }),
+
+    // 查看今日预警触发记录
+    vscode.commands.registerCommand("marketlens.showTodayAlerts", async () => {
+      if (isMasked()) {
+        logger.info("脱敏模式激活期间拒绝查看今日预警记录（打码守卫已生效）");
+        return;
+      }
+      const entries = scheduler.alertManager.getTodayAlertHistory();
+      if (entries.length === 0) {
+        void vscode.window.showInformationMessage("今日暂无预警触发记录");
+        return;
+      }
+      const items = entries.map((e) => {
+        const timeStr = new Date(e.timestamp).toLocaleTimeString("zh-CN", { hour12: false });
+        const typeLabel =
+          e.type === "above" ? "突破上限" :
+          e.type === "below" ? "跌破下限" :
+          e.type === "limitUp" ? "涨停封板" :
+          e.type === "limitUpBroken" ? "涨停打开" :
+          e.type === "rapidMove" ? (e.currentValue >= 0 ? "短时急拉" : "短时跳水") :
+          "剧烈波动";
+        const valText =
+          e.type === "changePercent" || e.type === "rapidMove"
+            ? `${e.currentValue >= 0 ? "+" : ""}${e.currentValue.toFixed(2)}% (阈值 ±${e.thresholdValue}%)`
+            : `${e.currentValue}${e.currency ? ` ${e.currency}` : ""} (阈值 ${e.thresholdValue})`;
+        return {
+          label: `$(bell) [${timeStr}] [${typeLabel}] ${e.name} (${e.symbol})`,
+          description: valText,
+        };
+      });
+      await vscode.window.showQuickPick(items, {
+        placeHolder: `今日共触发 ${entries.length} 条预警（按时间倒序）`,
+      });
     })
   );
 }

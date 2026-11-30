@@ -38,6 +38,7 @@ export function parseOptionalFloat(val: string | undefined): number | undefined 
  */
 export abstract class TencentBaseService {
   protected readonly CHUNK_SIZE = 40;
+  protected readonly BATCH_RETRY_DELAY_MS = 300;
 
   public abstract readonly serviceName: string;
   public abstract readonly currency: NonNullable<MarketItem["currency"]>;
@@ -60,42 +61,74 @@ export abstract class TencentBaseService {
     codes: string[],
     options: { mode: "proxy" | "direct"; proxyUrl?: string } = { mode: "direct" }
   ): Promise<MarketItem[]> {
+    const { quotes } = await this.fetchQuotesWithResult(codes, options);
+    return quotes;
+  }
+
+  /**
+   * 批量抓取标的最新行情并附带通道错误标记（供调度器感知局部行情源故障）
+   */
+  public async fetchQuotesWithResult(
+    codes: string[],
+    options: { mode: "proxy" | "direct"; proxyUrl?: string } = { mode: "direct" }
+  ): Promise<{ quotes: MarketItem[]; hadError: boolean }> {
     if (!codes.length) {
-      return [];
+      return { quotes: [], hadError: false };
     }
 
     const normalizedCodes = codes.map((c) => this.normalizeCode(c));
     const chunks = chunkArray(normalizedCodes, this.CHUNK_SIZE);
 
-    const chunkPromises = chunks.map((batch) => this.fetchBatch(batch, options));
-    const results = await Promise.all(chunkPromises);
-    return results.flat();
+    const chunkResults = await Promise.all(chunks.map((batch) => this.fetchBatchWithStatus(batch, options)));
+    return {
+      quotes: chunkResults.flatMap((r) => r.items),
+      hadError: chunkResults.some((r) => r.hadError),
+    };
   }
 
   /**
-   * 单批次网络拉取与解码
+   * 单批次网络拉取与解码（兼容原有保护方法签名）
    */
   protected async fetchBatch(
     batch: string[],
     options: { mode: "proxy" | "direct"; proxyUrl?: string }
   ): Promise<MarketItem[]> {
+    const { items } = await this.fetchBatchWithStatus(batch, options);
+    return items;
+  }
+
+  /**
+   * 单批次网络拉取与解码（含 1 次短退避重试与错误状态返回）
+   */
+  private async fetchBatchWithStatus(
+    batch: string[],
+    options: { mode: "proxy" | "direct"; proxyUrl?: string }
+  ): Promise<{ items: MarketItem[]; hadError: boolean }> {
     if (!batch.length) {
-      return [];
+      return { items: [], hadError: false };
     }
     const url = `https://qt.gtimg.cn/q=${batch.join(",")}`;
 
-    try {
-      const response = await smartNetworkGet<ArrayBuffer>(url, options, {
-        responseType: "arraybuffer",
-        timeout: 5000,
-      });
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const response = await smartNetworkGet<ArrayBuffer>(url, options, {
+          responseType: "arraybuffer",
+          timeout: 5000,
+        });
 
-      const text = decodeGbk(response.data);
-      return this.parseResponse(text);
-    } catch (err) {
-      logger.error(`[${this.serviceName}] fetchBatch error:`, err);
-      return [];
+        const text = decodeGbk(response.data);
+        return { items: this.parseResponse(text), hadError: false };
+      } catch (err) {
+        if (attempt === 0) {
+          logger.warn(`[${this.serviceName}] fetchBatch 首次失败，${this.BATCH_RETRY_DELAY_MS}ms 后重试`);
+          await new Promise((resolve) => setTimeout(resolve, this.BATCH_RETRY_DELAY_MS));
+          continue;
+        }
+        logger.error(`[${this.serviceName}] fetchBatch error (after retry):`, err);
+        return { items: [], hadError: true };
+      }
     }
+    return { items: [], hadError: true };
   }
 
   /**

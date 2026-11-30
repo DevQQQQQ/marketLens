@@ -1321,14 +1321,14 @@ export type ColorScheme = "greenUpRedDown" | "redUpGreenDown";
 
 /**
  * 根据涨跌幅及配色方案解析对应的颜色提示符号与主题色
- * - greenUpRedDown (默认，国际习惯): 涨为绿，跌为红
- * - redUpGreenDown (国内A股传统习惯): 涨为红，跌为绿
+ * - redUpGreenDown (默认，国内A股传统习惯): 涨为红，跌为绿
+ * - greenUpRedDown (国际习惯): 涨为绿，跌为红
  * - colorNeutral (中性脱敏): 使用中性点号，不暴露红绿
  */
 export function resolveTrendColors(
   changePercent: number,
   colorNeutral: boolean = false,
-  colorScheme: ColorScheme = "greenUpRedDown"
+  colorScheme: ColorScheme = "redUpGreenDown"
 ): {
   colorHint: string;
   themeColor: "charts.green" | "charts.red" | undefined;

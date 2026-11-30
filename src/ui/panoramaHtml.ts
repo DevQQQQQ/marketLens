@@ -2,13 +2,16 @@
 // 市场全景行情中心 Webview HTML 模版（Phase 2 全市场 6 Tab 完整落地）。
 // 零外部依赖，严格遵循 VS Code 主题变量与 CSP 安全规范。
 
+import type { ColorScheme } from "../types/index.ts";
+
 export interface PanoramaHtmlOptions {
   readonly nonce: string;
   readonly cspSource: string;
+  readonly colorScheme?: ColorScheme;
 }
 
 export function getPanoramaHtml(options: PanoramaHtmlOptions): string {
-  const { nonce, cspSource } = options;
+  const { nonce, cspSource, colorScheme = "redUpGreenDown" } = options;
 
   return `<!DOCTYPE html>
 <html lang="zh-CN">
@@ -25,8 +28,16 @@ export function getPanoramaHtml(options: PanoramaHtmlOptions): string {
       --card-bg: var(--vscode-editorWidget-background, #252526);
       --up-color: #eb445a;
       --down-color: #2dd36f;
+      --up-bg: rgba(235, 68, 90, 0.15);
+      --down-bg: rgba(45, 211, 111, 0.15);
       --neutral-color: #8a919e;
       --accent: var(--vscode-focusBorder, #007acc);
+    }
+    body[data-color-scheme="greenUpRedDown"] {
+      --up-color: #2dd36f;
+      --down-color: #eb445a;
+      --up-bg: rgba(45, 211, 111, 0.15);
+      --down-bg: rgba(235, 68, 90, 0.15);
     }
     * { box-sizing: border-box; margin: 0; padding: 0; }
     body {
@@ -248,11 +259,27 @@ export function getPanoramaHtml(options: PanoramaHtmlOptions): string {
       padding: 2px 6px;
       font-size: 11px;
     }
-    .tag-up { background: rgba(235, 68, 90, 0.15); color: var(--up-color); }
-    .tag-down { background: rgba(45, 211, 111, 0.15); color: var(--down-color); }
+    .tag-up { background: var(--up-bg); color: var(--up-color); }
+    .tag-down { background: var(--down-bg); color: var(--down-color); }
+    .market-status-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 13px;
+      font-weight: 700;
+      margin-bottom: 4px;
+    }
+    .status-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      display: inline-block;
+    }
+    .status-dot-open { background: #26a69a; box-shadow: 0 0 6px rgba(38, 166, 154, 0.55); }
+    .status-dot-closed { background: #78909c; }
   </style>
 </head>
-<body>
+<body data-color-scheme="${colorScheme}">
   <div class="header">
     <div class="header-title">
       <span>⚡ MarketLens 行情中心</span>
@@ -298,11 +325,25 @@ export function getPanoramaHtml(options: PanoramaHtmlOptions): string {
           <span>主力资金流向</span>
           <span class="badge">行业净流入/出</span>
         </div>
-        <div style="font-size:11px; color:#eb445a; margin-bottom:4px; font-weight:600;">净流入 Top 5</div>
+        <div style="font-size:11px; color:var(--up-color); margin-bottom:4px; font-weight:600;">净流入 Top 5</div>
         <div class="flow-list" id="inflowList" style="margin-bottom:12px;"></div>
-        <div style="font-size:11px; color:#2dd36f; margin-bottom:4px; font-weight:600;">净流出 Top 5</div>
+        <div style="font-size:11px; color:var(--down-color); margin-bottom:4px; font-weight:600;">净流出 Top 5</div>
         <div class="flow-list" id="outflowList"></div>
       </div>
+    </div>
+    <div class="card" style="margin-top:16px; margin-bottom:16px;">
+      <div class="card-title">
+        <span>📈 A 股核心宽基指数</span>
+        <span class="badge">沪深京主要指数</span>
+      </div>
+      <div class="index-grid" id="ashareIndexGrid"></div>
+    </div>
+    <div class="card">
+      <div class="card-title">
+        <span>🔥 行业板块领涨 Top 6</span>
+        <span class="badge">按板块涨幅排序</span>
+      </div>
+      <div class="index-grid" id="ashareRankGrid"></div>
     </div>
   </div>
 
@@ -315,12 +356,26 @@ export function getPanoramaHtml(options: PanoramaHtmlOptions): string {
       </div>
       <div class="index-grid" id="globalIndexGrid"></div>
     </div>
-    <div class="card">
+    <div class="card" style="margin-bottom:16px;">
       <div class="card-title">
         <span>🪙 宏观大宗商品与外汇</span>
-        <span class="badge">黄金 ｜ 原油 ｜ 离岸汇率</span>
+        <span class="badge">黄金 ｜ 白银 ｜ 原油 ｜ 美元</span>
       </div>
       <div class="index-grid" id="globalCommodityGrid"></div>
+    </div>
+    <div class="card" style="margin-bottom:16px;">
+      <div class="card-title">
+        <span>💱 全球主要外汇汇率</span>
+        <span class="badge">直盘 ｜ 人民币交叉盘</span>
+      </div>
+      <div class="index-grid" id="globalFxGrid"></div>
+    </div>
+    <div class="card">
+      <div class="card-title">
+        <span>🕒 全球市场开闭市状态</span>
+        <span class="badge">当地时间 ｜ 节假日日历同步</span>
+      </div>
+      <div class="index-grid" id="globalStatusGrid"></div>
     </div>
   </div>
 
@@ -329,16 +384,23 @@ export function getPanoramaHtml(options: PanoramaHtmlOptions): string {
     <div class="card" style="margin-bottom:16px;">
       <div class="card-title">
         <span>🇭🇰 港股核心宽基指数</span>
-        <span class="badge">腾讯实时行情</span>
+        <span class="badge">免费延迟行情</span>
       </div>
       <div class="index-grid" id="hkIndexGrid"></div>
     </div>
-    <div class="card">
+    <div class="card" style="margin-bottom:16px;">
       <div class="card-title">
         <span>港股核心重仓龙头资产热力图</span>
         <span class="badge">面积: 交易体量 ｜ 颜色: 涨跌幅</span>
       </div>
       <div class="treemap-container" id="hkTreemapBox"></div>
+    </div>
+    <div class="card">
+      <div class="card-title">
+        <span>🔥 港股成交额活跃 Top 6</span>
+        <span class="badge">实时成交榜</span>
+      </div>
+      <div class="index-grid" id="hkRankGrid"></div>
     </div>
   </div>
 
@@ -346,34 +408,55 @@ export function getPanoramaHtml(options: PanoramaHtmlOptions): string {
   <div id="tab-us" class="tab-content">
     <div class="card" style="margin-bottom:16px;">
       <div class="card-title">
-        <span>🇺🇸 美股三大基准指数</span>
-        <span class="badge">纽约证券交易所 ｜ 纳斯达克</span>
+        <span>🇺🇸 美股核心基准指数</span>
+        <span class="badge">纽约证券交易所 ｜ 纳斯达克（免费延迟）</span>
       </div>
       <div class="index-grid" id="usIndexGrid"></div>
     </div>
-    <div class="card">
+    <div class="card" style="margin-bottom:16px;">
       <div class="card-title">
-        <span>科技七巨头 (Magnificent 7) 权重热力图</span>
+        <span>美股核心权重龙头热力图</span>
         <span class="badge">面积: 市值 (万亿美元) ｜ 颜色: 涨跌幅</span>
       </div>
       <div class="treemap-container" id="usTreemapBox"></div>
+    </div>
+    <div class="card">
+      <div class="card-title">
+        <span>🏆 美股市值榜 Top 6</span>
+        <span class="badge">核心权重巨头</span>
+      </div>
+      <div class="index-grid" id="usRankGrid"></div>
     </div>
   </div>
 
   <!-- 基金 Tab -->
   <div id="tab-fund" class="tab-content">
-    <div class="card">
+    <div class="card" style="margin-bottom:16px;">
+      <div class="card-title">
+        <span>🧭 核心宽基与主题 ETF 速览</span>
+        <span class="badge">主流指数追踪</span>
+      </div>
+      <div class="index-grid" id="fundBenchmarkGrid"></div>
+    </div>
+    <div class="card" style="margin-bottom:16px;">
       <div class="card-title">
         <span>📊 全市场核心热门 ETF 榜单</span>
         <span class="badge">宽基与主流主题 ｜ 面积: 成交活跃度</span>
       </div>
       <div class="treemap-container" id="fundTreemapBox"></div>
     </div>
+    <div class="card">
+      <div class="card-title">
+        <span>🔥 热门 ETF 成交额 Top 6</span>
+        <span class="badge">全市场交投最活跃</span>
+      </div>
+      <div class="index-grid" id="fundRankGrid"></div>
+    </div>
   </div>
 
   <!-- 加密货币 Tab -->
   <div id="tab-crypto" class="tab-content">
-    <div class="grid-row">
+    <div class="grid-row" style="margin-bottom:16px;">
       <!-- 恐慌与贪婪仪表盘 -->
       <div class="card">
         <div class="card-title">
@@ -385,24 +468,41 @@ export function getPanoramaHtml(options: PanoramaHtmlOptions): string {
         </div>
         <div id="fearGreedHistory" style="margin-top:10px; font-size:11px; color:#888; line-height:1.6; border-top:1px solid var(--border); padding-top:8px;"></div>
       </div>
-      <!-- 主流币热力图 -->
-      <div class="card">
-        <div class="card-title">
-          <span>主流资产 24h 涨跌热力图</span>
-          <span class="badge">Binance 现货 ｜ 面积: 成交额</span>
-        </div>
-        <div class="treemap-container" id="cryptoTreemapBox"></div>
-      </div>
       <!-- 24h 涨跌排行榜 -->
       <div class="card">
         <div class="card-title">
           <span>24h 涨跌排行榜</span>
           <span class="badge">成交额 > 50万 U</span>
         </div>
-        <div style="font-size:11px; color:#eb445a; margin-bottom:4px; font-weight:600;">24h 领涨 Top 5</div>
-        <div class="flow-list" id="cryptoGainersList" style="margin-bottom:12px;"></div>
-        <div style="font-size:11px; color:#2dd36f; margin-bottom:4px; font-weight:600;">24h 领跌 Top 5</div>
-        <div class="flow-list" id="cryptoLosersList"></div>
+        <div style="font-size:11px; color:var(--up-color); margin-bottom:4px; font-weight:600;">24h 领涨 Top 5</div>
+        <div class="flow-list" id="cryptoGainersList" style="margin-bottom:12px;">
+          <div style="color:#888; font-size:12px; padding:8px 0;">正在拉取币安行情...</div>
+        </div>
+        <div style="font-size:11px; color:var(--down-color); margin-bottom:4px; font-weight:600;">24h 领跌 Top 5</div>
+        <div class="flow-list" id="cryptoLosersList">
+          <div style="color:#888; font-size:12px; padding:8px 0;">正在拉取币安行情...</div>
+        </div>
+      </div>
+      <!-- 24h 成交额活跃榜 -->
+      <div class="card">
+        <div class="card-title">
+          <span>24h 成交额活跃榜</span>
+          <span class="badge">USDT 现货 Top 10</span>
+        </div>
+        <div class="flow-list" id="cryptoVolumeList" style="flex:1;">
+          <div style="color:#888; font-size:12px; padding:12px 0;">正在拉取币安行情...</div>
+        </div>
+        <div style="margin-top:8px; font-size:11px; color:#888; border-top:1px solid var(--border); padding-top:8px;">💡 统计范围：Binance 现货 USDT 交易对，按 24h 成交额降序</div>
+      </div>
+    </div>
+    <!-- 全宽主流币热力图 -->
+    <div class="card">
+      <div class="card-title">
+        <span>主流资产 24h 涨跌热力图</span>
+        <span class="badge">Binance 现货 ｜ 面积: 成交额</span>
+      </div>
+      <div class="treemap-container" id="cryptoTreemapBox">
+        <div style="display:flex; height:100%; align-items:center; justify-content:center; color:#888; font-size:12px;">正在加载主流币热力图...</div>
       </div>
     </div>
   </div>
@@ -411,6 +511,7 @@ export function getPanoramaHtml(options: PanoramaHtmlOptions): string {
     const vscode = acquireVsCodeApi();
 
     let currentTab = 'ashare';
+    let currentColorScheme = '${colorScheme}';
     let tabDataStore = {};
 
     // Tab 切换逻辑
@@ -433,7 +534,24 @@ export function getPanoramaHtml(options: PanoramaHtmlOptions): string {
       });
     });
 
-    document.getElementById('refreshBtn').addEventListener('click', () => {
+    const refreshBtnEl = document.getElementById('refreshBtn');
+    let refreshResetTimer = null;
+    function finishRefreshFeedback() {
+      if (refreshResetTimer) {
+        clearTimeout(refreshResetTimer);
+        refreshResetTimer = null;
+      }
+      if (refreshBtnEl) {
+        refreshBtnEl.disabled = false;
+        refreshBtnEl.innerText = '刷新';
+      }
+    }
+
+    refreshBtnEl.addEventListener('click', () => {
+      refreshBtnEl.disabled = true;
+      refreshBtnEl.innerText = '刷新中...';
+      if (refreshResetTimer) clearTimeout(refreshResetTimer);
+      refreshResetTimer = setTimeout(finishRefreshFeedback, 6000);
       vscode.postMessage({ command: 'refresh', tab: currentTab });
     });
 
@@ -442,9 +560,17 @@ export function getPanoramaHtml(options: PanoramaHtmlOptions): string {
       const msg = event.data;
       if (!msg) return;
 
+      if (msg.type === 'colorScheme') {
+        currentColorScheme = msg.colorScheme === 'greenUpRedDown' ? 'greenUpRedDown' : 'redUpGreenDown';
+        document.body.setAttribute('data-color-scheme', currentColorScheme);
+        renderCurrentTab();
+        return;
+      }
+
       tabDataStore[msg.type] = msg.data;
       if (msg.type === currentTab) {
         renderCurrentTab();
+        finishRefreshFeedback();
       }
       updateTimestamp();
     });
@@ -456,10 +582,18 @@ export function getPanoramaHtml(options: PanoramaHtmlOptions): string {
     }
 
     function getChangeColor(change) {
+      if (change === 0) return '#546e7a';
+      if (currentColorScheme === 'greenUpRedDown') {
+        if (change > 5) return '#1b5e20';
+        if (change > 2) return '#2e7d32';
+        if (change > 0) return '#43a047';
+        if (change > -2) return '#ef5350';
+        if (change > -5) return '#e53935';
+        return '#d32f2f';
+      }
       if (change > 5) return '#d32f2f';
       if (change > 2) return '#e53935';
       if (change > 0) return '#ef5350';
-      if (change === 0) return '#546e7a';
       if (change > -2) return '#43a047';
       if (change > -5) return '#2e7d32';
       return '#1b5e20';
@@ -483,16 +617,42 @@ export function getPanoramaHtml(options: PanoramaHtmlOptions): string {
         const isUp = it.change >= 0;
         const color = isUp ? 'var(--up-color)' : 'var(--down-color)';
         const sign = isUp ? '+' : '';
+        const decimals = Math.abs(it.price) < 20 ? 4 : 2;
         return \`
           <div class="index-card">
             <div class="card-head">
               <span>\${escapeHtml(it.name)}</span>
               <span>\${escapeHtml(it.symbol)}</span>
             </div>
-            <div class="card-price" style="color:\${color}">\${it.price.toLocaleString(undefined, {minimumFractionDigits: 2, maximumFractionDigits: 2})}</div>
+            <div class="card-price" style="color:\${color}">\${it.price.toLocaleString(undefined, {minimumFractionDigits: decimals, maximumFractionDigits: decimals})}</div>
             <div class="card-chg" style="color:\${color}">
               <span>\${sign}\${it.change.toFixed(2)}%</span>
-              <span>\${sign}\${it.changeAmount.toFixed(2)}</span>
+              <span>\${sign}\${it.changeAmount.toFixed(decimals)}</span>
+            </div>
+          </div>
+        \`;
+      }).join('');
+    }
+
+    function renderMarketStatuses(containerId, items) {
+      const container = document.getElementById(containerId);
+      if (!container || !items) return;
+
+      container.innerHTML = items.map(it => {
+        const dotClass = it.isOpen ? 'status-dot-open' : 'status-dot-closed';
+        const textColor = it.isOpen ? '#26a69a' : 'var(--muted-color)';
+        return \`
+          <div class="index-card">
+            <div class="card-head">
+              <span>\${escapeHtml(it.name)}</span>
+              <span>\${escapeHtml(it.region)}</span>
+            </div>
+            <div class="market-status-pill" style="color:\${textColor}">
+              <span class="status-dot \${dotClass}"></span>
+              <span>\${escapeHtml(it.statusText)}</span>
+            </div>
+            <div class="card-chg" style="color:var(--muted-color)">
+              <span>\${escapeHtml(it.localTime)}</span>
             </div>
           </div>
         \`;
@@ -503,7 +663,7 @@ export function getPanoramaHtml(options: PanoramaHtmlOptions): string {
     function renderAShare() {
       const data = tabDataStore['ashare'];
       if (!data) return;
-      const { distribution, sectors, topInflows, topOutflows, distributionSvg } = data;
+      const { distribution, sectors, topInflows, topOutflows, distributionSvg, indices, topSectors } = data;
 
       if (distribution?.turnover) {
         document.getElementById('ashareTurnover').innerText = '两市成交 ' + distribution.turnover;
@@ -529,6 +689,8 @@ export function getPanoramaHtml(options: PanoramaHtmlOptions): string {
       \`).join('');
 
       renderTreemap('ashareTreemapBox', sectors);
+      renderIndexCards('ashareIndexGrid', indices);
+      renderRankCards('ashareRankGrid', topSectors, '');
     }
 
     // 渲染全球视图
@@ -537,6 +699,33 @@ export function getPanoramaHtml(options: PanoramaHtmlOptions): string {
       if (!data) return;
       renderIndexCards('globalIndexGrid', data.indices);
       renderIndexCards('globalCommodityGrid', data.commodities);
+      renderIndexCards('globalFxGrid', data.fxRates);
+      renderMarketStatuses('globalStatusGrid', data.marketStatuses);
+    }
+
+    function renderRankCards(containerId, items, pricePrefix) {
+      const container = document.getElementById(containerId);
+      if (!container || !items) return;
+
+      container.innerHTML = items.map((it, idx) => {
+        const isUp = it.change >= 0;
+        const color = isUp ? 'var(--up-color)' : 'var(--down-color)';
+        const sign = isUp ? '+' : '';
+        const decimals = Math.abs(it.price) < 10 ? 3 : 2;
+        return \`
+          <div class="index-card">
+            <div class="card-head">
+              <span>#\${idx + 1} \${escapeHtml(it.name)}</span>
+              <span>\${escapeHtml(it.symbol)}</span>
+            </div>
+            <div class="card-price" style="color:\${color}">\${escapeHtml(pricePrefix || '')}\${it.price.toLocaleString(undefined, {minimumFractionDigits: decimals, maximumFractionDigits: decimals})}</div>
+            <div class="card-chg" style="color:\${color}">
+              <span>\${sign}\${it.change.toFixed(2)}%</span>
+              <span style="color:var(--muted-color)">\${escapeHtml(it.metricLabel)}</span>
+            </div>
+          </div>
+        \`;
+      }).join('');
     }
 
     // 渲染港股视图
@@ -545,6 +734,7 @@ export function getPanoramaHtml(options: PanoramaHtmlOptions): string {
       if (!data) return;
       renderIndexCards('hkIndexGrid', data.indices);
       renderTreemap('hkTreemapBox', data.leaders);
+      renderRankCards('hkRankGrid', data.topTurnover, 'HK$');
     }
 
     // 渲染美股视图
@@ -553,20 +743,23 @@ export function getPanoramaHtml(options: PanoramaHtmlOptions): string {
       if (!data) return;
       renderIndexCards('usIndexGrid', data.indices);
       renderTreemap('usTreemapBox', data.mag7);
+      renderRankCards('usRankGrid', data.topMarketCap, '$');
     }
 
     // 渲染基金视图
     function renderFund() {
       const data = tabDataStore['fund'];
       if (!data) return;
+      renderIndexCards('fundBenchmarkGrid', data.benchmarkEtfs);
       renderTreemap('fundTreemapBox', data.popularEtfs);
+      renderRankCards('fundRankGrid', data.topTurnover, '¥');
     }
 
     // 渲染加密货币视图
     function renderCrypto() {
       const data = tabDataStore['crypto'];
       if (!data) return;
-      const { fearGreedSvg, fearGreed, heatmap, topGainers, topLosers } = data;
+      const { fearGreedSvg, fearGreed, heatmap, topGainers, topLosers, topVolume } = data;
 
       if (fearGreedSvg) {
         document.getElementById('fearGreedSvgBox').innerHTML = fearGreedSvg;
@@ -600,6 +793,26 @@ export function getPanoramaHtml(options: PanoramaHtmlOptions): string {
             <span class="flow-tag tag-down">\${item.change.toFixed(2)}%</span>
           </div>
         \`).join('');
+      }
+
+      const vBox = document.getElementById('cryptoVolumeList');
+      if (vBox) {
+        if (!topVolume || topVolume.length === 0) {
+          vBox.innerHTML = '<div style="color:var(--muted-color); font-size:12px; padding:12px 0;">暂无币安榜单数据（若网络无法直连，请在设置中为加密货币配置代理）</div>';
+        } else {
+          vBox.innerHTML = topVolume.map(item => {
+            const vol = item.volume || 0;
+            const volStr = vol >= 1e9 ? (vol / 1e9).toFixed(2) + 'B' : vol >= 1e6 ? (vol / 1e6).toFixed(1) + 'M' : (vol / 1e3).toFixed(0) + 'K';
+            const cls = item.change >= 0 ? 'tag-up' : 'tag-down';
+            const sign = item.change >= 0 ? '+' : '';
+            return \`
+              <div class="flow-item">
+                <span>\${escapeHtml(item.name)} <span style="font-size:10px; color:#888;">$\${item.price < 0.01 ? item.price.toFixed(4) : item.price.toFixed(2)} ｜ \${volStr}</span></span>
+                <span class="flow-tag \${cls}">\${sign}\${item.change.toFixed(2)}%</span>
+              </div>
+            \`;
+          }).join('');
+        }
       }
 
       renderTreemap('cryptoTreemapBox', heatmap);

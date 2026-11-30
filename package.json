@@ -2,7 +2,7 @@
 	"name": "marketlens",
 	"displayName": "%displayName%",
 	"description": "%description%",
-	"version": "1.4.2",
+	"version": "1.4.3",
 	"publisher": "devqqqqq",
 	"repository": {
 		"type": "git",
@@ -222,6 +222,11 @@
 				"command": "marketlens.showPortfolioSummary",
 				"title": "%command.showPortfolioSummary%",
 				"icon": "$(briefcase)"
+			},
+			{
+				"command": "marketlens.showTodayAlerts",
+				"title": "%command.showTodayAlerts%",
+				"icon": "$(bell)"
 			}
 		],
 		"keybindings": [
@@ -263,6 +268,12 @@
 			},
 			{
 				"command": "marketlens.showPortfolioSummary",
+				"key": "ctrl+alt+p",
+				"win": "ctrl+alt+p",
+				"mac": "cmd+alt+p"
+			},
+			{
+				"command": "marketlens.showPortfolioSummary",
 				"key": "alt+p",
 				"win": "alt+p",
 				"mac": "alt+p"
@@ -271,32 +282,32 @@
 		"menus": {
 			"view/title": [
 				{
-					"command": "marketlens.showMarketPanorama",
+					"command": "marketlens.addItem",
 					"when": "view == marketlens.watchlist",
 					"group": "navigation@0"
 				},
 				{
-					"command": "marketlens.openSettings",
+					"command": "marketlens.refresh",
 					"when": "view == marketlens.watchlist",
 					"group": "navigation@1"
 				},
 				{
-					"command": "marketlens.refresh",
+					"command": "marketlens.showMarketPanorama",
 					"when": "view == marketlens.watchlist",
 					"group": "navigation@2"
 				},
 				{
-					"command": "marketlens.toggleBossKey",
+					"command": "marketlens.openSettings",
 					"when": "view == marketlens.watchlist",
 					"group": "navigation@3"
 				},
 				{
-					"command": "marketlens.toggleMask",
+					"command": "marketlens.toggleBossKey",
 					"when": "view == marketlens.watchlist",
 					"group": "navigation@4"
 				},
 				{
-					"command": "marketlens.addItem",
+					"command": "marketlens.toggleMask",
 					"when": "view == marketlens.watchlist",
 					"group": "navigation@5"
 				},
@@ -403,7 +414,7 @@
 						"%configuration.enum.colorScheme.greenUpRedDown%",
 						"%configuration.enum.colorScheme.redUpGreenDown%"
 					],
-					"default": "greenUpRedDown",
+					"default": "redUpGreenDown",
 					"order": 5,
 					"description": "%configuration.colorScheme.description%"
 				},
@@ -669,6 +680,22 @@
 					"order": 66,
 					"description": "%configuration.statusBar.compact.description%"
 				},
+				"marketlens.statusBar.carouselInterval": {
+					"type": "integer",
+					"minimum": 1,
+					"maximum": 60,
+					"default": 3,
+					"order": 67,
+					"description": "%configuration.statusBar.carouselInterval.description%"
+				},
+				"marketlens.statusBar.inlineMax": {
+					"type": "integer",
+					"minimum": 1,
+					"maximum": 5,
+					"default": 3,
+					"order": 68,
+					"description": "%configuration.statusBar.inlineMax.description%"
+				},
 				"marketlens.watchlist": {
 					"type": "object",
 					"order": 99,
@@ -683,103 +710,118 @@
 							{
 								"symbol": "sz159915",
 								"name": "创业板ETF",
-								"type": "A_SHARE"
+								"type": "A_SHARE",
+								"showInStatusBar": false
 							},
 							{
 								"symbol": "sh588000",
 								"name": "科创50ETF",
-								"type": "A_SHARE"
+								"type": "A_SHARE",
+								"showInStatusBar": false
 							},
 							{
 								"symbol": "sh513100",
 								"name": "纳指ETF",
-								"type": "A_SHARE"
+								"type": "A_SHARE",
+								"showInStatusBar": false
 							},
 							{
 								"symbol": "sh518880",
 								"name": "黄金ETF",
-								"type": "A_SHARE"
+								"type": "A_SHARE",
+								"showInStatusBar": false
 							}
 						],
 						"A股": [
 							{
-								"symbol": "sh600030",
-								"name": "中信证券",
+								"symbol": "sh000001",
+								"name": "上证指数",
 								"type": "A_SHARE"
 							},
 							{
-								"symbol": "sz000839",
-								"name": "国安股份",
+								"symbol": "sz399006",
+								"name": "创业板指",
 								"type": "A_SHARE"
 							},
 							{
-								"symbol": "sh603686",
-								"name": "福龙马",
-								"type": "A_SHARE"
+								"symbol": "sh600519",
+								"name": "贵州茅台",
+								"type": "A_SHARE",
+								"showInStatusBar": false
 							},
 							{
-								"symbol": "sh603031",
-								"name": "安孚科技",
-								"type": "A_SHARE"
+								"symbol": "sz300750",
+								"name": "宁德时代",
+								"type": "A_SHARE",
+								"showInStatusBar": false
 							},
 							{
-								"symbol": "sz301293",
-								"name": "三博脑科",
-								"type": "A_SHARE"
+								"symbol": "sh600036",
+								"name": "招商银行",
+								"type": "A_SHARE",
+								"showInStatusBar": false
 							}
 						],
 						"港股": [
 							{
-								"symbol": "hk06030",
-								"name": "中信证券",
+								"symbol": "hkHSI",
+								"name": "恒生指数",
 								"type": "HK_STOCK"
+							},
+							{
+								"symbol": "hkHSTECH",
+								"name": "恒生科技",
+								"type": "HK_STOCK",
+								"showInStatusBar": false
 							},
 							{
 								"symbol": "hk00700",
 								"name": "腾讯控股",
-								"type": "HK_STOCK"
+								"type": "HK_STOCK",
+								"showInStatusBar": false
 							},
 							{
 								"symbol": "hk09988",
 								"name": "阿里巴巴-SW",
-								"type": "HK_STOCK"
+								"type": "HK_STOCK",
+								"showInStatusBar": false
 							},
 							{
-								"symbol": "hk00981",
-								"name": "中芯国际",
-								"type": "HK_STOCK"
-							},
-							{
-								"symbol": "hk01810",
-								"name": "小米集团-W",
-								"type": "HK_STOCK"
+								"symbol": "hk03690",
+								"name": "美团",
+								"type": "HK_STOCK",
+								"showInStatusBar": false
 							}
 						],
 						"美股": [
 							{
-								"symbol": "usAAPL",
-								"name": "苹果",
+								"symbol": "us.IXIC",
+								"name": "纳斯达克",
 								"type": "US_STOCK"
+							},
+							{
+								"symbol": "us.INX",
+								"name": "标普500",
+								"type": "US_STOCK",
+								"showInStatusBar": false
 							},
 							{
 								"symbol": "usNVDA",
 								"name": "英伟达",
-								"type": "US_STOCK"
+								"type": "US_STOCK",
+								"showInStatusBar": false
+							},
+							{
+								"symbol": "usAAPL",
+								"name": "苹果",
+								"type": "US_STOCK",
+								"showInStatusBar": false
 							},
 							{
 								"symbol": "usTSLA",
 								"name": "特斯拉",
-								"type": "US_STOCK"
-							},
-							{
-								"symbol": "usNET",
-								"name": "Cloudflare",
-								"type": "US_STOCK"
-							},
-							{
-								"symbol": "usTSM",
-								"name": "台积电",
-								"type": "US_STOCK"
+								"type": "US_STOCK",
+								"showInStatusBar": false
 							}
 						],
 						"加密货币": [
@@ -791,49 +833,34 @@
 							{
 								"symbol": "ETHUSDT",
 								"name": "ETH/USDT",
-								"type": "CRYPTO"
+								"type": "CRYPTO",
+								"showInStatusBar": false
 							},
 							{
 								"symbol": "SOLUSDT",
 								"name": "SOL/USDT",
-								"type": "CRYPTO"
+								"type": "CRYPTO",
+								"showInStatusBar": false
 							},
 							{
 								"symbol": "BNBUSDT",
 								"name": "BNB/USDT",
-								"type": "CRYPTO"
+								"type": "CRYPTO",
+								"showInStatusBar": false
 							},
 							{
 								"symbol": "DOGEUSDT",
 								"name": "DOGE/USDT",
-								"type": "CRYPTO"
+								"type": "CRYPTO",
+								"showInStatusBar": false
 							}
 						],
 						"Alpha": [
 							{
-								"symbol": "0x73b84f7e3901f39fc29f3704a03126d317ab4444",
-								"name": "PUP",
-								"type": "ALPHA_TOKEN"
-							},
-							{
-								"symbol": "0xa49fa5e8106e2d6d6a69e78df9b6a20aab9c4444",
-								"name": "DONKEY",
-								"type": "ALPHA_TOKEN"
-							},
-							{
 								"symbol": "0x924fa68a0fc644485b8df8abfa0a41c2e7744444",
 								"name": "币安人生",
-								"type": "ALPHA_TOKEN"
-							},
-							{
-								"symbol": "0x82ec31d69b3c289e541b50e30681fd1acad24444",
-								"name": "哈基米",
-								"type": "ALPHA_TOKEN"
-							},
-							{
-								"symbol": "0x1a1e69f1e6182e2f8b9e8987e83c016ac9444444",
-								"name": "人生K线",
-								"type": "ALPHA_TOKEN"
+								"type": "ALPHA_TOKEN",
+								"showInStatusBar": false
 							}
 						]
 					}
@@ -867,6 +894,12 @@
 					"maximum": 1440,
 					"order": 72,
 					"description": "%configuration.alertCooldownMinutes.description%"
+				},
+				"marketlens.autoVolatilityAlert": {
+					"type": "boolean",
+					"default": true,
+					"order": 73,
+					"description": "%configuration.autoVolatilityAlert.description%"
 				},
 				"marketlens.ipoReminder.enabled": {
 					"type": "boolean",

@@ -125,6 +125,7 @@ export class HKStockService extends TencentBaseService {
         circulationMarketValue,
         totalMarketValue,
         avgPrice,
+        dataSource: "腾讯财经 (免费延迟)",
       });
     }
 

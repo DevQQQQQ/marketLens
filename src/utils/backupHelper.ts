@@ -25,6 +25,8 @@ export interface MarketLensBackupData {
     statusBarCompact?: boolean | undefined;
     statusBarHoldingEnabled?: boolean | undefined;
     statusBarHoldingInterval?: number | undefined;
+    statusBarCarouselInterval?: number | undefined;
+    statusBarInlineMax?: number | undefined;
     autoCollapseClosedGroups?: boolean | undefined;
     proxyPort?: number | undefined;
     proxyUrl?: string | undefined;
@@ -40,6 +42,7 @@ export interface MarketLensBackupData {
     alerts?: Record<string, PriceAlertItem> | undefined;
     alertNotificationMode?: "notification" | "statusBarOnly" | "both" | undefined;
     alertCooldownMinutes?: number | undefined;
+    autoVolatilityAlert?: boolean | undefined;
     ipoReminder?: {
       enabled?: boolean | undefined;
       includeAShare?: boolean | undefined;
@@ -96,6 +99,8 @@ export function generateBackupData(
       statusBarCompact: config.statusBar?.compact ?? false,
       statusBarHoldingEnabled: config.statusBar?.holdingEnabled ?? true,
       statusBarHoldingInterval: config.statusBar?.holdingInterval ?? 3,
+      statusBarCarouselInterval: config.statusBar?.carouselInterval ?? 3,
+      statusBarInlineMax: config.statusBar?.inlineMax ?? 3,
       autoCollapseClosedGroups: config.autoCollapseClosedGroups ?? true,
       proxyPort: config.proxyPort,
       proxyUrl: config.proxyUrl,
@@ -164,6 +169,7 @@ export function generateBackupData(
       alerts: config.alerts ? JSON.parse(JSON.stringify(config.alerts)) : {},
       alertNotificationMode: config.alertNotificationMode,
       alertCooldownMinutes: config.alertCooldownMinutes,
+      autoVolatilityAlert: config.autoVolatilityAlert ?? true,
       ipoReminder: config.ipoReminder
         ? {
             enabled: config.ipoReminder.enabled,
@@ -289,6 +295,16 @@ export function validateBackupData(raw: unknown): ValidationResult {
         Number.isFinite(settingsCandidate.statusBarHoldingInterval)
           ? Math.min(60, Math.max(1, Math.round(settingsCandidate.statusBarHoldingInterval)))
           : undefined,
+      statusBarCarouselInterval:
+        typeof settingsCandidate.statusBarCarouselInterval === "number" &&
+        Number.isFinite(settingsCandidate.statusBarCarouselInterval)
+          ? Math.min(60, Math.max(1, Math.round(settingsCandidate.statusBarCarouselInterval)))
+          : undefined,
+      statusBarInlineMax:
+        typeof settingsCandidate.statusBarInlineMax === "number" &&
+        Number.isFinite(settingsCandidate.statusBarInlineMax)
+          ? Math.min(5, Math.max(1, Math.round(settingsCandidate.statusBarInlineMax)))
+          : undefined,
       autoCollapseClosedGroups: typeof settingsCandidate.autoCollapseClosedGroups === "boolean" ? settingsCandidate.autoCollapseClosedGroups : undefined,
       proxyPort:
         typeof settingsCandidate.proxyPort === "number" && Number.isFinite(settingsCandidate.proxyPort)
@@ -319,6 +335,7 @@ export function validateBackupData(raw: unknown): ValidationResult {
         typeof settingsCandidate.alertCooldownMinutes === "number" && Number.isFinite(settingsCandidate.alertCooldownMinutes)
           ? Math.min(1440, Math.max(1, Math.round(settingsCandidate.alertCooldownMinutes)))
           : undefined,
+      autoVolatilityAlert: typeof settingsCandidate.autoVolatilityAlert === "boolean" ? settingsCandidate.autoVolatilityAlert : undefined,
       ipoReminder:
         settingsCandidate.ipoReminder && typeof settingsCandidate.ipoReminder === "object"
           ? {
@@ -533,6 +550,12 @@ export async function importSettingsFromFile(options: {
     if (data.settings.statusBarHoldingInterval !== undefined) {
       await cfg.update("statusBar.holdingInterval", data.settings.statusBarHoldingInterval, target);
     }
+    if (data.settings.statusBarCarouselInterval !== undefined) {
+      await cfg.update("statusBar.carouselInterval", data.settings.statusBarCarouselInterval, target);
+    }
+    if (data.settings.statusBarInlineMax !== undefined) {
+      await cfg.update("statusBar.inlineMax", data.settings.statusBarInlineMax, target);
+    }
     if (data.settings.autoCollapseClosedGroups !== undefined) {
       await cfg.update("autoCollapseClosedGroups", data.settings.autoCollapseClosedGroups, target);
     }
@@ -547,6 +570,9 @@ export async function importSettingsFromFile(options: {
     }
     if (data.settings.alertCooldownMinutes !== undefined) {
       await cfg.update("alertCooldownMinutes", data.settings.alertCooldownMinutes, target);
+    }
+    if (data.settings.autoVolatilityAlert !== undefined) {
+      await cfg.update("autoVolatilityAlert", data.settings.autoVolatilityAlert, target);
     }
     if (data.settings.ipoReminder?.enabled !== undefined) {
       await cfg.update("ipoReminder.enabled", data.settings.ipoReminder.enabled, target);
