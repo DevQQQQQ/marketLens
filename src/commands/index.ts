@@ -27,13 +27,14 @@ export interface CommandServices {
   watchlistOps: WatchlistOps;
   statusBar: StatusBar;
   treeProvider: WatchlistProvider;
+  alertHistoryProvider?: { refresh(): void };
 }
 
 export function registerCommands(
   context: vscode.ExtensionContext,
   services: CommandServices
 ): void {
-  const { scheduler, watchlistOps, statusBar, treeProvider } = services;
+  const { scheduler, watchlistOps, statusBar, treeProvider, alertHistoryProvider } = services;
 
   /**
    * 解除老板键（专注模式）隐身状态
@@ -50,6 +51,7 @@ export function registerCommands(
     }
     statusBar.toggleBossKey(false);
     treeProvider.setBossKey(false);
+    alertHistoryProvider?.refresh();
     logger.info(`检测到${reason}，已自动退出专注模式`);
     return true;
   };
@@ -163,7 +165,7 @@ export function registerCommands(
         if (!targetGroup) {
           const groups = treeProvider.getGroups();
           if (groups.length === 0) {
-            vscode.window.showInformationMessage("当前没有可排序的自选分组");
+            void vscode.window.showInformationMessage("当前没有可排序的自选分组");
             return;
           }
           const pick = await vscode.window.showQuickPick(
@@ -246,6 +248,7 @@ export function registerCommands(
 
         // 2. 将自选树视图打码脱敏（激活老板键状态）
         treeProvider.setBossKey(true);
+        alertHistoryProvider?.refresh();
 
         // 3. 关闭正在打开的设置 Webview
         SettingsWebviewPanel.currentPanel?.dispose();
@@ -260,6 +263,7 @@ export function registerCommands(
         treeProvider.setBossKey(false);
         const config = readConfig();
         treeProvider.setMaskMode(config.maskMode);
+        alertHistoryProvider?.refresh();
 
         // 2. 重新唤醒并展开左侧自选侧边栏
         try {
@@ -300,6 +304,7 @@ export function registerCommands(
       // isMasked() / canOpenPrompt() / 备份导出守卫都会读到过期的脱敏状态。
       statusBar.setMaskMode(plan.nextMaskMode);
       treeProvider.setMaskMode(plan.nextMaskMode);
+      alertHistoryProvider?.refresh();
 
       emitStatusMessage(
         exitedBossKey
@@ -320,7 +325,7 @@ export function registerCommands(
           .getConfiguration("marketlens")
           .update("colorNeutral", next, vscode.ConfigurationTarget.Global);
       } catch (err: unknown) {
-        vscode.window.showErrorMessage(`切换颜色脱敏失败: ${(err as Error)?.message || String(err)}`);
+        void vscode.window.showErrorMessage(`切换颜色脱敏失败: ${(err as Error)?.message || String(err)}`);
         return;
       }
       emitStatusMessage(
@@ -560,19 +565,9 @@ export function registerCommands(
         void vscode.window.showInformationMessage("今日暂无预警触发记录");
         return;
       }
+      const { formatAlertHistoryEntry } = await import("../services/alertManager.ts");
       const items = entries.map((e) => {
-        const timeStr = new Date(e.timestamp).toLocaleTimeString("zh-CN", { hour12: false });
-        const typeLabel =
-          e.type === "above" ? "突破上限" :
-          e.type === "below" ? "跌破下限" :
-          e.type === "limitUp" ? "涨停封板" :
-          e.type === "limitUpBroken" ? "涨停打开" :
-          e.type === "rapidMove" ? (e.currentValue >= 0 ? "短时急拉" : "短时跳水") :
-          "剧烈波动";
-        const valText =
-          e.type === "changePercent" || e.type === "rapidMove"
-            ? `${e.currentValue >= 0 ? "+" : ""}${e.currentValue.toFixed(2)}% (阈值 ±${e.thresholdValue}%)`
-            : `${e.currentValue}${e.currency ? ` ${e.currency}` : ""} (阈值 ${e.thresholdValue})`;
+        const { timeStr, typeLabel, valText } = formatAlertHistoryEntry(e);
         return {
           label: `$(bell) [${timeStr}] [${typeLabel}] ${e.name} (${e.symbol})`,
           description: valText,

@@ -25,6 +25,7 @@
 	"command.addCommonIndices": "MarketLens: Add Core Market Indices",
 	"viewsContainers.title": "MarketLens",
 	"views.watchlist.name": "Watchlist",
+	"views.alertHistory.name": "Today's Alerts",
 	"viewsWelcome.watchlist.contents": "No watchlist symbols to display, or all market sections are disabled.\n[➕ Add Watchlist Symbol](command:marketlens.addItem)\n[📈 Import Core Market Indices](command:marketlens.addCommonIndices)\n[⚙️ Open Settings Panel](command:marketlens.openSettings)\n[🔄 Restore Default Watchlist](command:marketlens.restoreDefaults)",
 	"configuration.autoRefresh.description": "Whether to refresh quotes on a timer. When unchecked, quotes update only when you refresh manually.",
 	"configuration.refreshInterval.description": "Auto-refresh interval in milliseconds (e.g. 5000 means 5 seconds).",

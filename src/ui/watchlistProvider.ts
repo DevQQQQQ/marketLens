@@ -2,7 +2,7 @@ import * as vscode from "vscode";
 import type { MarketItem, WatchlistConfig, WatchConfigItem, PriceAlertItem, AlertsConfig, GroupSortMode, MarketSection } from "../types/index.ts";
 import { normalizeSymbolKey, stripMarketPrefix, resolveItemAssetType, resolveItemDisplayName, resolveTrendColors, type ColorScheme, isFundGroupName, resolveItemSection, resolveGroupSection, deriveTodayProfit, escapeMarkdownInline, toMarkdownCodeSpan, isGroupMarketClosed, buildGroupNodeId, isItemMarketClosed, resolveQuoteCurrency, currencyPrefix, currencySuffix } from "../utils/symbolHelper.ts";
 import { isDisplayMasked, resolveStockTooltip, MASKED_TOOLTIP_TEXT } from "../utils/maskState.ts";
-import { DEFAULT_PROXY_PORT, getProxyStatus } from "../services/network.ts";
+import { DEFAULT_PROXY_PORT, getProxyStatus, stripProxyCredentials } from "../services/network.ts";
 import { logger, describeErrorNameForLog } from "../utils/logger.ts";
 import type { PortfolioSummary } from "../utils/portfolio.ts";
 import {
@@ -179,7 +179,9 @@ export class GroupItem extends vscode.TreeItem {
   public updateAppearance(): void {
     if (this.isProxySuspended) {
       this.iconPath = new vscode.ThemeIcon("debug-disconnect", new vscode.ThemeColor("charts.yellow"));
-      const proxyStr = this.proxyUrlHint || `127.0.0.1:${DEFAULT_PROXY_PORT}`;
+      const rawProxyStr = this.proxyUrlHint || `127.0.0.1:${DEFAULT_PROXY_PORT}`;
+      // 仅在地址携带 userinfo 时剥离凭据，无凭据时保持原有 Tooltip 显示格式不变
+      const proxyStr = rawProxyStr.includes("@") ? stripProxyCredentials(rawProxyStr) : rawProxyStr;
       const md = new vscode.MarkdownString(
         `### ${escapeMarkdownInline(this.groupName)}\n\n` +
         `- **状态**：⚠️ 代理连接不可达，已自动暂停轮询\n` +

@@ -561,8 +561,8 @@ export function getSettingsWebviewHtml(
 
         <div class="card">
           <div class="card-info">
-            <div class="card-title">全部标的参与底部轮播</div>
-            <div class="card-desc">控制 VS Code 底部状态栏是否展示行情轮播。关闭后底部状态栏将完全隐藏自选行情。</div>
+            <div class="card-title">底部状态栏行情展示（全板块总控）</div>
+            <div class="card-desc">总控开关：控制 VS Code 底部状态栏是否展示自选行情，并一键联动所有板块的状态栏开关。关闭后底部状态栏将完全隐藏。</div>
           </div>
           <label class="switch"><input type="checkbox" id="statusBarEnabled" ${d.statusBarEnabled ? 'checked' : ''}><span class="slider"></span></label>
         </div>
@@ -618,7 +618,7 @@ export function getSettingsWebviewHtml(
         <div class="card">
           <div class="card-info">
             <div class="card-title">🌐 持仓总账基准货币</div>
-            <div class="card-desc">跨市场持仓总资产统一折算的基准货币。<strong>需先在自选标的右键菜单中录入「成本价 + 持股数量」</strong>，仅同时具备这两项的标的会计入总账（未录入时总览组与状态栏第 0 帧不会出现数据，按 Alt + P 可查看引导）。汇率默认在线实时获取（约每 30 分钟刷新一次），拉取失败、数值失真或快照过期时自动回退内置静态参考值（USDT 锚定 USD，可能与实时牌价存在偏差）；实际生效牌价与来源见总账浮窗 / Tooltip。</div>
+            <div class="card-desc">跨市场持仓总资产统一折算的基准货币。<strong>需先在自选标的右键菜单中录入「成本价 + 持股数量」</strong>，仅同时具备这两项的标的会计入总账（未录入时总览组与状态栏第 0 帧不会出现数据，按 Ctrl + Alt + P 可查看引导）。汇率默认在线实时获取（约每 30 分钟刷新一次），拉取失败、数值失真或快照过期时自动回退内置静态参考值（USDT 锚定 USD，可能与实时牌价存在偏差）；实际生效牌价与来源见总账浮窗 / Tooltip。</div>
           </div>
           <select id="portfolioBaseCurrency" class="select-box" style="padding: 6px 12px; border-radius: 4px; background: var(--input-bg); color: var(--input-fg); border: 1px solid var(--card-border); font-size: 13px;">
             <option value="CNY" ${d.portfolioBaseCurrency !== 'USD' ? 'selected' : ''}>¥ 人民币 (CNY，默认)</option>
@@ -629,7 +629,7 @@ export function getSettingsWebviewHtml(
         <div class="card">
           <div class="card-info">
             <div class="card-title">💼 侧边栏持仓总资产总览组</div>
-            <div class="card-desc">在侧边栏自选列表顶部常驻展示统一折算后的总资产、今日盈亏与各板块资产占比（需已录入持仓；快捷键 <code>Alt + P</code> 可随时打开总账浮窗；老板键/简洁展示模式下自动打码隐藏，已打开的浮窗也会自动关闭）。</div>
+            <div class="card-desc">在侧边栏自选列表顶部常驻展示统一折算后的总资产、今日盈亏与各板块资产占比（需已录入持仓；快捷键 <code>Ctrl + Alt + P</code> 可随时打开总账浮窗；老板键/简洁展示模式下自动打码隐藏，已打开的浮窗也会自动关闭）。</div>
           </div>
           <label class="switch"><input type="checkbox" id="portfolioSidebarSummaryEnabled" ${d.portfolioSidebarSummaryEnabled ? 'checked' : ''}><span class="slider"></span></label>
         </div>
@@ -1077,11 +1077,11 @@ export function getSettingsWebviewHtml(
           <div class="card-info">
             <div class="card-title">快捷键提示</div>
             <div class="card-desc">
-              • <b>老板键一键隐蔽/恢复</b>: <code>Ctrl + Alt + M</code> 或 <code>Alt + M</code> (Mac: <code>Cmd + Alt + M</code>)<br>
-              • <b>伪装摸鱼模式开关</b>: <code>Ctrl + Alt + K</code> 或 <code>Alt + K</code> (Mac: <code>Cmd + Alt + K</code>)<br>
-              • <b>颜色脱敏模式开关</b>: <code>Ctrl + Alt + L</code> 或 <code>Alt + L</code> (Mac: <code>Cmd + Alt + L</code>)<br>
-              • <b>持仓总资产总账浮窗</b>: <code>Ctrl + Alt + P</code> / <code>Alt + P</code> (Mac: <code>Cmd + Alt + P</code>)，随时查看跨市场统一折算的总资产、今日盈亏与板块分布<br>
-              • <b>专注模式期间保持完全静默</b>: 不弹出任何状态栏提示、通知与设置面板；此期间按下 <code>Alt + K</code> 会先自动退出专注模式再关闭打码，点击活动栏图标重新打开看板同样会自动退出专注模式。<br>
+              • <b>老板键一键隐蔽/恢复</b>: <code>Ctrl + Alt + M</code> (Mac: <code>Cmd + Alt + M</code>)<br>
+              • <b>伪装摸鱼模式开关</b>: <code>Ctrl + Alt + K</code> (Mac: <code>Cmd + Alt + K</code>)<br>
+              • <b>颜色脱敏模式开关</b>: <code>Ctrl + Alt + L</code> (Mac: <code>Cmd + Alt + L</code>)<br>
+              • <b>持仓总资产总账浮窗</b>: <code>Ctrl + Alt + P</code> (Mac: <code>Cmd + Alt + P</code>)，随时查看跨市场统一折算的总资产、今日盈亏与板块分布<br>
+              • <b>专注模式期间保持完全静默</b>: 不弹出任何状态栏提示、通知与设置面板；此期间按下 <code>Ctrl + Alt + K</code> 会先自动退出专注模式再关闭打码，点击活动栏图标重新打开看板同样会自动退出专注模式。<br>
               • <b>悬停详情卡片</b>: 鼠标放至任意资产上，即可查看今开、昨收、高低、涨跌与成交额。
             </div>
           </div>
@@ -1555,7 +1555,7 @@ export function getSettingsWebviewHtml(
           if (el) el.checked = checked;
         }
         sendUpdate('statusBar.enabled', checked);
-        showToast(checked ? '✅ 已开启全部标的参与底部轮播' : '⚪ 已关闭全部标的参与底部轮播');
+        showToast(checked ? '✅ 已开启底部状态栏行情展示' : '⚪ 已关闭底部状态栏行情展示');
       });
       on('statusBarCompact', 'change', function() {
         sendUpdate('statusBar.compact', this.checked);

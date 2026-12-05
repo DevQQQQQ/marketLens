@@ -4,7 +4,7 @@
 import * as vscode from "vscode";
 import type { MarketItem } from "../types/index.ts";
 import { getProxyStatus } from "../services/network.ts";
-import { escapeMarkdownInline, toMarkdownCodeSpan, currencyPrefix, currencySuffix, type HoldingItemQuote } from "../utils/symbolHelper.ts";
+import { escapeMarkdownInline, toMarkdownCodeSpan, currencyPrefix, currencySuffix, normalizeSymbolKey, type HoldingItemQuote } from "../utils/symbolHelper.ts";
 import { isDisplayMasked } from "../utils/maskState.ts";
 import { isAShareMarketOpen, isHKMarketOpen, isUSMarketOpen, getHolidayCalendarStatus } from "../utils/marketHours.ts";
 import { closePortfolioHud } from "./portfolioHud.ts";
@@ -40,18 +40,18 @@ function toCamoPrice(price: number): string {
   return price.toFixed(1);
 }
 
-/** 把实际价格格式化用于正常显示（方案 A：微小单价展开，小于 1e-8 才回退科学计数法） */
+/** 把实际价格格式化用于正常显示（方案 A：小于 1 按最多 8 位小数去尾零并至少保留 4 位，小于 1e-8 回退科学计数法） */
 export function toDisplayPrice(price: number): string {
   if (!Number.isFinite(price) || price === 0) return "0.00";
   const prefix = price < 0 ? "-" : "";
   const abs = Math.abs(price);
   if (abs < 1e-8) return `${prefix}${abs.toExponential(3)}`;
-  if (abs < 0.0001) {
+  if (abs < 1) {
     const parts = abs.toFixed(8).split(".");
-    const dec = parts[1]!.replace(/0+$/, "");
+    const trimmed = parts[1]!.replace(/0+$/, "");
+    const dec = trimmed.length >= 4 ? trimmed : trimmed.padEnd(4, "0");
     return `${prefix}${parts[0]}.${dec}`;
   }
-  if (abs < 1)   return `${prefix}${abs.toFixed(4)}`;
   if (abs < 10)  return `${prefix}${abs.toFixed(3)}`;
   return `${prefix}${abs.toFixed(2)}`;
 }
@@ -69,6 +69,24 @@ function camoLabel(item: MarketItem): string {
 
 function camoBranch(item: MarketItem): string {
   return CAMO_BRANCHES[symbolHash(item.symbol) % CAMO_BRANCHES.length];
+}
+
+/**
+ * 截断过长的状态栏展示名称（按显示宽度估算：非 ASCII 计 2、ASCII 计 1），
+ * 减少轮播切换时状态栏左右宽度剧烈波动。
+ */
+function truncateStatusName(name: string, maxUnits: number = 14): string {
+  let units = 0;
+  let out = "";
+  for (const ch of name) {
+    const w = ch.charCodeAt(0) > 0x7f ? 2 : 1;
+    if (units + w > maxUnits) {
+      return `${out}…`;
+    }
+    units += w;
+    out += ch;
+  }
+  return name;
 }
 
 const STALE_THRESHOLD_MS = 180_000;
@@ -209,8 +227,12 @@ export class StatusBar implements vscode.Disposable {
   }
 
   /** 更新全量行情数据，触发显示刷新 */
-  setQuotes(quotes: MarketItem[]): void {
+  setQuotes(quotes: MarketItem[], forceRender: boolean = false): void {
     const prevCount = this.quotes.length;
+    const prevCurrent = this.quotes[this.carouselIndex];
+    const prevSymbolKey = prevCurrent ? normalizeSymbolKey(prevCurrent.symbol) : undefined;
+    const wasCarouselRunning = this.isCarouselRunning();
+
     this.quotes = quotes;
     if (this.quotes.length > 0) {
       let maxUpdateTime = 0;
@@ -229,15 +251,35 @@ export class StatusBar implements vscode.Disposable {
       this.barItem.hide();
       return;
     }
-    // 当标的总数发生变动时（例如板块开关开启或关闭），重置轮播索引为 0，使 UI 即时从第一条开始呈现新总数
-    if (prevCount !== this.quotes.length || this.carouselIndex >= this.quotes.length) {
+    // 保持轮播进度连续：优先按当前正在展示的标的身份重新定位索引，
+    // 避免开/休市折叠或自选数量变化时突然跳回第 1 条。
+    let matchedIdx = -1;
+    if (prevSymbolKey) {
+      matchedIdx = this.quotes.findIndex((q) => normalizeSymbolKey(q.symbol) === prevSymbolKey);
+      if (matchedIdx >= 0) {
+        this.carouselIndex = matchedIdx;
+      } else {
+        this.carouselIndex = Math.min(this.carouselIndex, this.quotes.length - 1);
+      }
+    } else if (this.carouselIndex >= this.quotes.length) {
       this.carouselIndex = 0;
     }
     if (this.bossKeyActive) {
       return;
     }
     this.restartCarousel();
-    this.render();
+    // 短间隔轮播中且当前标的仍在列表内时，交由下一次轮播 tick 自然渲染，
+    // 避免后台刷新在两次轮播之间插入额外闪动；首次加载、平铺模式或标的变更时立即刷新。
+    const shouldRenderNow =
+      forceRender ||
+      prevCount === 0 ||
+      this.quotes.length <= this.inlineMax ||
+      !wasCarouselRunning ||
+      matchedIdx < 0 ||
+      this.carouselIntervalSeconds > 5;
+    if (shouldRenderNow) {
+      this.render();
+    }
   }
 
   /** 更新全量持仓数据与持仓状态栏配置，触发持仓盈亏条目刷新 */
@@ -510,7 +552,8 @@ export class StatusBar implements vscode.Disposable {
   /** 正常模式：显示真实名称、价格与涨跌幅 */
   private renderNormal(visible: MarketItem[], carousel: boolean): void {
     const parts = visible.map((q) => {
-      const displayName = q.alias || q.name;
+      const rawName = q.alias || q.name;
+      const displayName = carousel ? truncateStatusName(rawName) : rawName;
       const sign   = q.changePercent >= 0 ? "+" : "";
       const arrow  = q.changePercent >= 0 ? "▲" : "▼";
       if (this.compactMode) {
@@ -520,14 +563,15 @@ export class StatusBar implements vscode.Disposable {
       return `${displayName} ${price} ${arrow}${sign}${q.changePercent.toFixed(2)}%`;
     });
 
-    const suffix = carousel
-      ? ` (${this.carouselIndex + 1}/${this.quotes.length})`
+    const progressPrefix = carousel
+      ? `(${this.carouselIndex + 1}/${this.quotes.length}) `
       : "";
 
     const isStale = this.hasStaleActiveQuote();
     const prefixIcon = isStale ? "$(warning)" : "$(graph-line)";
+    const staleBadge = isStale ? "  ⚠ 3m+" : "";
     this.barItem.command = "marketlens.watchlist.focus";
-    this.barItem.text = `${prefixIcon} ${parts.join("  |  ")}${suffix}`;
+    this.barItem.text = `${prefixIcon} ${progressPrefix}${parts.join("  |  ")}${staleBadge}`;
 
     let tip = "MarketLens — 点击定位自选看板";
     if (this.lastFetchTimestamp) {

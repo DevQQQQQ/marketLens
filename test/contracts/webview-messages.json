@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "scope": "settingsWebview",
+  "description": "设置页 Webview 与扩展后端消息协议的 command 单一真相源。新增或改名 command 必须同步更新本文件、settingsHtml.ts 发包处与 settingsWebview.ts 处理分支，否则契约测试将判红。showLogs 为后端独有入口（由命令面板触发），其余 command 必须双端齐备。",
+  "commands": [
+    "addCommonIndices",
+    "checkTodayIpo",
+    "clearAllAlerts",
+    "clearWatchlist",
+    "copyToClipboard",
+    "detectProxy",
+    "exportSettings",
+    "getSettings",
+    "importSettings",
+    "openExternal",
+    "openKeybindings",
+    "restoreDefaults",
+    "showLogs",
+    "updateAlertRule",
+    "updateHolding",
+    "updateSetting"
+  ]
+}

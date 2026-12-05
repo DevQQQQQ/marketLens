@@ -215,6 +215,26 @@ export function normalizeProxyUrlString(rawStr: string): string {
 }
 
 /**
+ * 剥离代理地址中的认证凭据（username/password），仅保留协议、主机与端口。
+ * 用于备份导出等外发场景，防止代理密码明文泄露（AGENTS.md §5.4）。
+ */
+export function stripProxyCredentials(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) {
+    return "";
+  }
+  const normalized = normalizeProxyUrlString(trimmed);
+  try {
+    const u = new URL(normalized);
+    u.username = "";
+    u.password = "";
+    return u.origin;
+  } catch {
+    return DEFAULT_PROXY_URL;
+  }
+}
+
+/**
  * 校验并规范化代理地址（防止用户输入为空、带特殊协议或格式残缺导致崩溃）
  */
 export function validateAndNormalizeProxyUrl(rawUrl: string | undefined): string {

@@ -45,7 +45,6 @@ import {
 import { formatPrice, StockItem } from "../src/ui/watchlistProvider.ts";
 import { toDisplayPrice } from "../src/ui/statusBar.ts";
 import { setFxRateFetcherForTesting } from "../src/services/fxRateService.ts";
-import "./config.test.ts";
 
 void test("nls - package.json 占位符与语言包契约一致性", () => {
   // 防回归闸门：任何新增配置项 / 命令若忘记补 NLS 翻译，或误删既有翻译键，
@@ -4188,7 +4187,7 @@ void test("Portfolio Summary - 状态栏第 0 帧升级、侧边栏总览组与�
   const html = getSettingsWebviewHtml("test-nonce", "1.2.6", "vscode-resource://", {} as any);
   assert.ok(html.includes("portfolioBaseCurrency"), "设置面板必须包含基准货币下拉");
   assert.ok(html.includes("portfolioSidebarSummaryEnabled"), "设置面板必须包含侧边栏总览组开关");
-  assert.ok(html.includes("Alt + P"), "设置面板快捷键速查必须包含 Alt + P");
+  assert.ok(html.includes("Ctrl + Alt + P"), "设置面板快捷键速查必须包含 Ctrl + Alt + P");
   assert.ok(
     html.includes("成本价 + 持股数量"),
     "设置面板必须明示总账前置条件，避免默认无持仓时用户以为功能失效"
@@ -4828,6 +4827,36 @@ void test("GroupItem - 代理挂起与离线状态呈现契约（方案 1）", a
   assert.strictEqual(normalGroup.tooltip, undefined);
 });
 
+void test("GroupItem - 代理地址含凭据时 Tooltip 必须剥离 userinfo（安全红线）", async () => {
+  const { GroupItem } = await import("../src/ui/watchlistProvider.ts");
+
+  // 构造路径：含 userinfo 的代理地址不得在 Tooltip 明文暴露
+  const withCredentials = new GroupItem(
+    "Binance",
+    [],
+    "default",
+    false,
+    false,
+    "",
+    false,
+    true,
+    "http://alice:s3cr3t@127.0.0.1:7890"
+  );
+  const tip = String((withCredentials.tooltip as any)?.value || "");
+  assert.ok(!tip.includes("alice"), "Tooltip 不得明文暴露代理用户名");
+  assert.ok(!tip.includes("s3cr3t"), "Tooltip 不得明文暴露代理密码");
+  assert.ok(!tip.includes("alice:s3cr3t@"), "Tooltip 不得明文暴露 userinfo");
+  assert.ok(tip.includes("127.0.0.1:7890"), "Tooltip 应保留 host:port 供用户排查");
+
+  // 动态切换路径：setProxySuspended 传入的地址同样必须剥离
+  const dynamicGroup = new GroupItem("Alpha", [], "default", false, false, "", false, false);
+  dynamicGroup.setProxySuspended(true, "http://bob:pw@proxy.example.com:8080");
+  const dynamicTip = String((dynamicGroup.tooltip as any)?.value || "");
+  assert.ok(!dynamicTip.includes("bob"), "动态切换路径不得明文暴露代理用户名");
+  assert.ok(!dynamicTip.includes("pw@"), "动态切换路径不得明文暴露代理密码");
+  assert.ok(dynamicTip.includes("proxy.example.com:8080"), "动态切换路径应保留 host:port");
+});
+
 void test("RefreshScheduler - 代理板块连续失败自动挂起、轮询跳过与手动刷新恢复测试（方案 1）", async () => {
   const { RefreshScheduler } = await import("../src/scheduler.ts");
   const { GroupItem } = await import("../src/ui/watchlistProvider.ts");
@@ -4910,18 +4939,37 @@ void test("RefreshScheduler - 代理板块连续失败自动挂起、轮询跳�
 
     // 6. 老板键激活状态下 refreshGroup 失败必须完全静默（AGENTS.md §5.4 守卫）
     mockMarketManager.pollAll = async () => [];
-    let warningShowed = false;
+    let warningText = "";
     const origShowWarning = (vscode.window as any).showWarningMessage;
-    (vscode.window as any).showWarningMessage = () => {
-      warningShowed = true;
+    (vscode.window as any).showWarningMessage = (msg: string) => {
+      warningText += String(msg || "");
     };
     mockStatusBar.isBossKeyActive = () => true;
     try {
       await scheduler.refreshGroup(binanceGroupItem);
-      assert.strictEqual(warningShowed, false, "老板键激活期间 refreshGroup 失败绝对禁止弹窗");
+      assert.strictEqual(warningText, "", "老板键激活期间 refreshGroup 失败绝对禁止弹窗");
     } finally {
       (vscode.window as any).showWarningMessage = origShowWarning;
       mockStatusBar.isBossKeyActive = () => false;
+    }
+
+    // 7. 代理地址含凭据时，离线警告文本不得明文暴露 userinfo（安全红线）
+    await cfg.update(
+      "binance",
+      { enabled: true, networkMode: "proxy", proxyUrl: "http://carol:s3cr3t@127.0.0.1:7891" },
+      vscode.ConfigurationTarget.Global
+    );
+    let credentialWarning = "";
+    (vscode.window as any).showWarningMessage = (msg: string) => {
+      credentialWarning += String(msg || "");
+    };
+    try {
+      await scheduler.refreshGroup(binanceGroupItem);
+      assert.ok(credentialWarning.includes("127.0.0.1:7891"), "必须真的触发了代理离线警告");
+      assert.ok(!credentialWarning.includes("carol"), "离线警告不得明文暴露代理用户名");
+      assert.ok(!credentialWarning.includes("s3cr3t"), "离线警告不得明文暴露代理密码");
+    } finally {
+      (vscode.window as any).showWarningMessage = origShowWarning;
     }
   } finally {
     scheduler.dispose();
@@ -5699,9 +5747,11 @@ void test("方案 A - formatPrice 与 toDisplayPrice 微小单价格式化与去
   assert.strictEqual(formatPrice(0.00009045), "$0.00009045");
   assert.strictEqual(toDisplayPrice(0.00009045), "0.00009045");
 
-  // 2. 0.0001 ~ 1 区间保持既有精度契约（侧边栏 6 位、状态栏 4 位）
+  // 2. 0.0001 ~ 1 区间：侧边栏 6 位、状态栏按实际精度最多 8 位去尾零且至少保留 4 位
   assert.strictEqual(formatPrice(0.0003), "$0.000300");
   assert.strictEqual(toDisplayPrice(0.0003), "0.0003");
+  assert.strictEqual(toDisplayPrice(0.00012345), "0.00012345");
+  assert.strictEqual(toDisplayPrice(0.123456), "0.123456");
   assert.strictEqual(formatPrice(0.4715), "$0.471500");
   assert.strictEqual(toDisplayPrice(0.4715), "0.4715");
 
@@ -6867,6 +6917,232 @@ void test("数据准确性与风控 - 美股半日市、日历到期状态、港
   assert.strictEqual(pearlUrlRes.parsed?.defaultGroup, "加密货币");
   const stSvc = new SafeTradeService();
   assert.strictEqual(stSvc.normalizeSymbol("safetrade:PEARL-USDT"), "pearlusdt");
+});
+
+void test("巡检安全与稳定性修复 - colorScheme 白名单、备份导出剥离代理凭据、腾讯解析失败不重试", async () => {
+  // 1. colorScheme 白名单：readConfig 与 getPanoramaHtml 均须拦截非法值，防止脚本注入
+  const { readConfig } = await import("../src/utils/config.ts");
+  const { getPanoramaHtml } = await import("../src/ui/panoramaHtml.ts");
+  const vscodeMod = await import("vscode");
+  const cfg = vscodeMod.workspace.getConfiguration("marketlens");
+  const origColorScheme = cfg.get("colorScheme");
+  try {
+    await cfg.update("colorScheme", "'; alert(1); //", vscodeMod.ConfigurationTarget.Global);
+    const parsedCfg = readConfig();
+    assert.strictEqual(parsedCfg.colorScheme, "redUpGreenDown", "readConfig 必须将非法 colorScheme 收敛为默认值");
+  } finally {
+    await cfg.update("colorScheme", origColorScheme, vscodeMod.ConfigurationTarget.Global);
+  }
+
+  const injectedHtml = getPanoramaHtml({
+    nonce: "nonce-test",
+    cspSource: "vscode-resource:",
+    colorScheme: "'; alert(1); //" as unknown as "redUpGreenDown",
+  });
+  assert.ok(!injectedHtml.includes("alert(1)"), "getPanoramaHtml 不得把未校验的 colorScheme 拼入脚本或属性");
+  assert.ok(injectedHtml.includes('data-color-scheme="redUpGreenDown"'));
+  assert.ok(injectedHtml.includes("let currentColorScheme = 'redUpGreenDown';"));
+
+  // 2. 备份导出剥离代理凭据（保留主机端口与空串）
+  const { stripProxyCredentials } = await import("../src/services/network.ts");
+  assert.strictEqual(stripProxyCredentials("http://alice:s3cr3t@127.0.0.1:7890"), "http://127.0.0.1:7890");
+  assert.strictEqual(stripProxyCredentials(""), "");
+
+  const fullCfg = readConfig();
+  const backupWithCreds = generateBackupData(
+    {
+      ...fullCfg,
+      proxyUrl: "http://alice:s3cr3t@127.0.0.1:7890",
+      aShare: { ...fullCfg.aShare, proxyUrl: "http://bob:pw@proxy.local:8080" },
+      binance: { ...fullCfg.binance, proxyUrl: "" },
+    },
+    {},
+    "1.4.3"
+  );
+  assert.strictEqual(backupWithCreds.settings.proxyUrl, "http://127.0.0.1:7890", "全局代理导出必须剥离凭据");
+  assert.strictEqual((backupWithCreds.settings.aShare as { proxyUrl?: string })?.proxyUrl, "http://proxy.local:8080", "板块代理导出必须剥离凭据");
+  assert.strictEqual((backupWithCreds.settings.binance as { proxyUrl?: string })?.proxyUrl, "", "空代理配置应原样保留");
+
+  // 3. 腾讯解析失败不触发网络重试
+  const svc = new AShareService();
+  const origParse = svc.parseResponse.bind(svc);
+  let httpCalls = 0;
+  try {
+    setCustomHttpExecutor(async () => {
+      httpCalls++;
+      return {
+        status: 200,
+        statusText: "OK",
+        headers: {},
+        data: Buffer.from("invalid", "utf-8"),
+      };
+    });
+    svc.parseResponse = () => {
+      throw new Error("simulated parse failure");
+    };
+    const res = await svc.fetchQuotesWithResult(["sh600519"], { mode: "direct" });
+    assert.strictEqual(httpCalls, 1, "parseResponse 抛错属于确定性失败，不得重试网络请求");
+    assert.strictEqual(res.hadError, true);
+    assert.strictEqual(res.quotes.length, 0);
+  } finally {
+    svc.parseResponse = origParse;
+    setCustomHttpExecutor(undefined);
+  }
+});
+
+void test("AlertHistoryProvider - 常驻今日预警侧边栏渲染、回调刷新与脱敏守卫", async () => {
+  const { AlertHistoryProvider } = await import("../src/ui/alertHistoryProvider.ts");
+
+  let masked = false;
+  const mgr = new AlertManager();
+  let callbackCount = 0;
+  const provider = new AlertHistoryProvider(
+    () => mgr.getTodayAlertHistory(),
+    () => masked
+  );
+  provider.onDidChangeTreeData(() => {
+    callbackCount++;
+  });
+  mgr.onHistoryChangeCallback = () => {
+    provider.refresh();
+  };
+
+  // 1. 初始为空时展示占位提示条目
+  const emptyItems = provider.getChildren();
+  assert.strictEqual(emptyItems.length, 1);
+  assert.strictEqual(emptyItems[0]?.label, "今日暂无预警触发记录");
+
+  // 2. 触发预警后自动回调刷新，且侧边栏渲染正确（含非可信 Tooltip）
+  mgr.checkQuotes(
+    [
+      {
+        id: "sh600519",
+        symbol: "sh600519",
+        name: "贵州[茅台]<script>",
+        type: "A_SHARE",
+        price: 1980,
+        changePercent: 10.0,
+        limitUp: 1980,
+      },
+    ],
+    { alerts: {}, autoVolatilityAlert: true, alertNotificationMode: "statusBarOnly" }
+  );
+  assert.strictEqual(callbackCount, 1, "触发预警后必须自动通知侧边栏视图刷新");
+  const populated = provider.getChildren();
+  assert.strictEqual(populated.length, 1);
+  assert.ok(String(populated[0]?.label).includes("[涨停封板] 贵州[茅台]<script> (sh600519)"));
+  const tip = populated[0]?.tooltip as { isTrusted?: boolean; value?: string };
+  assert.strictEqual(tip?.isTrusted, false, "Tooltip 必须保持非可信配置");
+  assert.ok(tip?.value?.includes("贵州\\[茅台\\]&lt;script&gt;"), "Tooltip 中的外部标的名称必须经过 Markdown 转义");
+
+  // 3. 脱敏/老板键激活时必须清空全部预警历史条目
+  masked = true;
+  assert.strictEqual(provider.getChildren().length, 0, "脱敏状态下不得暴露任何今日预警记录");
+
+  provider.dispose();
+});
+
+void test("TencentBaseService - 连续主源故障自动切换新浪备用源 Failover（A股/港股/美股）", async () => {
+  const { HKStockService } = await import("../src/services/hkStockService.ts");
+  const { USStockService } = await import("../src/services/usStockService.ts");
+
+  // 1. A股：第 1 次主源失败上报 hadError=true；第 2 次主源仍失败触发备用源并成功恢复
+  const aShareSvc = new AShareService();
+  const seenUrls: string[] = [];
+  let seenReferer: string | undefined;
+  try {
+    setCustomHttpExecutor(async (req) => {
+      seenUrls.push(req.url);
+      if (req.url.startsWith("https://hq.sinajs.cn/")) {
+        seenReferer = req.config.headers?.Referer;
+        const body = 'var hq_str_sh600519="KweichowMoutai,1785.000,1780.000,1800.000,1810.000,1775.000,1800.000,1801.000,100000,180000000.000";';
+        return { status: 200, statusText: "OK", headers: {}, data: Buffer.from(body, "utf-8") };
+      }
+      throw new Error("gtimg unreachable");
+    });
+
+    const firstFail = await aShareSvc.fetchQuotesWithResult(["sh600519"], { mode: "direct" });
+    assert.strictEqual(firstFail.hadError, true, "单次故障尚未达到 Failover 阈值，应保持主源失败上报");
+    assert.strictEqual(seenUrls.length, 2, "首次故障应仅做主源首试 + 1 次重试");
+
+    const secondFailover = await aShareSvc.fetchQuotesWithResult(["sh600519"], { mode: "direct" });
+    assert.strictEqual(secondFailover.hadError, false, "连续第 2 次主源故障应切换新浪备用源并恢复成功");
+    assert.strictEqual(secondFailover.quotes.length, 1);
+    assert.strictEqual(secondFailover.quotes[0]?.price, 1800);
+    assert.strictEqual(secondFailover.quotes[0]?.changePercent, 1.12);
+    assert.strictEqual(secondFailover.quotes[0]?.dataSource, "新浪财经 (备用源)");
+    assert.strictEqual(seenReferer, "https://finance.sina.com.cn/", "新浪备用源请求必须携带 Referer");
+
+    // 第 3 次处于冷却窗口内，直接走备用源，不再打主源
+    const urlsBeforeThird = seenUrls.length;
+    const thirdCachedFailover = await aShareSvc.fetchQuotesWithResult(["sh600519"], { mode: "direct" });
+    assert.strictEqual(thirdCachedFailover.hadError, false);
+    assert.strictEqual(seenUrls.length - urlsBeforeThird, 1, "熔断窗口内应直接请求 1 次新浪备用源");
+    assert.ok(seenUrls[seenUrls.length - 1].startsWith("https://hq.sinajs.cn/"));
+  } finally {
+    setCustomHttpExecutor(undefined);
+  }
+
+  // 2. 港股与美股新浪备用源解析验证（验证代码映射与字段解析）
+  const hkSvc = new HKStockService();
+  const usSvc = new USStockService();
+  try {
+    setCustomHttpExecutor(async (req) => {
+      if (req.url.startsWith("https://hq.sinajs.cn/list=hk00700")) {
+        const body = 'var hq_str_hk00700="TENCENT,Tencent,377.000,376.000,380.000,375.000,378.200,2.200,0.585,378.000,378.200,123456789,326500";';
+        return { status: 200, statusText: "OK", headers: {}, data: Buffer.from(body, "utf-8") };
+      }
+      if (req.url.startsWith("https://hq.sinajs.cn/list=rt_hkHSI")) {
+        const body = 'var hq_str_rt_hkHSI="HSI,HangSeng,20100.000,20000.000,20200.000,19950.000,20150.000,150.000,0.750,0,0,987654321,100000";';
+        return { status: 200, statusText: "OK", headers: {}, data: Buffer.from(body, "utf-8") };
+      }
+      if (req.url.startsWith("https://hq.sinajs.cn/list=gb_aapl")) {
+        const body = 'var hq_str_gb_aapl="Apple,185.9200,0.50,2026-12-01,0.9200,186.0000,187.0000,184.5000,200.0000,120.0000,50000000";';
+        return { status: 200, statusText: "OK", headers: {}, data: Buffer.from(body, "utf-8") };
+      }
+      if (req.url.startsWith("https://hq.sinajs.cn/list=gb_brk.b")) {
+        const body = 'var hq_str_gb_brk.b="Berkshire,450.0000,1.00,2026-12-01,4.5000,446.0000,451.0000,445.0000,500.0000,300.0000,1000000";';
+        return { status: 200, statusText: "OK", headers: {}, data: Buffer.from(body, "utf-8") };
+      }
+      throw new Error("primary down");
+    });
+
+    await hkSvc.fetchQuotesWithResult(["00700"], { mode: "direct" });
+    const hkRes = await hkSvc.fetchQuotesWithResult(["00700"], { mode: "direct" });
+    assert.strictEqual(hkRes.hadError, false);
+    assert.strictEqual(hkRes.quotes[0]?.symbol, "00700");
+    assert.strictEqual(hkRes.quotes[0]?.price, 378.2);
+    assert.strictEqual(hkRes.quotes[0]?.dataSource, "新浪财经 (备用源)");
+
+    const hsiRes = await hkSvc.fetchQuotesWithResult(["hsi"], { mode: "direct" });
+    assert.strictEqual(hsiRes.hadError, false);
+    assert.strictEqual(hsiRes.quotes[0]?.symbol, "HSI");
+    assert.strictEqual(hsiRes.quotes[0]?.price, 20150);
+
+    await usSvc.fetchQuotesWithResult(["AAPL"], { mode: "direct" });
+    const usRes = await usSvc.fetchQuotesWithResult(["AAPL"], { mode: "direct" });
+    assert.strictEqual(usRes.hadError, false);
+    assert.strictEqual(usRes.quotes[0]?.symbol, "AAPL");
+    assert.strictEqual(usRes.quotes[0]?.price, 185.92);
+    assert.strictEqual(usRes.quotes[0]?.prevClose, 185);
+    assert.strictEqual(usRes.quotes[0]?.dataSource, "新浪财经 (备用源)");
+
+    // 带点号的美股代码（如 BRK.B）在备用源应保留完整类股后缀
+    const brkRes = await usSvc.fetchQuotesWithResult(["BRK-B"], { mode: "direct" });
+    assert.strictEqual(brkRes.hadError, false);
+    assert.strictEqual(brkRes.quotes[0]?.symbol, "BRK.B");
+    assert.strictEqual(brkRes.quotes[0]?.price, 450);
+
+    // 3. 备用源也全部失败时，必须上报 hadError=true 且 quotes 为空
+    setCustomHttpExecutor(async () => {
+      throw new Error("both primary and fallback down");
+    });
+    const bothFailRes = await usSvc.fetchQuotesWithResult(["AAPL"], { mode: "direct" });
+    assert.strictEqual(bothFailRes.hadError, true);
+    assert.strictEqual(bothFailRes.quotes.length, 0);
+  } finally {
+    setCustomHttpExecutor(undefined);
+  }
 });
 
 

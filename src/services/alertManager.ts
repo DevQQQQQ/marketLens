@@ -23,6 +23,29 @@ export interface AlertHistoryEntry {
   currency?: string | undefined;
 }
 
+/**
+ * 格式化单条今日预警历史记录（供 QuickPick 命令与侧边栏视图共用，避免口径分叉）。
+ */
+export function formatAlertHistoryEntry(e: AlertHistoryEntry): {
+  timeStr: string;
+  typeLabel: string;
+  valText: string;
+} {
+  const timeStr = new Date(e.timestamp).toLocaleTimeString("zh-CN", { hour12: false });
+  const typeLabel =
+    e.type === "above" ? "突破上限" :
+    e.type === "below" ? "跌破下限" :
+    e.type === "limitUp" ? "涨停封板" :
+    e.type === "limitUpBroken" ? "涨停打开" :
+    e.type === "rapidMove" ? (e.currentValue >= 0 ? "短时急拉" : "短时跳水") :
+    "剧烈波动";
+  const valText =
+    e.type === "changePercent" || e.type === "rapidMove"
+      ? `${e.currentValue >= 0 ? "+" : ""}${e.currentValue.toFixed(2)}% (阈值 ±${e.thresholdValue}%)`
+      : `${e.currentValue}${e.currency ? ` ${e.currency}` : ""} (阈值 ${e.thresholdValue})`;
+  return { timeStr, typeLabel, valText };
+}
+
 function readConfigFallback(): Partial<MarketLensConfig> {
   try {
     return readConfig();
@@ -58,6 +81,7 @@ export class AlertManager {
   private readonly globalState: vscode.Memento | undefined;
   private todayAlertDate = "";
   private todayAlertHistory: AlertHistoryEntry[] = [];
+  public onHistoryChangeCallback?: () => void;
 
   constructor(statusBar?: StatusBar, globalState?: vscode.Memento) {
     this.statusBar = statusBar;
@@ -117,6 +141,9 @@ export class AlertManager {
       ).catch((err) => {
         logger.warn("[AlertManager] 持久化今日预警记录失败", err);
       });
+    }
+    if (events.length > 0) {
+      this.onHistoryChangeCallback?.();
     }
   }
 

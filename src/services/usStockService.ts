@@ -122,4 +122,55 @@ export class USStockService extends TencentBaseService {
 
     return items;
   }
+
+  protected override toSinaCode(tencentCode: string): string | null {
+    const ticker = tencentCode.replace(/^us[\._\-]?/i, "").trim().toLowerCase();
+    return ticker ? `gb_${ticker}` : null;
+  }
+
+  protected override parseSinaResponse(text: string): MarketItem[] {
+    const items: MarketItem[] = [];
+    for (const line of text.split(";").map((l) => l.trim()).filter(Boolean)) {
+      const match = line.match(/^var\s+hq_str_gb_([a-zA-Z0-9._-]+)="([^"]*)"$/);
+      if (!match || !match[2]) { continue; }
+
+      const symbol = match[1].toUpperCase();
+      const fullCode = `us${symbol}`;
+      const f = match[2].split(",");
+      if (f.length < 11) { continue; }
+
+      const price = parseFloat(f[1]) || 0;
+      const rawChangePct = parseFloat(f[2]);
+      const rawChangeAmt = parseFloat(f[4]);
+      const open = parseFloat(f[5]) || 0;
+      const high = parseFloat(f[6]) || 0;
+      const low = parseFloat(f[7]) || 0;
+      const parsedPrevClose = f.length > 26 ? parseOptionalFloat(f[26]) : undefined;
+      const prevClose = parsedPrevClose !== undefined && parsedPrevClose > 0
+        ? parsedPrevClose
+        : (price > 0 && Number.isFinite(rawChangeAmt) ? Number((price - rawChangeAmt).toFixed(4)) : 0);
+
+      if (price <= 0 && prevClose <= 0) { continue; }
+
+      const { changeAmt, changePct } = this.selfHealChange(price, prevClose, rawChangeAmt, rawChangePct, fullCode);
+
+      items.push({
+        id: fullCode,
+        name: f[0] || symbol,
+        symbol,
+        type: this.assetType,
+        price,
+        changePercent: changePct,
+        open,
+        prevClose,
+        high,
+        low,
+        change: changeAmt,
+        volume: parseFloat(f[10]) || 0,
+        currency: this.currency,
+        dataSource: "新浪财经 (备用源)",
+      });
+    }
+    return items;
+  }
 }

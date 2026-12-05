@@ -5,6 +5,24 @@ All notable changes to the "MarketLens" extension will be documented in this fil
 
 ## [Unreleased]
 
+## [1.4.4] - 2026-12-05
+
+<details>
+<summary><b>🛡️ 稳定性、状态栏体验、脱敏与测试门禁加固 (Stability, StatusBar, Masking & Test Gate Hardening)</b></summary>
+
+- **功能与交互**
+  - **今日预警历史侧边栏**：新增常驻视图 `marketlens.alertHistory`，集中回溯当日预警，受脱敏与老板键守卫控制。
+  - **状态栏轮播**：序号前置、过长名称截断，开/休市或增删自选时优先保持当前标的索引连续；手动刷新立即重绘；`< 1` 小额价格按最多 8 位小数去尾零（至少保留 4 位），避免 `0.0001` 附近精度丢失。
+  - **快捷键治理**：移除与终端/菜单冲突的裸 `Alt + M/K/L/P`，统一 `Ctrl + Alt + M/K/L/P`（macOS 为 `Cmd + Alt + M/K/L/P`），同步设置面板与双语文档。
+  - **设置页文案**：「全部标的参与底部轮播」改为「底部状态栏行情展示（全板块总控）」，明确与「状态栏平铺展示上限」的分工。
+- **行情稳定性与解析边界**
+  - 腾讯主源 `qt.gtimg.cn` 连续失败达阈值后自动切新浪 `hq.sinajs.cn`（60 秒熔断窗口，覆盖 A 股、港股含 `rt_hk` 指数及美股含 `BRK.B` 类股）。
+  - `readConfig()` / `getPanoramaHtml()` 补齐 `colorScheme` 白名单；腾讯批次解析失败不再触发无效网络重试；备份导出剥离全局与各板块 `proxyUrl` 凭据。
+- **安全与隐私**
+  - 代理离线警告与侧边栏分组提示剥离代理地址中的用户名/密码，仅保留 `host:port`，与备份导出口径一致；地址不含凭据时显示格式不变。
+
+</details>
+
 ## [1.4.3] - 2026-11-30
 
 <details>

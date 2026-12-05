@@ -131,4 +131,58 @@ export class HKStockService extends TencentBaseService {
 
     return items;
   }
+
+  protected override toSinaCode(tencentCode: string): string | null {
+    if (/^hk\d+$/i.test(tencentCode)) {
+      return tencentCode.toLowerCase();
+    }
+    if (/^hk[a-zA-Z]+$/i.test(tencentCode)) {
+      // 新浪港股指数（如 HSI/HSCEI）需带 rt_hk 前缀
+      return `rt_hk${tencentCode.slice(2).toUpperCase()}`;
+    }
+    return null;
+  }
+
+  protected override parseSinaResponse(text: string): MarketItem[] {
+    const items: MarketItem[] = [];
+    for (const line of text.split(";").map((l) => l.trim()).filter(Boolean)) {
+      const match = line.match(/^var\s+hq_str_(?:rt_)?([a-zA-Z0-9]+)="([^"]*)"$/);
+      if (!match || !match[2]) { continue; }
+
+      const fullCode = match[1];
+      const f = match[2].split(",");
+      if (f.length < 13) { continue; }
+
+      const price = parseFloat(f[6]) || 0;
+      const prevClose = parseFloat(f[3]) || 0;
+      const open = parseFloat(f[2]) || 0;
+      const high = parseFloat(f[4]) || 0;
+      const low = parseFloat(f[5]) || 0;
+      if (price <= 0 && prevClose <= 0) { continue; }
+
+      const rawChangeAmt = parseFloat(f[7]);
+      const rawChangePct = parseFloat(f[8]);
+      const { changeAmt, changePct } = this.selfHealChange(price, prevClose, rawChangeAmt, rawChangePct, fullCode);
+      const symbol = fullCode.replace(/^hk/i, "");
+
+      items.push({
+        id: fullCode,
+        name: f[1] || f[0] || symbol,
+        symbol,
+        type: this.assetType,
+        price,
+        changePercent: changePct,
+        open,
+        prevClose,
+        high,
+        low,
+        change: changeAmt,
+        volume: parseFloat(f[12]) || 0,
+        turnover: parseOptionalFloat(f[11]),
+        currency: this.currency,
+        dataSource: "新浪财经 (备用源)",
+      });
+    }
+    return items;
+  }
 }

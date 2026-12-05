@@ -8,7 +8,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/VS_Code-^1.85.0-007ACC?logo=visualstudiocode" alt="VS Code Version">
   <img src="https://img.shields.io/badge/License-MIT-green.svg" alt="License">
-  <img src="https://img.shields.io/badge/Release-v1.4.3-blue.svg" alt="Version">
+  <img src="https://img.shields.io/badge/Release-v1.4.4-blue.svg" alt="Version">
   <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-orange" alt="Platform">
 </p>
 
@@ -194,26 +194,26 @@ Stay focused on your code without watching tickers constantly. Receive accurate,
     - **Mode B Privacy Guard**: Fully hidden with carousel timers immediately destroyed under stealth disguise mode or boss key;
     - **Customizable Interval**: Enable/disable portfolio rotation and configure cycling interval between 1~60 seconds (default 3s) in Settings.
 - **🌐 Portfolio Summary (Cross-Market Unified Valuation)**:
-    - **Prerequisite**: set both **Cost Price** and **Share Quantity** on a watchlist item via its right-click menu first; only items with both values are included. With no holdings recorded, `Alt + P` shows the setup guidance and the sidebar group / status-bar Frame 0 show no summary data.
+    - **Prerequisite**: set both **Cost Price** and **Share Quantity** on a watchlist item via its right-click menu first; only items with both values are included. With no holdings recorded, `Ctrl + Alt + P` shows the setup guidance and the sidebar group / status-bar Frame 0 show no summary data.
     - A-share / HK / US / fund / crypto holdings are consolidated into a single base currency (CNY or USD, selectable) via live FX rates (auto-refreshed roughly every 30 minutes) — total assets, today's P&L and cumulative P&L at a glance. When fetching fails, the data is malformed, or the snapshot is older than 24 hours, built-in static reference rates are used (USDT pegged to USD; may differ from live rates). The effective rates and their source are always shown in the HUD / tooltip rather than hard-coded in the docs;
     - Frame 0 upgraded to the unified valuation scope: covers all enabled holdings across sections; closed-market assets keep their last cached closing price, so positions no longer vanish from the summary overnight. Today's P&L rate uses previous-close market value as denominator, while cumulative P&L rate uses cost basis;
-    - **Three entry points**: `Alt + P` HUD (total assets / today's P&L / per-section breakdown), the pinned "💼 Portfolio" summary group atop the sidebar (toggleable in Settings), and Frame 0 of the status-bar holding ticker (also shows today's P&L amount unless compact mode is on);
+    - **Three entry points**: `Ctrl + Alt + P` HUD (total assets / today's P&L / per-section breakdown), the pinned "💼 Portfolio" summary group atop the sidebar (toggleable in Settings), and Frame 0 of the status-bar holding ticker (also shows today's P&L amount unless compact mode is on);
     - Fully masked or silently rejected under boss key / stealth disguise mode; an already-open HUD is closed automatically when either mode is activated. The summary tooltip / HUD always labels the FX source (live rates with update time, or static-reference fallback).
 
 ---
 
 ### 9. 🕶️ Stealth Productivity & Privacy Features
 
-- 🕶️ **Boss Key Instant Hide / Restore (`Ctrl + Alt + M` / `Alt + M`)**:
+- 🕶️ **Boss Key Instant Hide / Restore (`Ctrl + Alt + M`)**:
     - Instantly hides the sidebar watchlist, empties the status bar ticker, and closes the settings panel;
     - Press the shortcut again to restore everything with millisecond response;
-    - Reopening the watchlist on your own (clicking the MarketLens icon in the activity bar) also exits focus mode automatically, so display switches such as `Alt + K` take effect immediately instead of being silently overridden by the hidden state;
+    - Reopening the watchlist on your own (clicking the MarketLens icon in the activity bar) also exits focus mode automatically, so display switches such as `Ctrl + Alt + K` take effect immediately instead of being silently overridden by the hidden state;
     - **The extension stays completely silent while focus mode is active**: no status bar messages, notifications or info popups are emitted; the settings panel lists every watchlist symbol and is therefore silently refused while focus mode is active, so nothing can reveal your intent.
-- 🎭 **Disguise Stealth Mode (`Ctrl + Alt + K` / `Alt + K`)**:
+- 🎭 **Disguise Stealth Mode (`Ctrl + Alt + K`)**:
     - Disguises status bar tickers as realistic build logs or Git branch info (e.g., `git:(main) build: 65.2k`);
     - Also applies to the sidebar watchlist: prices and change percentages are replaced with `****`, so the panel never exposes live quotes;
-    - Pressing `Alt + K` while focus mode is active automatically exits focus mode first and then disables the disguise, so the display switch can never be silently overridden.
-- ⚪ **Color-Neutral Mode (`Ctrl + Alt + L` / `Alt + L`)**:
+    - Pressing `Ctrl + Alt + K` while focus mode is active automatically exits focus mode first and then disables the disguise, so the display switch can never be silently overridden.
+- ⚪ **Color-Neutral Mode (`Ctrl + Alt + L`)**:
     - Replaces eye-catching red/green colors with the editor's neutral foreground color.
 - 💤 **Smart Market Hour Throttling**:
     - Automatically stops polling closed markets on weekends and holidays, minimizing CPU and network usage.
@@ -275,15 +275,13 @@ Click the **`⚙️`** gear icon at the top of the watchlist sidebar to open the
 
 ## ⌨️ Keyboard Shortcuts
 
-| Feature                       | Windows Shortcut  | Alternate Shortcut | macOS Shortcut    | Description                                     |
-| :---------------------------- | :---------------- | :----------------- | :---------------- | :---------------------------------------------- |
-| **Boss Key (Hide / Restore)** | `Ctrl + Alt + M`  | `Alt + M`          | `Cmd + Alt + M`   | Instantly hide or restore all sidebars and tickers |
-| **Disguise Stealth Mode**     | `Ctrl + Alt + K`  | `Alt + K`          | `Cmd + Alt + K`   | Disguise ticker as build logs / Git branch info |
-| **Color-Neutral Mode**        | `Ctrl + Alt + L`  | `Alt + L`          | `Cmd + Alt + L`   | Remove red/green indicators for neutral colors   |
-| **Portfolio Summary HUD**     | `Ctrl + Alt + P`  | `Alt + P`          | `Cmd + Alt + P` / `Alt + P` | Cross-market total assets, today's P&L and per-section breakdown |
-
-> 💡 **Shortcut Conflicts**: If bare `Alt + M / K / L / P` conflicts with your terminal or other extensions, you can remove the bare `Alt + ...` binding in VS Code Keyboard Shortcuts and keep only `Ctrl + Alt + ...`.
-| **Configure Shortcuts**       | -                 | -                  | -                 | Click `[⌨️ Configure Shortcuts]` in Settings     |
+| Feature                       | Windows / Linux Shortcut | macOS Shortcut  | Description                                     |
+| :---------------------------- | :----------------------- | :-------------- | :---------------------------------------------- |
+| **Boss Key (Hide / Restore)** | `Ctrl + Alt + M`         | `Cmd + Alt + M` | Instantly hide or restore all sidebars and tickers |
+| **Disguise Stealth Mode**     | `Ctrl + Alt + K`         | `Cmd + Alt + K` | Disguise ticker as build logs / Git branch info |
+| **Color-Neutral Mode**        | `Ctrl + Alt + L`         | `Cmd + Alt + L` | Remove red/green indicators for neutral colors   |
+| **Portfolio Summary HUD**     | `Ctrl + Alt + P`         | `Cmd + Alt + P` | Cross-market total assets, today's P&L and per-section breakdown |
+| **Configure Shortcuts**       | -                        | -               | Click `[⌨️ Configure Shortcuts]` in Settings     |
 
 ---
 

@@ -162,7 +162,7 @@ export class MarketPanoramaWebviewPanel {
     if (!skipCache) {
       MarketPanoramaWebviewPanel._tabCache.set(tab, { data, fetchedAt: Date.now() });
     }
-    this._panel.webview.postMessage({ type: tab, data });
+    void this._panel.webview.postMessage({ type: tab, data });
   }
 
   public async refreshCurrentTab(force: boolean = false): Promise<void> {
@@ -171,7 +171,7 @@ export class MarketPanoramaWebviewPanel {
     const tab = this._activeTab;
     const cached = MarketPanoramaWebviewPanel._tabCache.get(tab);
     if (cached) {
-      this._panel.webview.postMessage({ type: tab, data: cached.data });
+      void this._panel.webview.postMessage({ type: tab, data: cached.data });
       if (!force && Date.now() - cached.fetchedAt < MarketPanoramaWebviewPanel.TAB_CACHE_TTL_MS) {
         return;
       }

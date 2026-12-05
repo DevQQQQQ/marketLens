@@ -360,7 +360,7 @@ export class SettingsWebviewPanel {
                 logger.warn("[SettingsWebview] notify proxy update failed", err);
               }
             }
-            this._panel.webview.postMessage({
+            void this._panel.webview.postMessage({
               command: "proxyDetected",
               target: message.target,
               port,
@@ -715,7 +715,7 @@ export class SettingsWebviewPanel {
   public sendCurrentSettings(): void {
     if (this._panel && this._panel.webview) {
       const data = this._getCurrentSettingsData();
-      this._panel.webview.postMessage({ command: "initSettings", data });
+      void this._panel.webview.postMessage({ command: "initSettings", data });
     }
   }
 

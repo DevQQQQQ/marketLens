@@ -11,7 +11,8 @@ export interface PanoramaHtmlOptions {
 }
 
 export function getPanoramaHtml(options: PanoramaHtmlOptions): string {
-  const { nonce, cspSource, colorScheme = "redUpGreenDown" } = options;
+  const { nonce, cspSource } = options;
+  const colorScheme: ColorScheme = options.colorScheme === "greenUpRedDown" ? "greenUpRedDown" : "redUpGreenDown";
 
   return `<!DOCTYPE html>
 <html lang="zh-CN">

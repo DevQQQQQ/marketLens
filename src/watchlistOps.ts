@@ -70,7 +70,7 @@ export class WatchlistOps {
       this.rebuildTree(newWatchlist);
       SettingsWebviewPanel.syncSettings();
     } catch (err: unknown) {
-      vscode.window.showErrorMessage(`调整标的顺序失败: ${(err as Error)?.message || String(err)}`);
+      void vscode.window.showErrorMessage(`调整标的顺序失败: ${(err as Error)?.message || String(err)}`);
     }
   }
 
@@ -227,7 +227,7 @@ export class WatchlistOps {
         if (fallback.parsed) {
           finish({ detected: fallback.parsed });
         } else {
-          vscode.window.showErrorMessage(fallback.error || "输入格式不合法，未检索到对应标的");
+          void vscode.window.showErrorMessage(fallback.error || "输入格式不合法，未检索到对应标的");
           finish(undefined);
         }
       });
@@ -295,7 +295,7 @@ export class WatchlistOps {
       (item) => isSameSymbol(item?.symbol, sym) || item?.symbol?.toLowerCase() === sym.toLowerCase()
     );
     if (alreadyExists) {
-      vscode.window.showWarningMessage(
+      void vscode.window.showWarningMessage(
         `MarketLens: "${sym}" 已在分组 "${targetGroup}" 中`
       );
       return;
@@ -372,7 +372,7 @@ export class WatchlistOps {
       const displayDesc = finalName !== sym ? `${finalName} (${sym})` : sym;
       emitStatusMessage(maskNumbers(`$(check) 已添加 "${displayDesc}" 到 ${targetGroup}`), 3000);
     } catch (err: unknown) {
-      vscode.window.showErrorMessage(
+      void vscode.window.showErrorMessage(
         `无法写入用户设置：${(err as Error)?.message || String(err)}。请检查 VS Code 的 settings.json 文件是否包含语法错误。`
       );
     }
@@ -471,7 +471,7 @@ export class WatchlistOps {
 
       emitStatusMessage(maskNumbers(`$(pin) 已将 "${targetName || targetSymbol}" 置顶`), 3000);
     } catch (err: unknown) {
-      vscode.window.showErrorMessage(
+      void vscode.window.showErrorMessage(
         `无法更新设置：${(err as Error)?.message || String(err)}。请检查 VS Code 的 settings.json 文件是否包含语法错误。`
       );
     }
@@ -644,7 +644,7 @@ export class WatchlistOps {
 
       emitStatusMessage(maskNumbers(`$(trash) 已删除 "${targetName || targetSymbol}"`), 3000);
     } catch (err: unknown) {
-      vscode.window.showErrorMessage(
+      void vscode.window.showErrorMessage(
         `无法更新设置：${(err as Error)?.message || String(err)}。请检查 VS Code 的 settings.json 文件是否包含语法错误。`
       );
     }
@@ -762,7 +762,7 @@ export class WatchlistOps {
         SettingsWebviewPanel.syncSettings();
         emitStatusMessage(maskNumbers(`$(bell-slash) 已清除【${targetName || targetSymbol}】的所有预警`), 3000);
       } catch (err: unknown) {
-        vscode.window.showErrorMessage(`清除预警失败: ${(err as Error)?.message || String(err)}`);
+        void vscode.window.showErrorMessage(`清除预警失败: ${(err as Error)?.message || String(err)}`);
       }
       return;
     }
@@ -828,7 +828,7 @@ export class WatchlistOps {
         3000
       );
     } catch (err: unknown) {
-      vscode.window.showErrorMessage(`保存预警失败: ${(err as Error)?.message || String(err)}`);
+      void vscode.window.showErrorMessage(`保存预警失败: ${(err as Error)?.message || String(err)}`);
     }
   }
 
@@ -906,7 +906,7 @@ export class WatchlistOps {
       (it) => normalizeSymbolKey(it.symbol) === normalizeSymbolKey(targetSymbol!) || it.symbol === targetSymbol
     );
     if (itemIndex === -1) {
-      vscode.window.showWarningMessage(`未在分组【${targetGroup}】中找到标的 ${targetSymbol}`);
+      void vscode.window.showWarningMessage(`未在分组【${targetGroup}】中找到标的 ${targetSymbol}`);
       return;
     }
 
@@ -944,7 +944,7 @@ export class WatchlistOps {
         SettingsWebviewPanel.syncSettings();
         showInfoMessage(maskNumbers(`已清除【${targetName}】的持仓信息`));
       } catch (err: unknown) {
-        vscode.window.showErrorMessage(`清除持仓失败: ${(err as Error)?.message || String(err)}`);
+        void vscode.window.showErrorMessage(`清除持仓失败: ${(err as Error)?.message || String(err)}`);
       }
       return;
     }
@@ -984,7 +984,7 @@ export class WatchlistOps {
         maskNumbers(`✅ 已设置【${targetName}】持仓：${sharesVal} 股/份，成本价 ${costVal}`)
       );
     } catch (err: unknown) {
-      vscode.window.showErrorMessage(`保存持仓失败: ${(err as Error)?.message || String(err)}`);
+      void vscode.window.showErrorMessage(`保存持仓失败: ${(err as Error)?.message || String(err)}`);
     }
   }
 
@@ -1063,7 +1063,7 @@ export class WatchlistOps {
         `✅ 已成功添加 ${addedCount} 只常用大盘指数到自选看板！`
       );
     } catch (err: unknown) {
-      vscode.window.showErrorMessage(`添加大盘指数失败: ${(err as Error)?.message || String(err)}`);
+      void vscode.window.showErrorMessage(`添加大盘指数失败: ${(err as Error)?.message || String(err)}`);
     }
   }
 
@@ -1135,7 +1135,7 @@ export class WatchlistOps {
       const statusTip = nextShow ? "已开启状态栏轮播展示" : "已关闭状态栏轮播（仅在自选树常驻）";
       emitStatusMessage(maskNumbers(`$(check) ${targetName} ${statusTip}`), 3000);
     } catch (err: unknown) {
-      vscode.window.showErrorMessage(`切换状态栏轮播失败: ${(err as Error)?.message || String(err)}`);
+      void vscode.window.showErrorMessage(`切换状态栏轮播失败: ${(err as Error)?.message || String(err)}`);
     }
   }
 
@@ -1222,7 +1222,7 @@ export class WatchlistOps {
       const tip = trimmed ? `已设置别名为 “${trimmed}”` : "已清空别名并恢复默认";
       emitStatusMessage(maskNumbers(`$(check) ${targetSymbol} ${tip}`), 3000);
     } catch (err: unknown) {
-      vscode.window.showErrorMessage(`设置别名失败: ${(err as Error)?.message || String(err)}`);
+      void vscode.window.showErrorMessage(`设置别名失败: ${(err as Error)?.message || String(err)}`);
     }
   }
 }

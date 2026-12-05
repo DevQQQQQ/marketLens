@@ -2,7 +2,7 @@
 	"name": "marketlens",
 	"displayName": "%displayName%",
 	"description": "%description%",
-	"version": "1.4.3",
+	"version": "1.4.4",
 	"publisher": "devqqqqq",
 	"repository": {
 		"type": "git",
@@ -83,6 +83,10 @@
 					"id": "marketlens.watchlist",
 					"name": "%views.watchlist.name%",
 					"icon": "assets/icon.svg"
+				},
+				{
+					"id": "marketlens.alertHistory",
+					"name": "%views.alertHistory.name%"
 				}
 			]
 		},
@@ -237,22 +241,10 @@
 				"mac": "cmd+alt+m"
 			},
 			{
-				"command": "marketlens.toggleBossKey",
-				"key": "alt+m",
-				"win": "alt+m",
-				"mac": "alt+m"
-			},
-			{
 				"command": "marketlens.toggleMask",
 				"key": "ctrl+alt+k",
 				"win": "ctrl+alt+k",
 				"mac": "cmd+alt+k"
-			},
-			{
-				"command": "marketlens.toggleMask",
-				"key": "alt+k",
-				"win": "alt+k",
-				"mac": "alt+k"
 			},
 			{
 				"command": "marketlens.toggleColorNeutral",
@@ -261,22 +253,10 @@
 				"mac": "cmd+alt+l"
 			},
 			{
-				"command": "marketlens.toggleColorNeutral",
-				"key": "alt+l",
-				"win": "alt+l",
-				"mac": "alt+l"
-			},
-			{
 				"command": "marketlens.showPortfolioSummary",
 				"key": "ctrl+alt+p",
 				"win": "ctrl+alt+p",
 				"mac": "cmd+alt+p"
-			},
-			{
-				"command": "marketlens.showPortfolioSummary",
-				"key": "alt+p",
-				"win": "alt+p",
-				"mac": "alt+p"
 			}
 		],
 		"menus": {

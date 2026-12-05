@@ -144,4 +144,51 @@ export class AShareService extends TencentBaseService {
 
     return items;
   }
+
+  protected override toSinaCode(tencentCode: string): string | null {
+    return /^(sh|sz|bj)[0-9a-zA-Z]+$/i.test(tencentCode) ? tencentCode.toLowerCase() : null;
+  }
+
+  protected override parseSinaResponse(text: string): MarketItem[] {
+    const items: MarketItem[] = [];
+    for (const line of text.split(";").map((l) => l.trim()).filter(Boolean)) {
+      const match = line.match(/^var\s+hq_str_([a-zA-Z0-9]+)="([^"]*)"$/);
+      if (!match || !match[2]) { continue; }
+
+      const fullCode = match[1].toLowerCase();
+      const f = match[2].split(",");
+      if (f.length < 10) { continue; }
+
+      const price = parseFloat(f[3]) || 0;
+      const prevClose = parseFloat(f[2]) || 0;
+      const open = parseFloat(f[1]) || 0;
+      const high = parseFloat(f[4]) || 0;
+      const low = parseFloat(f[5]) || 0;
+      if (price <= 0 && prevClose <= 0) { continue; }
+
+      const { changeAmt, changePct } = this.selfHealChange(price, prevClose, Number.NaN, Number.NaN, fullCode);
+      const volume = parseFloat(f[8]) || 0;
+      const rawTurnover = parseOptionalFloat(f[9]);
+      const symbol = fullCode.replace(/^(sh|sz|bj)/i, "");
+
+      items.push({
+        id: fullCode,
+        name: f[0] || symbol,
+        symbol,
+        type: this.assetType,
+        price,
+        changePercent: changePct,
+        open,
+        prevClose,
+        high,
+        low,
+        change: changeAmt,
+        volume,
+        turnover: rawTurnover,
+        currency: this.currency,
+        dataSource: "新浪财经 (备用源)",
+      });
+    }
+    return items;
+  }
 }

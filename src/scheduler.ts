@@ -16,6 +16,7 @@ import { computePortfolioSummary, setLiveFxRates, type PortfolioSummary, type Li
 import { refreshPortfolioHudIfVisible } from "./ui/portfolioHud.ts";
 import { AlertManager } from "./services/alertManager.ts";
 import { canEmitUserFeedback } from "./utils/maskState.ts";
+import { stripProxyCredentials } from "./services/network.ts";
 import { checkAndTriggerIpoReminder } from "./services/ipoService.ts";
 
 export interface SchedulerContext {
@@ -392,7 +393,7 @@ export class RefreshScheduler implements vscode.Disposable {
    * 聚合所有启用且开启轮播的板块标的，优先使用内存中的最新报价（含已闭市标的的收盘报价），
    * 确保闭市时状态栏不会丢失已缓存的收盘行情，并在配置开关变动时立即生效。
    */
-  public updateStatusBar(currentConfig?: MarketLensConfig): void {
+  public updateStatusBar(currentConfig?: MarketLensConfig, forceRender: boolean = false): void {
     const config = currentConfig || readConfig();
     const isStatusBarActive = config.statusBar?.enabled !== false;
     const filterOptions = {
@@ -412,7 +413,7 @@ export class RefreshScheduler implements vscode.Disposable {
       config.statusBar?.carouselInterval ?? 3,
       config.statusBar?.inlineMax ?? 3
     );
-    this.statusBar.setQuotes(statusBarQuotes);
+    this.statusBar.setQuotes(statusBarQuotes, forceRender);
     if (statusBarQuotes.length > 0) {
       this.statusBar.show();
     } else {
@@ -676,7 +677,7 @@ export class RefreshScheduler implements vscode.Disposable {
         this.treeProvider.applyQuotes(quotes);
       }
 
-      this.updateStatusBar(config);
+      this.updateStatusBar(config, forceRefreshAll);
 
       if (this.globalState) {
         void checkAndTriggerIpoReminder(
@@ -767,8 +768,10 @@ export class RefreshScheduler implements vscode.Disposable {
           if (secMode !== "direct") {
             this.setProxySuspended(groupSection, true);
             this.rebuildTree();
-            const proxyTarget =
+            const rawProxyTarget =
               (groupSection === "binance" ? config.binance.proxyUrl : config.alpha.proxyUrl) || "127.0.0.1:10808";
+            // 仅在地址携带 userinfo 时剥离凭据，无凭据时保持原有显示格式不变
+            const proxyTarget = rawProxyTarget.includes("@") ? stripProxyCredentials(rawProxyTarget) : rawProxyTarget;
             if (canEmitUserFeedback(this.statusBar.isBossKeyActive()) && !this.statusBar.isMaskModeActive?.()) {
               void vscode.window.showWarningMessage(
                 `[MarketLens] ${group.groupName} 代理仍不可达（当前配置: ${proxyTarget}），已继续暂停自动轮询。请确认代理软件已启动。`
@@ -796,7 +799,7 @@ export class RefreshScheduler implements vscode.Disposable {
       } else {
         this.treeProvider.applyQuotes(quotes);
       }
-      this.updateStatusBar(config);
+      this.updateStatusBar(config, true);
     } catch (err) {
       logger.error(`分组 ${describeForLog(group.groupName)} 刷新失败`, err);
     } finally {

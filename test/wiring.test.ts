@@ -402,6 +402,7 @@ void test("StatusBar - 点击命令、轮播上限配置与交易时段陈旧数
     bar.setQuotes(freshQuotes);
     assert.strictEqual(bar.isCarouselRunning(), false, "4 只标的小于 inlineMax=5 时不应启动轮播");
     assert.ok(String(quoteBarItem.text).startsWith("$(graph-line) "), "新鲜行情不应显示警告图标");
+    assert.ok(!String(quoteBarItem.text).includes("3m+"), "新鲜行情状态栏不应包含陈旧角标");
     assert.ok(!String(quoteBarItem.tooltip).includes("数据陈旧"), "新鲜行情 tooltip 不应包含陈旧提示");
 
     // 2. 下调 inlineMax 为 2 -> 启动轮播
@@ -421,6 +422,7 @@ void test("StatusBar - 点击命令、轮播上限配置与交易时段陈旧数
       { id: "BTCUSDT", symbol: "BTCUSDT", name: "BTC", type: "CRYPTO", price: 65000, changePercent: 1.2, updateTime: staleTs },
     ]);
     assert.ok(String(quoteBarItem.text).startsWith("$(warning) "), "交易时段内陈旧数据必须显示警告图标");
+    assert.ok(String(quoteBarItem.text).includes("⚠ 3m+"), "陈旧数据状态栏必须直接展示 ⚠ 3m+ 角标");
     assert.ok(String(quoteBarItem.tooltip).includes("数据陈旧"), "陈旧数据 tooltip 必须包含陈旧提示");
 
     // 5. 腾讯通道局部故障提示（不与全网退避重复）
@@ -1321,6 +1323,117 @@ void test("P2-6 回归 - WatchlistOps 向导 happy path：输入校验 → 选�
     (vscode.window as any).showInputBox = originalInput;
     (vscode.window as any).showQuickPick = originalPick;
     (vscode.window as any).showWarningMessage = originalWarn;
+    setMaskSnapshotSource(() => ({ bossKeyActive: false, maskMode: false }));
+  }
+});
+
+void test("StatusBar 轮播平滑性：序号前置、超长名截断、数量变动保持标的连续索引", async () => {
+  const { StatusBar } = await import("../src/ui/statusBar.ts");
+  const createdItems: Array<{ text: string; tooltip?: unknown; command?: string | undefined; show(): void; hide(): void; dispose(): void }> = [];
+  const origCreate = vscode.window.createStatusBarItem;
+  (vscode.window as any).createStatusBarItem = () => {
+    const item = { text: "", tooltip: undefined as unknown, command: undefined as string | undefined, show() {}, hide() {}, dispose() {} };
+    createdItems.push(item);
+    return item;
+  };
+
+  try {
+    const bar = new StatusBar({
+      maskMode: false,
+      colorNeutral: false,
+      colorScheme: "redUpGreenDown",
+    });
+    const quoteBarItem = createdItems[0];
+    bar.setCarouselConfig(3, 2);
+
+    const ts = Date.now();
+    const listA: MarketItem[] = [
+      { id: "BTCUSDT", symbol: "BTCUSDT", name: "比特币超长名称测试展示", type: "CRYPTO", price: 65000, changePercent: 1.2, updateTime: ts },
+      { id: "ETHUSDT", symbol: "ETHUSDT", name: "ETH", type: "CRYPTO", price: 3200, changePercent: 0.5, updateTime: ts },
+      { id: "SOLUSDT", symbol: "SOLUSDT", name: "SOL", type: "CRYPTO", price: 150, changePercent: -0.3, updateTime: ts },
+      { id: "BNBUSDT", symbol: "BNBUSDT", name: "BNB", type: "CRYPTO", price: 600, changePercent: 0.8, updateTime: ts },
+      { id: "XRPUSDT", symbol: "XRPUSDT", name: "XRP", type: "CRYPTO", price: 0.6, changePercent: 0.2, updateTime: ts },
+    ];
+    bar.setQuotes(listA);
+
+    // 1. 序号前置 & 超长名截断
+    assert.ok(quoteBarItem.text.startsWith("$(graph-line) (1/5) "), `轮播序号应前置: ${quoteBarItem.text}`);
+    assert.ok(quoteBarItem.text.includes("…"), `轮播模式下超长名称应截断: ${quoteBarItem.text}`);
+
+    // 2. 模拟轮播推进到第 3 条 (SOLUSDT, index=2)
+    (bar as any).carouselIndex = 2;
+    (bar as any).render();
+    assert.ok(quoteBarItem.text.startsWith("$(graph-line) (3/5) SOL "), `应展示第 3 条 SOL: ${quoteBarItem.text}`);
+
+    // 3. 数量减少（例如开头的 BTCUSDT 因休市被过滤），SOLUSDT 仍在新列表第 2 条 (index=1)，不得跳回 (1/4)
+    const listB = listA.slice(1);
+    bar.setQuotes(listB);
+    assert.strictEqual((bar as any).carouselIndex, 1, "数量变化时应保持指向原标的 SOLUSDT 的新索引");
+    // 此时列表长度变化且索引重定位后，当前标的仍是 SOLUSDT，下一次渲染应显示 (2/4)
+    (bar as any).render();
+    assert.ok(quoteBarItem.text.startsWith("$(graph-line) (2/4) SOL "), `重定位后应继续展示 SOL: ${quoteBarItem.text}`);
+
+    // 4. 若当前正在展示的标的被移除（仍保持 > inlineMax 的轮播状态），索引应钳制到有效范围并立即刷新
+    const listC = listB.filter((q) => q.symbol !== "SOLUSDT");
+    bar.setQuotes(listC);
+    assert.strictEqual((bar as any).carouselIndex, 1, "当前标的被移除后索引应安全钳制在有效范围");
+    assert.ok(quoteBarItem.text.startsWith("$(graph-line) (2/3) BNB "), `当前标的被移除后应立即渲染相邻标的: ${quoteBarItem.text}`);
+
+    // 5. 手动刷新强制立即渲染：即使处于短间隔轮播中，forceRender=true 也应立即刷新当前标的报价
+    const listCUpdated = listC.map((q) => (q.symbol === "BNBUSDT" ? { ...q, price: 688.88 } : q));
+    bar.setQuotes(listCUpdated, true);
+    assert.ok(quoteBarItem.text.includes("688.88"), `forceRender=true 必须立即更新当前展示标的报价: ${quoteBarItem.text}`);
+
+    bar.dispose();
+  } finally {
+    (vscode.window as any).createStatusBarItem = origCreate;
+  }
+});
+
+void test("WatchlistOps - 交互向导边界：持仓取消、无持仓清仓提示与脱敏拦截", async () => {
+  const { WatchlistOps } = await import("../src/watchlistOps.ts");
+  const { readConfig } = await import("../src/utils/config.ts");
+
+  const originalInput = vscode.window.showInputBox;
+  const originalPick = vscode.window.showQuickPick;
+
+  try {
+    await vscode.workspace.getConfiguration("marketlens").update(
+      "watchlist",
+      { "A股": [{ symbol: "sh600519", type: "A_SHARE", name: "贵州茅台" }] },
+      vscode.ConfigurationTarget.Global
+    );
+    const ops = new WatchlistOps({
+      quoteCache: new Map(),
+      rebuildTree: () => {},
+    });
+
+    // 1. setHolding 第一步选标的后在成本输入按 ESC 取消，不得写入成本
+    (vscode.window as any).showQuickPick = async (items: any[]) => items[0];
+    (vscode.window as any).showInputBox = async () => undefined;
+    await ops.setHolding();
+    const afterCancel = readConfig().watchlist["A股"]?.[0];
+    assert.strictEqual(afterCancel?.cost, undefined, "取消成本输入后不得写入 cost");
+
+    // 2. removeItem 无 node 入口在 QuickPick 取消，不得删掉标的
+    (vscode.window as any).showQuickPick = async () => undefined;
+    await ops.removeItem();
+    assert.strictEqual(readConfig().watchlist["A股"]?.length, 1, "取消删除选择不得删掉标的");
+
+    // 3. 脱敏状态下调用 setHolding / setAlert / removeItem 必须静默拒绝
+    setMaskSnapshotSource(() => ({ bossKeyActive: false, maskMode: true }));
+    let pickCalled = false;
+    (vscode.window as any).showQuickPick = async () => {
+      pickCalled = true;
+      return undefined;
+    };
+    await ops.setHolding();
+    await ops.setAlert();
+    await ops.removeItem();
+    assert.strictEqual(pickCalled, false, "脱敏状态下不得弹出任何操作选择框");
+  } finally {
+    (vscode.window as any).showInputBox = originalInput;
+    (vscode.window as any).showQuickPick = originalPick;
     setMaskSnapshotSource(() => ({ bossKeyActive: false, maskMode: false }));
   }
 });

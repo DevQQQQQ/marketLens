@@ -39,6 +39,11 @@ export function parseOptionalFloat(val: string | undefined): number | undefined 
 export abstract class TencentBaseService {
   protected readonly CHUNK_SIZE = 40;
   protected readonly BATCH_RETRY_DELAY_MS = 300;
+  protected readonly FAILOVER_THRESHOLD = 2;
+  protected readonly FAILOVER_DURATION_MS = 60_000;
+
+  private consecutivePrimaryFailures = 0;
+  private failoverUntilMs = 0;
 
   public abstract readonly serviceName: string;
   public abstract readonly currency: NonNullable<MarketItem["currency"]>;
@@ -53,6 +58,20 @@ export abstract class TencentBaseService {
    * 解析上游返回的 GBK 报文文本
    */
   public abstract parseResponse(text: string): MarketItem[];
+
+  /**
+   * 将腾讯格式代码映射为新浪备用源格式（返回 null 表示该子类暂不启用备用源）
+   */
+  protected toSinaCode(_tencentCode: string): string | null {
+    return null;
+  }
+
+  /**
+   * 解析新浪备用源返回的 GBK 报文文本
+   */
+  protected parseSinaResponse(_text: string): MarketItem[] {
+    return [];
+  }
 
   /**
    * 批量抓取标的最新行情
@@ -98,7 +117,7 @@ export abstract class TencentBaseService {
   }
 
   /**
-   * 单批次网络拉取与解码（含 1 次短退避重试与错误状态返回）
+   * 单批次网络拉取与解码（含 1 次短退避重试、连续故障切新浪备用源 Failover 与错误状态返回）
    */
   private async fetchBatchWithStatus(
     batch: string[],
@@ -107,17 +126,23 @@ export abstract class TencentBaseService {
     if (!batch.length) {
       return { items: [], hadError: false };
     }
+
+    // 处于备用源熔断窗口内时，直接走新浪备用源，减少主源超时等待
+    if (Date.now() < this.failoverUntilMs && this.hasSinaFallback(batch)) {
+      return this.fetchSinaBatchWithStatus(batch, options);
+    }
+
     const url = `https://qt.gtimg.cn/q=${batch.join(",")}`;
 
+    let responseData: ArrayBuffer | undefined;
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
         const response = await smartNetworkGet<ArrayBuffer>(url, options, {
           responseType: "arraybuffer",
           timeout: 5000,
         });
-
-        const text = decodeGbk(response.data);
-        return { items: this.parseResponse(text), hadError: false };
+        responseData = response.data;
+        break;
       } catch (err) {
         if (attempt === 0) {
           logger.warn(`[${this.serviceName}] fetchBatch 首次失败，${this.BATCH_RETRY_DELAY_MS}ms 后重试`);
@@ -125,10 +150,75 @@ export abstract class TencentBaseService {
           continue;
         }
         logger.error(`[${this.serviceName}] fetchBatch error (after retry):`, err);
-        return { items: [], hadError: true };
+        return this.handlePrimaryFailure(batch, options);
       }
     }
+
+    if (responseData === undefined) {
+      return this.handlePrimaryFailure(batch, options);
+    }
+
+    try {
+      const text = decodeGbk(responseData);
+      const items = this.parseResponse(text);
+      this.consecutivePrimaryFailures = 0;
+      this.failoverUntilMs = 0;
+      return { items, hadError: false };
+    } catch (err) {
+      logger.error(`[${this.serviceName}] fetchBatch parse error:`, err);
+      return this.handlePrimaryFailure(batch, options);
+    }
+  }
+
+  private hasSinaFallback(batch: string[]): boolean {
+    return batch.some((code) => this.toSinaCode(code) !== null);
+  }
+
+  private async handlePrimaryFailure(
+    batch: string[],
+    options: { mode: "proxy" | "direct"; proxyUrl?: string }
+  ): Promise<{ items: MarketItem[]; hadError: boolean }> {
+    this.consecutivePrimaryFailures++;
+    if (this.consecutivePrimaryFailures >= this.FAILOVER_THRESHOLD && this.hasSinaFallback(batch)) {
+      this.failoverUntilMs = Date.now() + this.FAILOVER_DURATION_MS;
+      logger.warn(
+        `[${this.serviceName}] 腾讯主源连续失败 ${this.consecutivePrimaryFailures} 次，切换新浪备用源 (${this.FAILOVER_DURATION_MS / 1000}s)`
+      );
+      return this.fetchSinaBatchWithStatus(batch, options);
+    }
     return { items: [], hadError: true };
+  }
+
+  private async fetchSinaBatchWithStatus(
+    batch: string[],
+    options: { mode: "proxy" | "direct"; proxyUrl?: string }
+  ): Promise<{ items: MarketItem[]; hadError: boolean }> {
+    const sinaCodes = batch
+      .map((c) => this.toSinaCode(c))
+      .filter((c): c is string => Boolean(c));
+    if (sinaCodes.length === 0) {
+      return { items: [], hadError: true };
+    }
+
+    const url = `https://hq.sinajs.cn/list=${sinaCodes.join(",")}`;
+    try {
+      const response = await smartNetworkGet<ArrayBuffer>(url, options, {
+        responseType: "arraybuffer",
+        timeout: 5000,
+        headers: {
+          Referer: "https://finance.sina.com.cn/",
+        },
+      });
+      const text = decodeGbk(response.data);
+      const items = this.parseSinaResponse(text);
+      if (items.length === 0) {
+        return { items: [], hadError: true };
+      }
+      return { items, hadError: false };
+    } catch (err) {
+      logger.error(`[${this.serviceName}] Sina fallback fetch error:`, err);
+      return { items: [], hadError: true };
+    }
   }
 
   /**

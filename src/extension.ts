@@ -2,6 +2,7 @@
 import * as vscode from "vscode";
 import { MarketManager } from "./services/marketManager.ts";
 import { WatchlistProvider } from "./ui/watchlistProvider.ts";
+import { AlertHistoryProvider } from "./ui/alertHistoryProvider.ts";
 import { StatusBar } from "./ui/statusBar.ts";
 import { logger } from "./utils/logger.ts";
 import { shouldAutoExitBossKey } from "./utils/maskState.ts";
@@ -95,6 +96,15 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     fxRateFetcher: fetchLiveFxRates,
   });
   _scheduler = scheduler;
+  const alertHistoryProvider = new AlertHistoryProvider(() =>
+    scheduler.alertManager.getTodayAlertHistory()
+  );
+  const alertHistoryView = vscode.window.createTreeView("marketlens.alertHistory", {
+    treeDataProvider: alertHistoryProvider,
+  });
+  scheduler.alertManager.onHistoryChangeCallback = () => {
+    alertHistoryProvider.refresh();
+  };
   SettingsWebviewPanel.getQuoteCache = () => scheduler.quoteCache;
   SettingsWebviewPanel.globalState = context.globalState;
 
@@ -143,6 +153,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       if (shouldAutoExitBossKey(e.visible, statusBar.isBossKeyActive())) {
         statusBar.toggleBossKey(false);
         treeProvider.setBossKey(false);
+        alertHistoryProvider.refresh();
         logger.info("检测到用户重新打开自选看板，已自动退出专注模式");
       }
 
@@ -157,6 +168,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     watchlistOps,
     statusBar,
     treeProvider,
+    alertHistoryProvider,
   });
 
   // 监听 Webview 设置面板即时操作（0延迟同步更新内存，无需等待异步磁盘 I/O）
@@ -245,6 +257,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       }
       statusBar.setMaskMode(config.maskMode);
       treeProvider.setMaskMode(config.maskMode);
+      alertHistoryProvider.refresh();
     } else if (key === "colorNeutral") {
       config.colorNeutral = !!value;
       statusBar.setColorNeutral(config.colorNeutral);
@@ -385,6 +398,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       const isBossActive = statusBar.isBossKeyActive();
       treeProvider.setBossKey(isBossActive);
       treeProvider.setMaskMode(config.maskMode);
+      alertHistoryProvider.refresh();
       treeProvider.setColorNeutral(config.colorNeutral);
       treeProvider.setColorScheme(config.colorScheme);
       treeProvider.setAlerts(config.alerts || {});
@@ -430,6 +444,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
           if (statusBar.isMaskModeActive() !== nextMaskMode) {
             statusBar.setMaskMode(nextMaskMode);
             treeProvider.setMaskMode(nextMaskMode);
+            alertHistoryProvider.refresh();
           }
         }
         if (baselineFingerprint === undefined) {
@@ -453,8 +468,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     })
   );
 
-  // 注册生命周期清理：statusBar, treeView, treeProvider, 调度器释放
-  context.subscriptions.push(statusBar, treeView, treeProvider, scheduler);
+  // 注册生命周期清理：statusBar, treeView, treeProvider, alertHistoryView, alertHistoryProvider, 调度器释放
+  context.subscriptions.push(statusBar, treeView, treeProvider, alertHistoryView, alertHistoryProvider, scheduler);
 
   scheduler.start();
 

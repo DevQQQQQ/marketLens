@@ -106,7 +106,7 @@ export function readConfig(): MarketLensConfig {
     refreshInterval: cfg.get<number>("refreshInterval", 5000),
     maskMode:        cfg.get<boolean>("maskMode", false),
     colorNeutral:    cfg.get<boolean>("colorNeutral", false),
-    colorScheme:     cfg.get<"greenUpRedDown" | "redUpGreenDown">("colorScheme", "redUpGreenDown"),
+    colorScheme:     cfg.get<string>("colorScheme", "redUpGreenDown") === "greenUpRedDown" ? "greenUpRedDown" : "redUpGreenDown",
     proxyPort,
     proxyUrl:        globalProxy,
 

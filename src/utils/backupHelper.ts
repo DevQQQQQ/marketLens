@@ -4,7 +4,7 @@ import type { MarketLensConfig, GroupSortMode, WatchConfigItem, PriceAlertItem }
 import { GROUP_SORT_MODES, MARKET_SECTIONS, isClosingSection } from "./config.ts";
 import { logger } from "./logger.ts";
 import { sanitizeWatchlist, sanitizeAlerts } from "./symbolHelper.ts";
-import { validateAndNormalizeProxyUrl } from "../services/network.ts";
+import { validateAndNormalizeProxyUrl, stripProxyCredentials } from "../services/network.ts";
 import { isMasked, showInfoMessage } from "./feedback.ts";
 
 /** MarketLens 标准备份数据结构 */
@@ -103,14 +103,14 @@ export function generateBackupData(
       statusBarInlineMax: config.statusBar?.inlineMax ?? 3,
       autoCollapseClosedGroups: config.autoCollapseClosedGroups ?? true,
       proxyPort: config.proxyPort,
-      proxyUrl: config.proxyUrl,
+      proxyUrl: config.proxyUrl ? stripProxyCredentials(config.proxyUrl) : config.proxyUrl,
 
       fund: config.fund
         ? {
             enabled: config.fund.enabled,
             statusBar: config.fund.statusBar,
             networkMode: config.fund.networkMode,
-            proxyUrl: config.fund.proxyUrl,
+            proxyUrl: config.fund.proxyUrl ? stripProxyCredentials(config.fund.proxyUrl) : config.fund.proxyUrl,
             stopOnMarketClosed: config.fund.stopOnMarketClosed,
           }
         : undefined,
@@ -119,7 +119,7 @@ export function generateBackupData(
             enabled: config.aShare.enabled,
             statusBar: config.aShare.statusBar,
             networkMode: config.aShare.networkMode,
-            proxyUrl: config.aShare.proxyUrl,
+            proxyUrl: config.aShare.proxyUrl ? stripProxyCredentials(config.aShare.proxyUrl) : config.aShare.proxyUrl,
             stopOnMarketClosed: config.aShare.stopOnMarketClosed,
           }
         : undefined,
@@ -128,7 +128,7 @@ export function generateBackupData(
             enabled: config.hkStock.enabled,
             statusBar: config.hkStock.statusBar,
             networkMode: config.hkStock.networkMode,
-            proxyUrl: config.hkStock.proxyUrl,
+            proxyUrl: config.hkStock.proxyUrl ? stripProxyCredentials(config.hkStock.proxyUrl) : config.hkStock.proxyUrl,
             stopOnMarketClosed: config.hkStock.stopOnMarketClosed,
           }
         : undefined,
@@ -137,7 +137,7 @@ export function generateBackupData(
             enabled: config.usStock.enabled,
             statusBar: config.usStock.statusBar,
             networkMode: config.usStock.networkMode,
-            proxyUrl: config.usStock.proxyUrl,
+            proxyUrl: config.usStock.proxyUrl ? stripProxyCredentials(config.usStock.proxyUrl) : config.usStock.proxyUrl,
             stopOnMarketClosed: config.usStock.stopOnMarketClosed,
           }
         : undefined,
@@ -146,7 +146,7 @@ export function generateBackupData(
             enabled: config.binance.enabled,
             statusBar: config.binance.statusBar,
             networkMode: config.binance.networkMode,
-            proxyUrl: config.binance.proxyUrl,
+            proxyUrl: config.binance.proxyUrl ? stripProxyCredentials(config.binance.proxyUrl) : config.binance.proxyUrl,
           }
         : undefined,
       alpha: config.alpha
@@ -154,7 +154,7 @@ export function generateBackupData(
             enabled: config.alpha.enabled,
             statusBar: config.alpha.statusBar,
             networkMode: config.alpha.networkMode,
-            proxyUrl: config.alpha.proxyUrl,
+            proxyUrl: config.alpha.proxyUrl ? stripProxyCredentials(config.alpha.proxyUrl) : config.alpha.proxyUrl,
           }
         : undefined,
 
@@ -436,7 +436,7 @@ export async function exportSettingsToFile(
     return true;
   } catch (err: unknown) {
     logger.error("导出配置文件异常", err);
-    vscode.window.showErrorMessage(`导出配置失败: ${(err as Error)?.message || String(err)}`);
+    void vscode.window.showErrorMessage(`导出配置失败: ${(err as Error)?.message || String(err)}`);
     return false;
   }
 }
@@ -470,14 +470,14 @@ export async function importSettingsFromFile(options: {
     try {
       const fileBytes = await vscode.workspace.fs.readFile(uri);
       if (fileBytes.byteLength > MAX_BACKUP_FILE_BYTES) {
-        vscode.window.showErrorMessage(
+        void vscode.window.showErrorMessage(
           `导入失败：备份文件过大（${(fileBytes.byteLength / 1024 / 1024).toFixed(1)} MB，上限 ${MAX_BACKUP_FILE_BYTES / 1024 / 1024} MB），请确认选择的是 MarketLens 导出的 JSON 备份。`
         );
         return false;
       }
       rawText = Buffer.from(fileBytes).toString("utf-8");
     } catch (readErr: unknown) {
-      vscode.window.showErrorMessage(`读取备份文件失败: ${(readErr as Error)?.message || String(readErr)}`);
+      void vscode.window.showErrorMessage(`读取备份文件失败: ${(readErr as Error)?.message || String(readErr)}`);
       return false;
     }
 
@@ -485,13 +485,13 @@ export async function importSettingsFromFile(options: {
     try {
       parsed = JSON.parse(rawText);
     } catch {
-      vscode.window.showErrorMessage("导入失败：所选文件不是合法的 JSON 格式。");
+      void vscode.window.showErrorMessage("导入失败：所选文件不是合法的 JSON 格式。");
       return false;
     }
 
     const validation = validateBackupData(parsed);
     if (!validation.valid || !validation.data) {
-      vscode.window.showErrorMessage(`导入失败：${validation.error || "文件数据结构不符合 MarketLens 备份格式"}`);
+      void vscode.window.showErrorMessage(`导入失败：${validation.error || "文件数据结构不符合 MarketLens 备份格式"}`);
       return false;
     }
 
@@ -636,7 +636,7 @@ export async function importSettingsFromFile(options: {
         await options.onSuccess(data);
       } catch (refreshErr: unknown) {
         logger.error("配置已导入，但界面刷新阶段异常", refreshErr);
-        vscode.window.showWarningMessage(
+        void vscode.window.showWarningMessage(
           `配置已导入成功，但界面刷新失败：${(refreshErr as Error)?.message || String(refreshErr)}。请尝试执行 MarketLens: Refresh 命令手动刷新。`
         );
         return true;
@@ -649,7 +649,7 @@ export async function importSettingsFromFile(options: {
     return true;
   } catch (err: unknown) {
     logger.error("导入配置文件异常", err);
-    vscode.window.showErrorMessage(`导入配置失败: ${(err as Error)?.message || String(err)}`);
+    void vscode.window.showErrorMessage(`导入配置失败: ${(err as Error)?.message || String(err)}`);
     return false;
   }
 }
