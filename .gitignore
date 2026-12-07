@@ -28,7 +28,6 @@ ml_*.txt
 .workbuddy
 .workbuddy-ai
 .trae
-docs
 site
 AGENTS.md
 scripts/.readme-hash
