@@ -7,7 +7,8 @@ import { StatusBar } from "./ui/statusBar.ts";
 import { logger } from "./utils/logger.ts";
 import { shouldAutoExitBossKey } from "./utils/maskState.ts";
 import { setMaskSnapshotSource } from "./utils/feedback.ts";
-import { resetProxyCache, validateAndNormalizeProxyUrl, DEFAULT_PROXY_PORT, DEFAULT_PROXY_URL } from "./services/network.ts";
+import { resetProxyCache, validateAndNormalizeProxyUrl } from "./services/network.ts";
+import { DEFAULT_PROXY_PORT, DEFAULT_PROXY_URL, ProxyUrlValidationError } from "./utils/proxyUrl.ts";
 import {
   readConfig,
   getWatchlistFingerprint,
@@ -18,6 +19,7 @@ import {
   affectsNetworkConfig,
   isMarketSection,
   sanitizeAlerts,
+  sanitizeWatchlist,
   migrateLegacyBinanceGroup,
   migrateLegacyColorScheme,
 } from "./utils/config.ts";
@@ -50,10 +52,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   logger.init(context);
   logger.info("MarketLens 正在激活...");
 
-  // 老用户分组名称平滑迁移（Binance -> 加密货币，一生仅执行一次，未来保留自由改名权）
-  await migrateLegacyBinanceGroup(context);
-  // 老用户默认配色平滑兼容（未显式配置过 colorScheme 的老用户保留绿涨红跌，新用户默认红涨绿跌）
-  await migrateLegacyColorScheme(context);
+  // 老用户平滑迁移：fire-and-forget，不阻塞冷启动（activationEvents 是 onStartupFinished，
+  // 迁移不影响后续初始化链，仅写 globalState 一次）
+  void migrateLegacyBinanceGroup(context);
+  void migrateLegacyColorScheme(context);
 
   let config = readConfig();
 
@@ -211,9 +213,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     }
 
     if (key === "watchlist") {
-      const sanitized = (value && typeof value === "object" && !Array.isArray(value))
-        ? (value as import("./types").WatchlistConfig)
-        : {};
+      // 与 alerts 分支同口径：收到来自面板增量合并 / 磁盘变更事件的 value 必须过消毒，
+      // 过滤原型污染键、非法根结构、脏元素并补齐 AssetType，绝不把未校验对象直接落到内存真相源。
+      const sanitized = sanitizeWatchlist(value);
       config.watchlist = sanitized;
       scheduler.updateStatusBar(config);
       scheduler.rebuildTree(sanitized, config);
@@ -296,11 +298,22 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       scheduler.clearProxySuspensions();
     } else if (key === "proxyUrl") {
       // 内存镜像与磁盘写入必须同一形态，否则「内存已纠偏、磁盘仍是 socks5:// 原样」
-      // 会让下一次 readConfig 覆盖回异形值（规范化出口见 services/network.ts）
-      const pUrl =
-        typeof value === "string" && value.trim() !== ""
-          ? validateAndNormalizeProxyUrl(value)
-          : DEFAULT_PROXY_URL;
+      // 会让下一次 readConfig 覆盖回异形值（规范化出口见 services/network.ts）。
+      // 远程不安全代理（https/socks/明文认证）在规范化时抛 ProxyUrlValidationError，
+      // 此处保持旧值并跳过更新——设置面板已在写入前拒绝，这里兜底「手动改 settings.json」场景。
+      let pUrl: string;
+      try {
+        pUrl =
+          typeof value === "string" && value.trim() !== ""
+            ? validateAndNormalizeProxyUrl(value)
+            : DEFAULT_PROXY_URL;
+      } catch (err) {
+        if (err instanceof ProxyUrlValidationError) {
+          logger.warn(`忽略不安全的代理地址变更，保持当前配置: ${err.message}`);
+          return;
+        }
+        throw err;
+      }
       applyProxyToAllSections(config, pUrl);
       resetProxyCache();
       resetIpoCache();
@@ -340,11 +353,21 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         const targetSection = config[section];
         const field = key.slice(dotIndex + 1);
         if (targetSection && typeof targetSection === "object" && field in targetSection) {
-          // 板块级代理地址与全局代理走同一规范化出口；留空仍是「继承全局代理」语义，原样保留
-          (targetSection as Record<string, unknown>)[field] =
-            field === "proxyUrl" && typeof value === "string" && value.trim() !== ""
-              ? validateAndNormalizeProxyUrl(value)
-              : value;
+          // 板块级代理地址与全局代理走同一规范化出口；留空仍是「继承全局代理」语义，原样保留。
+          // 远程不安全代理抛 ProxyUrlValidationError 时保持旧值，跳过本次字段更新。
+          if (field === "proxyUrl" && typeof value === "string" && value.trim() !== "") {
+            try {
+              (targetSection as Record<string, unknown>)[field] = validateAndNormalizeProxyUrl(value);
+            } catch (err) {
+              if (err instanceof ProxyUrlValidationError) {
+                logger.warn(`忽略不安全的板块代理地址变更: ${err.message}`);
+              } else {
+                throw err;
+              }
+            }
+          } else {
+            (targetSection as Record<string, unknown>)[field] = value;
+          }
           if (field === "proxyUrl" || field === "networkMode") {
             resetProxyCache();
             scheduler.clearProxySuspensions();

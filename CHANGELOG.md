@@ -3,7 +3,20 @@
 All notable changes to the "MarketLens" extension will be documented in this file.  
 本项目的所有重要版本更新与改动记录均将在此文档中呈现。
 
-## [Unreleased]
+## [1.4.5] - 2026-12-10
+
+<details>
+<summary><b>🛡️ 代理与行情稳定性、脱敏守卫、美股时段与主题对照 (Network, Privacy & Market Data Hardening)</b></summary>
+
+- **代理与网络**：代理隧道不可用时明确报错（不再静默降级直连）；加密/链上/腾讯行情通道可分别识别故障并在代理恢复后自动恢复；备用行情源不再静默丢弃无法解析的标的。
+- **行情解析**：统一自选/预警/缓存/搜索的标的身份规则，消除 A 股/港股/美股代码写法差异导致的串号或漏报价；完善港股搜索、美股类股、缺失昨收价、恐贪指数等异常报文处理。
+- **脱敏守卫**：打码状态覆盖设置面板、行情中心、状态栏提示、预警闪光与向导文案，不再泄露标的或持仓信息。
+- **状态栏轮播**：改为按板块分组管理，组内全部标的均参与；已休市板块默认不参与轮播（可配置保留收盘价）。
+- **美股时段标注**：盘前/盘中/盘后/夜盘自动标注，避开周末、节假日及维护窗口。
+- **主题对照 Tab**：行情中心新增 A 股–美股 10 主题涨跌差值对照，无行情显示「—」。
+- **兼容性**：原状态栏逐只配置与命令继续保留。
+
+</details>
 
 ## [1.4.4] - 2026-12-05
 
@@ -11,15 +24,15 @@ All notable changes to the "MarketLens" extension will be documented in this fil
 <summary><b>🛡️ 稳定性、状态栏体验、脱敏与测试门禁加固 (Stability, StatusBar, Masking & Test Gate Hardening)</b></summary>
 
 - **功能与交互**
-  - **今日预警历史侧边栏**：新增常驻视图 `marketlens.alertHistory`，集中回溯当日预警，受脱敏与老板键守卫控制。
-  - **状态栏轮播**：序号前置、过长名称截断，开/休市或增删自选时优先保持当前标的索引连续；手动刷新立即重绘；`< 1` 小额价格按最多 8 位小数去尾零（至少保留 4 位），避免 `0.0001` 附近精度丢失。
-  - **快捷键治理**：移除与终端/菜单冲突的裸 `Alt + M/K/L/P`，统一 `Ctrl + Alt + M/K/L/P`（macOS 为 `Cmd + Alt + M/K/L/P`），同步设置面板与双语文档。
-  - **设置页文案**：「全部标的参与底部轮播」改为「底部状态栏行情展示（全板块总控）」，明确与「状态栏平铺展示上限」的分工。
+    - **今日预警历史侧边栏**：新增常驻视图 `marketlens.alertHistory`，集中回溯当日预警，受脱敏与老板键守卫控制。
+    - **状态栏轮播**：序号前置、过长名称截断，开/休市或增删自选时优先保持当前标的索引连续；手动刷新立即重绘；`< 1` 小额价格按最多 8 位小数去尾零（至少保留 4 位），避免 `0.0001` 附近精度丢失。
+    - **快捷键治理**：移除与终端/菜单冲突的裸 `Alt + M/K/L/P`，统一 `Ctrl + Alt + M/K/L/P`（macOS 为 `Cmd + Alt + M/K/L/P`），同步设置面板与双语文档。
+    - **设置页文案**：「全部标的参与底部轮播」改为「底部状态栏行情展示（全板块总控）」，明确与「状态栏平铺展示上限」的分工。
 - **行情稳定性与解析边界**
-  - 腾讯主源 `qt.gtimg.cn` 连续失败达阈值后自动切新浪 `hq.sinajs.cn`（60 秒熔断窗口，覆盖 A 股、港股含 `rt_hk` 指数及美股含 `BRK.B` 类股）。
-  - `readConfig()` / `getPanoramaHtml()` 补齐 `colorScheme` 白名单；腾讯批次解析失败不再触发无效网络重试；备份导出剥离全局与各板块 `proxyUrl` 凭据。
+    - 腾讯主源 `qt.gtimg.cn` 连续失败达阈值后自动切新浪 `hq.sinajs.cn`（60 秒熔断窗口，覆盖 A 股、港股含 `rt_hk` 指数及美股含 `BRK.B` 类股）。
+    - `readConfig()` / `getPanoramaHtml()` 补齐 `colorScheme` 白名单；腾讯批次解析失败不再触发无效网络重试；备份导出剥离全局与各板块 `proxyUrl` 凭据。
 - **安全与隐私**
-  - 代理离线警告与侧边栏分组提示剥离代理地址中的用户名/密码，仅保留 `host:port`，与备份导出口径一致；地址不含凭据时显示格式不变。
+    - 代理离线警告与侧边栏分组提示剥离代理地址中的用户名/密码，仅保留 `host:port`，与备份导出口径一致；地址不含凭据时显示格式不变。
 
 </details>
 
@@ -137,7 +150,7 @@ All notable changes to the "MarketLens" extension will be documented in this fil
     - **打新提醒详情**：为「今日打新」通知气泡的「查看详情」弹窗添加失焦保护，避免因焦点轻微变动意外关闭。
     - **数据防御与安全**：Webview 配置写入引入统一消毒；备份文件导入强化预警规则校验，拒绝非法或非有限数值；标的操作严格限定组内身份匹配，避免跨市场同名误删。
     - **国际化与文档**：补齐设置面板所有下拉枚举的英文本地化；双语 README 补充拼音搜索、今日打新日历与自定义别名等特性说明。
-      </details>
+          </details>
 
 ## [1.3.7] - 2026-11-12
 
@@ -160,7 +173,7 @@ All notable changes to the "MarketLens" extension will be documented in this fil
         - 若本地无代理且网关透明代理亦不可达，坚决启动隐私安全熔断并阻断直连；
         - 若用户在外部网络重新启动了本地代理客户端（如开启 Clash Verge 7890 端口），自动秒级切回本地客户端通道。
     - **效果**：兼顾软路由极速加载与移动办公时的隐私安全。
-      </details>
+          </details>
 
 ## [1.3.6] - 2026-11-09
 
@@ -185,7 +198,7 @@ All notable changes to the "MarketLens" extension will be documented in this fil
         - 补齐 `gzip` / `deflate` / `br` 自动透明解压与 HTTP 301/302 自动重定向跟随；
         - 生产依赖完全清零，消除供应链潜在安全漏洞风险。
     - **效果**：- 单文件 bundle 体积从 **523.1 KB** 降至 **266.8 KB**（减少 49.0%）；- `.vsix` 安装包体积从 **199.1 KB** 降至 **100.52 KB**（减少 49.5%）。
-      </details>
+          </details>
 
 ## [1.3.5] - 2026-11-04
 
@@ -244,7 +257,7 @@ All notable changes to the "MarketLens" extension will be documented in this fil
 - **测试验证与工程质量**
     - 新增 1 项综合验收测试 `T1-1 ~ T1-5: 第一梯队能力回归 - 预警风暴合并、别名优先级、精简模式、独立展示开关与数据新鲜度`，全量单元测试提升至 124 项，100% 通过（124 pass / 0 fail）；
     - 修复 `ipoService` 在途中异步抓取跨用例竞态导致缓存污染的隐患，引入 `_fetchGeneration` 代际锁护栏，生命周期 `deactivate()` 规范复位脱敏快照与打新缓存。
-      </details>
+          </details>
 
 ## [1.3.4] - 2026-11-02
 
@@ -257,7 +270,7 @@ All notable changes to the "MarketLens" extension will be documented in this fil
     - **覆盖范围**：支持 A 股新股申购、A 股可转债申购、港股 IPO 招股中三合一，各类别支持独立细粒度勾选开启/关闭，并与 A 股/港股板块总控开关自动联动。
     - **交互体验**：弹出 VS Code 沉浸式通知，点击「查看详情」可呼出结构化 QuickPick 浏览标的代码、发行价/招股价、申购上限及上市日期，并支持一键复制申购代码与价格至剪贴板；新增 `marketlens.checkTodayIpo` 命令支持随时手动查看日历。
     - **安全与防扰红线**：所有弹窗与回显经 `feedback.ts` 统一出口，严格遵守老板键（Boss Key）与专注脱敏防线（含抓取期间发射时竞态二次守卫）；多入口并发启动通过在途中单例锁互斥；休市日与周末自动跳过；遵从用户配置的网络直连或代理模式；数据源采用东方财富公网数据与全天内存缓存。
-      </details>
+          </details>
 
 ## [1.3.3] - 2026-10-28
 
@@ -271,7 +284,7 @@ All notable changes to the "MarketLens" extension will be documented in this fil
 - **树视图轻量状态呈现与内联重试**
     - 改动：挂起状态下，分组标题描述自动追加 `(N · 代理离线已暂停)`，图标转为醒目的黄色断开图标 `$(debug-disconnect)`，悬停 Tooltip 呈现当前代理配置与操作指引卡片。
     - 恢复机制：用户启动代理软件后，点击分组行右侧的 🔄 刷新按钮即可立即触发单次轻量探活；代理恢复时自动解除挂起，若仍不通且未处于老板键状态时友好提示；修改网络设置或触发全局刷新时同步 0 延迟复位挂起。
-      </details>
+          </details>
 
 <details>
 <summary><b>🔒 脱敏防线与运行日志隐私收口 (Privacy & Log Redaction)</b></summary>
@@ -288,7 +301,7 @@ All notable changes to the "MarketLens" extension will be documented in this fil
 - **预警标记与阈值输入同等遮挡**
     - 侧边栏节点上的 🔔 在脱敏态改为与价格一致的 `****`，Tooltip 不再向旁观者交代「哪个标的设了预警」；
     - 设置面板简洁展示模式下，到价预警的 above / below / 涨跌幅三个阈值输入与成本、数量保持同一处理：显示 `***` 且输入框 `disabled`；回推落盘时经新增的 `readThresholdCell` 取磁盘真值，因此脱敏态的一次面板刷新不会把用户既有阈值写成空值（启用开关路径同样受保护）。
-      </details>
+          </details>
 
 <details>
 <summary><b>🧾 配置、备份与回显文本的一致性 (Config / Backup / Echo)</b></summary>
@@ -302,7 +315,7 @@ All notable changes to the "MarketLens" extension will be documented in this fil
 - **Tooltip 富文本消毒**
     - 新增 `escapeMarkdownInline` / `toMarkdownCodeSpan`：树节点 Tooltip 继续关闭 HTML 渲染（`supportHtml = false`），标的名、公链名、代币符号、合约地址在写入前转义方括号与反引号、折叠换行，合约地址整段包进惰性 code span。
     - 效果：一段被上游控制的报文无法在 Tooltip 里自行拼出 `[文案](command:...)` 或外链，也无法提前闭合 code span 把余文变成可点击文本。
-      </details>
+          </details>
 
 <details>
 <summary><b>🩹 异步与生命周期收口 (Stability & Lifecycle)</b></summary>
@@ -312,7 +325,7 @@ All notable changes to the "MarketLens" extension will be documented in this fil
     - 设置面板消息处理器分支异常、预警浮窗交互（含「静音 15 分钟」按钮之后的浮窗被关闭）、树视图分组排序落盘回调抛错，全部改为记日志并继续；静音动作与内存中的排序态不因一次写盘失败而回滚。
 - **停用生命周期补全**
     - `deactivate()` 原先只复位 `SettingsWebviewPanel.onDidUpdateSetting` 与 `getQuoteCache`，第三个静态注入位 `globalState` 遗留旧实例；现在三个注入位全部复位并由用例锁定。
-      </details>
+          </details>
 
 <details>
 <summary><b>🧪 测试与工程门禁 (Tests & Tooling)</b></summary>
@@ -325,7 +338,7 @@ All notable changes to the "MarketLens" extension will be documented in this fil
 - **规约锚点重映射**
     - 源码 / 测试 / 脚本 / 工作流中 52 行仍指向旧版规约编号的注释（`§6.x`、`§9.2`、`§9.3`、「附录 B 第 N 条」）全部改写到现行 `AGENTS.md` 的 §3 / §4 / §5.1–§5.6 / §8；发布通道口径的引用改指 `RELEASE.md` 第 4 节。历史 CHANGELOG 条目按发版当时的编号保留，不做追溯改写。
 - **本次门禁**：`npm run lint`、`npm run typecheck`（含 `tsconfig.test.json`）、`npm test`、`npm run build` 全部实际执行且通过。
-  </details>
+      </details>
 
 ## [1.3.2] - 2026-10-22
 
@@ -340,7 +353,7 @@ All notable changes to the "MarketLens" extension will be documented in this fil
     - 同步更新 `RELEASE.md` 与 `AGENTS.md`，如实标注各平台发布机制，纠正与实际操作脱节的限制描述，并补充防回归探针。
 - **版本说明**
     - 确认 v1.3.1 虽打 tag 但未外发注册表，v1.3.2 为 v1.3.0 之后实际推送至注册表的首个稳定版；同步补齐 `package-lock.json` 版本号为 `1.3.2`。
-      </details>
+          </details>
 
 ## [1.3.1] - 2026-10-22
 
@@ -362,7 +375,7 @@ All notable changes to the "MarketLens" extension will be documented in this fil
     - **依赖供应链审计双清零**：修复生产链漏洞，全量依赖升级并实现生产链与开发链 `npm audit` 均为 0。
     - **静态类型与代码规约加固**：TypeScript 开启 `exactOptionalPropertyTypes` 等严格检查；ESLint 启用 Promise 异步安全规则，测试文件顶层声明规范化为 `void test`。
     - **发布链自动化与键位文档契约**：`release.yml` 增加版本匹配与 ancestor 提交守卫；新增单元测试自动化断言所有注册快捷键与双语 README 及设置面板说明三方一致。
-      </details>
+          </details>
 
 ## [1.3.0] - 2026-10-14
 
@@ -390,7 +403,7 @@ All notable changes to the "MarketLens" extension will be documented in this fil
     - 调整 `holdingEnabled` 与 `holdingInterval` 的配置 order 为 `64` / `65`，彻底消除与预警设置（70/71）的配置序号冲突；
     - 增加持仓成本与数量 `Number.isFinite` 保护，轮播间隔强制 1~60s 范围钳制与 Webview 前端即时校验。
 - **🧪 自动化单元测试扩充至 91 项**：- 扩充持仓核算、脱敏遮罩、大盘指数导入、状态栏混合轮播及接线守卫全套单测用例，持续保持 100% 绿灯。
-  </details>
+      </details>
 
 ## [1.2.6] - 2026-10-13
 
@@ -414,7 +427,7 @@ All notable changes to the "MarketLens" extension will be documented in this fil
     - 针对设置面板、命令派发与网络探测模块的静默 `catch` 路径全面补齐 `logger.warn` 与 `logger.debug` 跟踪日志；
     - 提取端口探活超时常量 `PORT_PROBE_TIMEOUT_MS = 600`，全项目超时与端口魔法数字 100% 常量化。
 - **🧪 单元测试网深度扩充**：- 补充前缀剥离规则、退避状态清理、超时常量契约及指纹幂等性断言，原生单测用例由 84 项扩充至 88 项且持续保持 100% 全绿。
-  </details>
+      </details>
 
 ## [1.2.5] - 2026-10-10
 
@@ -434,7 +447,7 @@ All notable changes to the "MarketLens" extension will be documented in this fil
     - 标的验证器新增常见热门主流 Token（BTC、ETH、SOL 等）启发式识别与币对输入引导；
     - 添加标的至币安分组时自动智能补齐 `USDT` 交易对（如 `ETH` 自动转为 `ETHUSDT`），同时保留自定义别名，彻底避免接口报错 `INVALID_SYMBOL` 并被临时黑名单抑制 10 分钟。
 - **🧪 环境变量代理隔离与测试质量全闭环**：- 彻底隔离测试环境中的 `HTTPS_PROXY` 等系统环境变量，根除本地代理工具导致的单测假失败陷阱；- 补齐状态栏生命周期断言与调度退避测试用例，全仓单元测试用例扩充至 84 项且 100% 绿灯。
-  </details>
+      </details>
 
 ## [1.2.4] - 2026-10-08
 
@@ -450,7 +463,7 @@ All notable changes to the "MarketLens" extension will be documented in this fil
     - 修复测试中派发错误命令 ID（`toggleMaskMode` → `toggleMask`）导致的虚假测试防护，补全对摸鱼打码模式状态翻转的断言；
     - 针对 `smartNetworkGet` 代理回退链、`BinanceService` 异常降级及 `DexScreenerService` 数据映射与黑名单清理扩充测试用例，全仓用例增至 83 项，网络核心模块行覆盖率大幅提升。
 - **🧹 魔法数字与静态展示合规治理**：- 统一收敛代理端口魔法数字，全面复用 `DEFAULT_PROXY_PORT` 与 `DEFAULT_PROXY_URL` 常量；- 纠偏展示页功能描述，接入发版版本号全自动同频机制。
-  </details>
+      </details>
 
 ## [1.2.3] - 2026-09-30
 
@@ -470,7 +483,7 @@ All notable changes to the "MarketLens" extension will be documented in this fil
     - 添加标的、删除标的、置顶标的与清除/设置预警成功提示统一由系统级 Toast 弹窗升级为 VS Code 原生状态栏提示（`setStatusBarMessage`）；
     - 操作完成后于状态栏轻量提示，3 秒后自动平滑淡出，彻底告别左下角/右下角常驻弹窗遮挡代码的问题。
 - **🌐 仓库重命名与全局链接一致性**：- 全仓统一 GitHub 仓库名为 `https://github.com/DevQQQQQ/marketLens`。
-  </details>
+      </details>
 
 ## [1.2.2] - 2026-09-28
 
@@ -487,7 +500,7 @@ All notable changes to the "MarketLens" extension will be documented in this fil
     - 在 `showLogs` 命令中增加 `maskMode` 拦截；设置面板价格预警表格增加 `maskMode` 实时遮罩渲染；
     - 状态栏连接 Tooltip 移除明文端口展示；Webview Nonce 改用加密强随机数生成（CWE-338 防御）。
 - **🧪 架构接线层测试网与 CI 质量门禁加固**：- 引入零外部依赖轻量 mock 环境（`scripts/setup-mock-vscode.js`），全仓统一规范化显式 `.ts` 扩展名，使 `config`、`backupHelper`、`statusBar`、`watchlistOps`、`watchlistProvider`、`scheduler` 等全部接线模块接入原生回归测试网；- 单元测试增至 78 项，核心工具覆盖率超 92%，项目总行覆盖率稳步跃升至 **83%+**；- CI 流水线接入依赖安全审计门禁并补齐 `pretest:coverage` 自动化守卫。
-  </details>
+      </details>
 
 ## [1.2.1] - 2026-09-24
 
@@ -505,7 +518,7 @@ All notable changes to the "MarketLens" extension will be documented in this fil
 - **⚡ 配置变更异常防御**：
     - 为 `flushConfigChange` 增加全局异常捕获，防止脏配置落盘或时序异常阻塞后续行情轮询。
 - **🧪 单元测试体系扩充**：- 单元测试增至 68 项，补充命令面板/右键菜单守卫真值表与纯字符串标的指纹提取校验。
-  </details>
+      </details>
 
 ## [1.2.0] - 2026-09-22
 

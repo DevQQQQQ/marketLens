@@ -2,7 +2,7 @@
 	"name": "marketlens",
 	"displayName": "%displayName%",
 	"description": "%description%",
-	"version": "1.4.4",
+	"version": "1.4.5",
 	"publisher": "devqqqqq",
 	"repository": {
 		"type": "git",
@@ -86,7 +86,8 @@
 				},
 				{
 					"id": "marketlens.alertHistory",
-					"name": "%views.alertHistory.name%"
+					"name": "%views.alertHistory.name%",
+					"icon": "assets/icon.svg"
 				}
 			]
 		},
@@ -945,10 +946,10 @@
 		"pretest": "node scripts/setup-mock-vscode.js",
 		"pretest:coverage": "node scripts/setup-mock-vscode.js",
 		"test": "node --experimental-strip-types --no-warnings --test \"test/**/*.test.ts\"",
-		"test:coverage": "node --experimental-strip-types --no-warnings --test --experimental-test-coverage \"test/**/*.test.ts\""
+		"test:coverage": "node --experimental-strip-types --no-warnings --test --experimental-test-coverage --test-coverage-lines=80 --test-coverage-branches=65 --test-coverage-functions=75 \"test/**/*.test.ts\""
 	},
 	"devDependencies": {
-		"@types/node": "^20.11.0",
+		"@types/node": "~18.19.0",
 		"@types/vscode": "~1.85.0",
 		"@typescript-eslint/eslint-plugin": "^8.72.0",
 		"@typescript-eslint/parser": "^8.72.0",

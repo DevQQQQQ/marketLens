@@ -1,7 +1,10 @@
 // src/services/safeTradeService.ts
 import type { MarketItem } from "../types";
-import { cryptoGet, DEFAULT_PROXY_URL, type CryptoNetworkOptions } from "./network.ts";
+import { cryptoGet, type CryptoNetworkOptions } from "./network.ts";
+import { DEFAULT_PROXY_URL } from "../utils/proxyUrl.ts";
 import { logger, describeForLog } from "../utils/logger.ts";
+import { mapWithConcurrency, DEFAULT_CONCURRENCY_LIMIT } from "../utils/concurrency.ts";
+import { InvalidSymbolCache } from "../utils/invalidSymbolCache.ts";
 
 export interface SafeTradeTickerFields {
   buy?: string;
@@ -23,33 +26,40 @@ export interface SafeTradeTickerResponse extends SafeTradeTickerFields {
   ticker?: SafeTradeTickerFields;
 }
 
-export class SafeTradeService {
-  // 记录已被确认失效（返回 400/404 或下架）的 symbol，避免每轮轮询反复请求
-  private invalidSymbols = new Map<string, number>();
-  private readonly INVALID_CACHE_TTL = 10 * 60 * 1000; // 10分钟后允许重新探测一次
+/** fetchQuotes 的结果：行情 + 本次调用是否发生网络/代理级失败（区别于 400/404 的失效标的） */
+export interface SafeTradeFetchResult {
+  quotes: MarketItem[];
+  hadNetworkError: boolean;
+}
 
-  // 记录单币连续失败次数
-  private symbolFailureCounts = new Map<string, number>();
-  private readonly MAX_CONSECUTIVE_FAILURES = 3;
+export class SafeTradeService {
+  /** 无效标的临时抑制缓存（下架/400/404/连续超时） */
+  private readonly suppression = new InvalidSymbolCache({
+    maxConsecutiveFailures: 3,
+    normalize: (raw) => this.normalizeSymbol(raw),
+    serviceTag: "[SafeTradeService]",
+  });
 
   public clearInvalidCache(): void {
-    this.invalidSymbols.clear();
-    this.symbolFailureCounts.clear();
+    this.suppression.clear();
+  }
+
+  /** 清除指定标的的临时失效抑制与失败计数（用于 TTL 内重新添加的标的立即重试，P2-4） */
+  public clearSuppression(symbols: readonly string[]): void {
+    this.suppression.clearSuppression(symbols);
   }
 
   /** 修剪已不在当前自选中的标的的抑制与失败计数，防止 Map 随历史标的无界增长 */
   public pruneInactiveSymbols(activeSymbols: readonly string[]): void {
-    const active = new Set(activeSymbols.map((s) => this.normalizeSymbol(s)));
-    for (const key of this.invalidSymbols.keys()) {
-      if (!active.has(key)) this.invalidSymbols.delete(key);
-    }
-    for (const key of this.symbolFailureCounts.keys()) {
-      if (!active.has(key)) this.symbolFailureCounts.delete(key);
-    }
+    this.suppression.pruneInactive(activeSymbols);
   }
 
   public isSymbolSuppressed(s: string): boolean {
-    return this.isSymbolInvalid(this.normalizeSymbol(s));
+    return this.suppression.isSuppressed(s);
+  }
+
+  public markSymbolInvalidForTest(s: string): void {
+    this.suppression.markInvalid(s);
   }
 
   public normalizeSymbol(raw: string): string {
@@ -137,11 +147,19 @@ export class SafeTradeService {
     symbol: string,
     options: CryptoNetworkOptions
   ): Promise<MarketItem | null> {
-    const market = this.normalizeSymbol(symbol);
-    if (!market) return null;
+    return (await this.fetchSingleQuoteWithResult(symbol, options)).item;
+  }
 
-    if (this.isSymbolInvalid(market)) {
-      return null;
+  /** 单币拉取的内部实现：返回值携带「是否网络/代理级失败」，供 fetchQuotes 聚合，避免共享字段并发互踩 */
+  private async fetchSingleQuoteWithResult(
+    symbol: string,
+    options: CryptoNetworkOptions
+  ): Promise<{ item: MarketItem | null; networkError: boolean }> {
+    const market = this.normalizeSymbol(symbol);
+    if (!market) return { item: null, networkError: false };
+
+    if (this.suppression.isSuppressed(market)) {
+      return { item: null, networkError: false };
     }
 
     const url = `https://safetrade.com/api/v2/trade/public/tickers/${market}`;
@@ -154,57 +172,44 @@ export class SafeTradeService {
         },
       });
 
-      this.symbolFailureCounts.delete(market);
-      return this.parseTicker(symbol, market, resp.data);
+      this.suppression.clearSuppression([market]);
+      return { item: this.parseTicker(symbol, market, resp.data), networkError: false };
     } catch (err: unknown) {
       const errObj = err as { response?: { status?: number }; message?: string } | null;
       const status = errObj?.response?.status;
       if (status === 404 || status === 400) {
-        this.markSymbolInvalid(market);
-      } else {
-        const count = (this.symbolFailureCounts.get(market) || 0) + 1;
-        this.symbolFailureCounts.set(market, count);
-        if (count >= this.MAX_CONSECUTIVE_FAILURES) {
-          this.markSymbolInvalid(market);
-        }
+        this.suppression.markInvalid(market);
+        return { item: null, networkError: false };
       }
+      // 非 400/404：属于网络/代理/超时级别故障，与「标的失效」是两回事，
+      // 必须单独上报，否则批量返回空数组时调用方无法区分「全下架」和「断网」。
+      this.suppression.incrementFailure(market);
       logger.debug(`[SafeTradeService] 获取 ${describeForLog(symbol)} 失败:`, errObj?.message || err);
-      return null;
+      return { item: null, networkError: true };
     }
   }
 
   public async fetchQuotes(
     symbols: string[],
     options: CryptoNetworkOptions = { mode: "proxy", proxyUrl: DEFAULT_PROXY_URL }
-  ): Promise<MarketItem[]> {
-    if (!symbols.length) return [];
+  ): Promise<SafeTradeFetchResult> {
+    if (!symbols.length) return { quotes: [], hadNetworkError: false };
     const cleanSymbols = [...new Set(symbols.filter(Boolean))];
-    const results = await Promise.allSettled(
-      cleanSymbols.map((sym) => this.fetchSingleQuote(sym, options))
+    // 单币并发上限（P3-18）：SafeTrade 每个标的一次 HTTP，数百标的若不限流会瞬时数百路并发。
+    const results = await mapWithConcurrency(cleanSymbols, DEFAULT_CONCURRENCY_LIMIT, (sym) =>
+      this.fetchSingleQuoteWithResult(sym, options)
     );
     const quotes: MarketItem[] = [];
-    for (const res of results) {
-      if (res.status === "fulfilled" && res.value) {
-        quotes.push(res.value);
+    let hadNetworkError = false;
+    for (const r of results) {
+      if (r.item) {
+        quotes.push(r.item);
+      }
+      if (r.networkError) {
+        hadNetworkError = true;
       }
     }
-    return quotes;
+    return { quotes, hadNetworkError };
   }
 
-  private isSymbolInvalid(s: string): boolean {
-    const expireAt = this.invalidSymbols.get(s);
-    if (!expireAt) return false;
-    if (Date.now() > expireAt) {
-      this.invalidSymbols.delete(s);
-      return false;
-    }
-    return true;
-  }
-
-  private markSymbolInvalid(s: string): void {
-    this.invalidSymbols.set(s, Date.now() + this.INVALID_CACHE_TTL);
-    // 同步清零失败计数：否则 TTL 过期恢复后残留计数使单次失败立即再抑制，「连续 N 轮」契约失效
-    this.symbolFailureCounts.delete(s);
-    logger.warn(`[SafeTradeService] 标的 ${describeForLog(s)} 不可用或已下架，已加入临时抑制黑名单(10分钟)`);
-  }
 }

@@ -37,8 +37,10 @@ jobs:
       - name: Verify version & docs sync
         run: npm run sync-version:check
 
+      # 只扫生产依赖。devDependencies 里的 @vscode/vsce / eslint / cross-spawn 等
+      # 来自工具链自身（打包、lint），在运行时不加载，CI 会被它们的 CVE 噪声永久挡住。
       - name: Security audit (npm audit)
-        run: npm audit --audit-level=high
+        run: npm audit --audit-level=high --omit=dev
 
       - name: Run unit tests & coverage report
         run: npm run test:coverage

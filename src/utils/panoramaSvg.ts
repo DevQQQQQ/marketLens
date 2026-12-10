@@ -55,7 +55,9 @@ export function renderDistributionSvg(
   const maxCount = Math.max(...bins.map((b) => b.count), 1);
   const chartHeight = 110;
   const barWidth = 26;
-  const gap = (width - 20 - barWidth * bins.length) / (bins.length - 1);
+  // 9 个 bin 若宽度不足，gap 会被算成负值，导致柱子向左回叠、坐标错乱。
+  // 这里把 gap 钳到 >= 0：宁可柱子紧贴，也不允许出现反向间距。
+  const gap = Math.max(0, (width - 20 - barWidth * bins.length) / (bins.length - 1));
 
   let barsSvg = "";
   for (let i = 0; i < bins.length; i++) {

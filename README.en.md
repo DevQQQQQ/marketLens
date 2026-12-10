@@ -8,7 +8,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/VS_Code-^1.85.0-007ACC?logo=visualstudiocode" alt="VS Code Version">
   <img src="https://img.shields.io/badge/License-MIT-green.svg" alt="License">
-  <img src="https://img.shields.io/badge/Release-v1.4.4-blue.svg" alt="Version">
+  <img src="https://img.shields.io/badge/Release-v1.4.5-blue.svg" alt="Version">
   <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-orange" alt="Platform">
 </p>
 
@@ -182,9 +182,10 @@ Stay focused on your code without watching tickers constantly. Receive accurate,
 - **Independent Section Toggles**:
     - Choose which sections participate in the status bar ticker (`Funds`, `A-Shares`, `HK Stocks`, `US Stocks`, `Binance`, `Alpha`);
     - Example: View all assets in the sidebar, but cycle only US stocks or crypto in the status bar.
-- **Per-Symbol Independent Status Bar Toggle (`toggleStatusBarItem`)**:
-    - Right-click any individual asset and select "Show / Hide in Status Bar" to precisely control whether that single asset appears in the carousel;
-    - Items in the sidebar display an `👁️` indicator to clearly show their status bar visibility.
+- **Carousel Scope Is Per Section**:
+    - As long as a section's ticker switch is on and that market is currently open, **every** asset in the section joins the status bar carousel — no per-symbol setup required;
+    - Sections that are currently closed are excluded entirely (turn off `autoCollapseClosedGroups` in settings to keep them cycling with their closing prices instead);
+    - The legacy per-symbol flag `showInStatusBar` no longer affects the carousel; the `marketlens.toggleStatusBarItem` command is kept but only explains this.
 - **Status Bar Compact Mode (`statusBar.compact`)**:
     - Toggle compact mode in Settings to omit the live price and display only the asset name and change percentage (e.g., `Tencent +1.85%`);
     - Saves up to 50% of horizontal status bar space in VS Code.
@@ -329,7 +330,7 @@ Right-click any item in the watchlist sidebar to access a full suite of producti
 | **🔔 Set Price Alert...** | `marketlens.setAlert` | Wizard-style configuration for price ceiling, floor, or daily move alerts |
 | **💼 Set Holding Cost and Shares...** | `marketlens.setHolding` | Record holding cost basis & shares for floating P&L and portfolio summary |
 | **🏷️ Set Display Alias...** | `marketlens.setAlias` | Set custom alias across tree, tooltips, and status bar ticker |
-| **👁️ Show / Hide in Status Bar** | `marketlens.toggleStatusBarItem` | Independently toggle whether this asset scrolls on the status bar |
+| **👁️ Show / Hide in Status Bar** | `marketlens.toggleStatusBarItem` | No longer per-symbol: the carousel is scoped per section and every asset in an open section participates (command kept for explanation only) |
 | **📋 Copy Symbol / Contract Address** | `marketlens.copyCode` | Copy ticker code or contract address directly to clipboard |
 | **🗑️ Remove** | `marketlens.removeItem` | Safely remove the symbol and clean up memory cache & alert rules |
 

@@ -18,8 +18,8 @@ import {
   type PortfolioSummary,
 } from "../utils/portfolio.ts";
 import { logger } from "../utils/logger.ts";
-import { canEmitUserFeedback, resolveMaskToggle, shouldBlockNodeCommand } from "../utils/maskState.ts";
-import { emitStatusMessage, isMasked, maskIfNeeded } from "../utils/feedback.ts";
+import { canEmitUserFeedback, resolveMaskToggle } from "../utils/maskState.ts";
+import { blockNodeCommand, emitStatusMessage, isMasked, maskIfNeeded } from "../utils/feedback.ts";
 import { checkAndTriggerIpoReminder } from "../services/ipoService.ts";
 
 export interface CommandServices {
@@ -111,11 +111,12 @@ export function registerCommands(
   context.subscriptions.push(
     // 打开设置界面（专属 Webview 控制台面板）
     vscode.commands.registerCommand("marketlens.openSettings", () => {
-      // 老板键守卫：专注模式激活期间静默拒绝打开，且不解除隐身状态、不弹出任何提示。
-      // 设置面板会完整列出用户的自选标的名称，此刻打开等同于自曝关注范围。
-      // 需要查看行情时，请点击活动栏图标（会自动解除专注模式）或再次按下老板键。
-      if (!canEmitUserFeedback(statusBar.isBossKeyActive())) {
-        logger.info("专注模式激活期间拒绝打开设置面板（老板键守卫已生效）");
+      // 脱敏守卫：设置面板会完整列出用户的自选标的名称、持仓与预警规则，
+      // 此刻打开等同于自曝关注范围。判定必须走 feedback.isMasked()——与 showLogs
+      // 同一谓词；只看老板键会让「简洁展示模式」下的命令面板成为漏网入口。
+      // 静默拒绝，不解除隐身、不弹任何提示（后者会把真实行情一并带回）。
+      if (isMasked()) {
+        logger.info("脱敏模式激活期间拒绝打开设置面板（打码守卫已生效）");
         return;
       }
       const extVersion = context.extension?.packageJSON?.version;
@@ -124,8 +125,9 @@ export function registerCommands(
 
     // 打开市场全景行情中心（大盘情绪与板块热力 Webview）
     vscode.commands.registerCommand("marketlens.showMarketPanorama", () => {
-      if (!canEmitUserFeedback(statusBar.isBossKeyActive())) {
-        logger.info("专注模式激活期间拒绝打开行情中心（老板键守卫已生效）");
+      // 同 openSettings：全景面板铺满真实板块名与涨跌幅，简洁展示模式下打开同样自曝
+      if (isMasked()) {
+        logger.info("脱敏模式激活期间拒绝打开行情中心（打码守卫已生效）");
         return;
       }
       MarketPanoramaWebviewPanel.createOrShow(context.extensionUri);
@@ -157,7 +159,7 @@ export function registerCommands(
       "marketlens.sortGroup",
       async (group?: GroupItem) => {
         // 守卫必须覆盖带节点入口：右键/inline 触发时同样不得在老板键激活期弹出含真实分组名的 QuickPick
-        if (shouldBlockNodeCommand(statusBar.isBossKeyActive(), readConfig().maskMode, Boolean(group))) {
+        if (blockNodeCommand(statusBar.isBossKeyActive(), readConfig().maskMode, Boolean(group))) {
           logger.info("专注/简洁展示模式激活期间拒绝设置分组排序（老板键/打码守卫已生效）");
           return;
         }
@@ -344,7 +346,7 @@ export function registerCommands(
 
     // 添加自选（带实时严格校验）
     vscode.commands.registerCommand("marketlens.addItem", async () => {
-      if (shouldBlockNodeCommand(statusBar.isBossKeyActive(), readConfig().maskMode, false)) {
+      if (blockNodeCommand(statusBar.isBossKeyActive(), readConfig().maskMode, false)) {
         logger.info("专注/简洁展示模式激活期间拒绝添加自选标的（老板键/打码守卫已生效）");
         return;
       }
@@ -356,7 +358,7 @@ export function registerCommands(
       "marketlens.pinToTop",
       async (node?: StockItem) => {
         // 老板键激活期间一票否决；简洁展示模式下仅在无 node 分支（命令面板触发会弹出含真实名称+代码的 QuickPick）时静默拒绝。
-        if (shouldBlockNodeCommand(statusBar.isBossKeyActive(), readConfig().maskMode, Boolean(node))) {
+        if (blockNodeCommand(statusBar.isBossKeyActive(), readConfig().maskMode, Boolean(node))) {
           logger.info("专注/简洁展示模式激活期间拒绝置顶标的（老板键/打码守卫已生效）");
           return;
         }
@@ -368,7 +370,7 @@ export function registerCommands(
     vscode.commands.registerCommand(
       "marketlens.removeItem",
       async (node?: StockItem) => {
-        if (shouldBlockNodeCommand(statusBar.isBossKeyActive(), readConfig().maskMode, Boolean(node))) {
+        if (blockNodeCommand(statusBar.isBossKeyActive(), readConfig().maskMode, Boolean(node))) {
           logger.info("专注/简洁展示模式激活期间拒绝删除自选（老板键/打码守卫已生效）");
           return;
         }
@@ -400,7 +402,7 @@ export function registerCommands(
     vscode.commands.registerCommand(
       "marketlens.setAlert",
       async (node?: StockItem) => {
-        if (shouldBlockNodeCommand(statusBar.isBossKeyActive(), readConfig().maskMode, Boolean(node))) {
+        if (blockNodeCommand(statusBar.isBossKeyActive(), readConfig().maskMode, Boolean(node))) {
           logger.info("专注/简洁展示模式激活期间拒绝设置预警（老板键/打码守卫已生效）");
           return;
         }
@@ -412,7 +414,7 @@ export function registerCommands(
     vscode.commands.registerCommand(
       "marketlens.setHolding",
       async (node?: StockItem) => {
-        if (shouldBlockNodeCommand(statusBar.isBossKeyActive(), readConfig().maskMode, Boolean(node))) {
+        if (blockNodeCommand(statusBar.isBossKeyActive(), readConfig().maskMode, Boolean(node))) {
           logger.info("专注/简洁展示模式激活期间拒绝设置持仓（老板键/打码守卫已生效）");
           return;
         }
@@ -424,7 +426,7 @@ export function registerCommands(
     vscode.commands.registerCommand(
       "marketlens.toggleStatusBarItem",
       async (node?: StockItem) => {
-        if (shouldBlockNodeCommand(statusBar.isBossKeyActive(), readConfig().maskMode, Boolean(node))) {
+        if (blockNodeCommand(statusBar.isBossKeyActive(), readConfig().maskMode, Boolean(node))) {
           logger.info("专注/简洁展示模式激活期间拒绝修改状态栏轮播（老板键/打码守卫已生效）");
           return;
         }
@@ -436,7 +438,7 @@ export function registerCommands(
     vscode.commands.registerCommand(
       "marketlens.setAlias",
       async (node?: StockItem) => {
-        if (shouldBlockNodeCommand(statusBar.isBossKeyActive(), readConfig().maskMode, Boolean(node))) {
+        if (blockNodeCommand(statusBar.isBossKeyActive(), readConfig().maskMode, Boolean(node))) {
           logger.info("专注/简洁展示模式激活期间拒绝修改标的别名（老板键/打码守卫已生效）");
           return;
         }
@@ -489,7 +491,7 @@ export function registerCommands(
       "marketlens.copyCode",
       async (target?: string | StockItem) => {
         // 剪贴板写入本身就是真实数据出口：老板键激活期一律静默拒绝，与其他节点命令同一守卫口径
-        if (shouldBlockNodeCommand(statusBar.isBossKeyActive(), readConfig().maskMode, Boolean(target && typeof target === "object"))) {
+        if (blockNodeCommand(statusBar.isBossKeyActive(), readConfig().maskMode, Boolean(target && typeof target === "object"))) {
           logger.info("脱敏模式激活期间拒绝复制标的代码（老板键/打码守卫已生效）");
           return;
         }
@@ -505,8 +507,7 @@ export function registerCommands(
           // 右键菜单传入 StockItem
           const isAlpha =
             target.item?.type === "ALPHA_TOKEN" ||
-            target.item?.type === "BSC_TOKEN" ||
-            target.item?.chain !== undefined;
+            target.item?.type === "BSC_TOKEN";
           if (isAlpha) {
             textToCopy = target.item?.id || target.confSymbol || "";
             label = "合约地址";

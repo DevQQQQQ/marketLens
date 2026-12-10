@@ -25,8 +25,10 @@ import {
 } from "../src/services/network.ts";
 import { fetchASharePanorama, fetchCryptoPanorama } from "../src/services/panoramaService.ts";
 import { computePortfolioSummary, toBaseCurrency, isFiatConvertibleCurrency } from "../src/utils/portfolio.ts";
-import { currencyPrefix, currencySuffix, extractStatusBarQuotes } from "../src/utils/symbolHelper.ts";
-import type { HoldingItemQuote } from "../src/utils/symbolHelper.ts";
+import { extractStatusBarQuotes } from "../src/utils/statusBarQuotes.ts";
+import type { HoldingItemQuote } from "../src/utils/holdingQuotes.ts";
+import { currencyPrefix, currencySuffix } from "../src/utils/format.ts";
+
 import { searchSymbols, resetSearchCacheForTesting } from "../src/services/symbolSearchService.ts";
 import {
   validateBackupData,
@@ -115,18 +117,17 @@ void test("OPT-4 BinanceService.pruneInactiveSymbols - 仅保留当前自选的�
 
 void test("OPT-4 DexScreenerService.pruneInactiveAddresses - 抑制与失败计数同步修剪（小写键匹配）", () => {
   const dex = new DexScreenerService();
-  const internals = dex as unknown as {
-    invalidAddresses: Map<string, number>;
-    addressFailureCounts: Map<string, number>;
-  };
-  internals.invalidAddresses.set("0xold", Date.now() + 60_000);
-  internals.invalidAddresses.set("0xkeep", Date.now() + 60_000);
-  internals.addressFailureCounts.set("0xold", 1);
+  const supp = (dex as unknown as {
+    suppression: { invalid: Map<string, number>; failureCounts: Map<string, number> };
+  }).suppression;
+  supp.invalid.set("0xold", Date.now() + 60_000);
+  supp.invalid.set("0xkeep", Date.now() + 60_000);
+  supp.failureCounts.set("0xold", 1);
 
   dex.pruneInactiveAddresses(["0xKEEP"]);
   assert.strictEqual(dex.isAddressSuppressed("0xold"), false);
   assert.strictEqual(dex.isAddressSuppressed("0xkeep"), true);
-  assert.strictEqual(internals.addressFailureCounts.has("0xold"), false, "失败计数必须与抑制同步修剪");
+  assert.strictEqual(supp.failureCounts.has("0xold"), false, "失败计数必须与抑制同步修剪");
 });
 
 void test("OPT-4 调度器仅在全量刷新路径按完整自选修剪（源码契约）", () => {
@@ -460,6 +461,61 @@ void test("Binance ?type=MINI 轻量报文 - 无 priceChangePercent 时按 openP
   }
 });
 
+void test("fearGreed 解析 - 合法 0 分保留、越界/非数值回退 50、timestamp 独立校验", async () => {
+  // 1. 合法 0 分：旧 `parseInt(...) || 50` 会把 0 误判为缺失，修复后必须保留 0
+  setCustomHttpExecutor(async (opts) => {
+    const url = String(opts.url ?? "");
+    if (url.includes("alternative.me")) {
+      return ok({ data: [
+        { value: "0", value_classification: "Extreme Fear", timestamp: "1700000000" },
+        { value: "12", value_classification: "Extreme Fear", timestamp: "1699999900" },
+      ] });
+    }
+    if (url.includes("binance")) return ok([]);
+    return ok({});
+  });
+  try {
+    const zero = await fetchCryptoPanorama();
+    assert.strictEqual(zero.fearGreed.score, 0, "合法 0 分必须保留，不得回退默认 50");
+    assert.strictEqual(zero.fearGreed.previousClose, 12);
+    assert.strictEqual(zero.fearGreed.timestamp, 1700000000 * 1000);
+  } finally {
+    setCustomHttpExecutor(undefined);
+  }
+
+  // 2. 越界与非数值：必须回退默认 50 / Neutral
+  setCustomHttpExecutor(async (opts) => {
+    const url = String(opts.url ?? "");
+    if (url.includes("alternative.me")) {
+      return ok({ data: [{ value: "101", value_classification: "Greed", timestamp: "1700000000" }] });
+    }
+    if (url.includes("binance")) return ok([]);
+    return ok({});
+  });
+  try {
+    const overflow = await fetchCryptoPanorama();
+    assert.strictEqual(overflow.fearGreed.score, 50, "越界值必须回退默认 50");
+  } finally {
+    setCustomHttpExecutor(undefined);
+  }
+
+  setCustomHttpExecutor(async (opts) => {
+    const url = String(opts.url ?? "");
+    if (url.includes("alternative.me")) {
+      return ok({ data: [{ value: "abc", value_classification: 123, timestamp: "1700000000" }] });
+    }
+    if (url.includes("binance")) return ok([]);
+    return ok({});
+  });
+  try {
+    const garbage = await fetchCryptoPanorama();
+    assert.strictEqual(garbage.fearGreed.score, 50, "非数值必须回退默认 50");
+    assert.strictEqual(garbage.fearGreed.classification, "Neutral", "非字符串分类必须回退 Neutral");
+  } finally {
+    setCustomHttpExecutor(undefined);
+  }
+});
+
 // ── OPT-9：搜索配置读取异常优雅降级 ────────────────────────────────
 
 void test("OPT-9 searchSymbols - readConfig 抛错时降级为空结果而非 reject", async () => {
@@ -496,7 +552,13 @@ void test("OPT-10 extractStatusBarQuotes - hk00700 / 00700 同一标的不得重
 // ── OPT-10：全景面板 switchTab 白名单 / resize 有限值 / 隐藏停轮询 ──
 
 void test("OPT-10 全景面板 - 非法 tab 拒绝、resize 非有限值拒绝、隐藏停轮询回前台恢复", async (t) => {
-  t.mock.timers.enable({ apis: ["setInterval"] });
+  // Node 20.4+ 的 MockTimers.enable 才支持对象形式 { apis }；@types/node 18 只声明了数组形式 enable(timers?)。
+  // 数组形式在 Node 20.4+ 已废弃且会遗留 pending timer（表现为 cancelledByParent），故运行时必须保留对象形式。
+  // 用精确类型断言只放宽 enable 的入参形式，不用 as any 以免全量放行其余类型检查（避免未来被误改回数组形式再踩坑）。
+  const mockTimers = t.mock.timers as unknown as {
+    enable(opts?: { apis?: Array<"setTimeout" | "setInterval" | "setImmediate" | "Date"> }): void;
+  };
+  mockTimers.enable({ apis: ["setInterval"] });
 
   const msgListeners: Array<(msg: any) => any> = [];
   const stateListeners: Array<(e?: any) => any> = [];
@@ -661,6 +723,9 @@ void test("OPT-10 汇率 TTL 时钟回拨不节流 / 落盘失败兜底（源码
 
   const ops = read("src/watchlistOps.ts");
   assert.ok(ops.includes("清除预警失败"), "setAlert 清除分支持久化失败必须回显");
-  assert.ok(ops.includes("切换状态栏轮播失败"), "toggleStatusBarItem 持久化失败必须回显");
+  assert.ok(
+    ops.includes("底部状态栏轮播现在按分组生效"),
+    "逐标的开关已失效，toggleStatusBarItem 必须明确告知用户而不是静默无响应"
+  );
   assert.ok(ops.includes("设置别名失败"), "setAlias 持久化失败必须回显");
 });

@@ -2,7 +2,7 @@
 // 在线实时汇率拉取服务（新浪财经外汇接口），供持仓总账跨币种折算使用。
 // 失败/失真时返回 undefined，由调用方静默回退 portfolio.ts 的静态参考值（§5.2 外部数据消毒）。
 import { smartNetworkGet } from "./network.ts";
-import { decodeGbk } from "../utils/symbolHelper.ts";
+import { decodeGbk } from "../utils/encoding.ts";
 import { readConfig } from "../utils/config.ts";
 import { logger } from "../utils/logger.ts";
 import type { LiveFxRates } from "../utils/portfolio.ts";
@@ -25,7 +25,7 @@ const FX_FALLBACK_FIELD_INDEX = 1;
 export function extractFxPrice(text: string, code: string): number | undefined {
   const match = text.match(new RegExp(`hq_str_${code}="([^"]*)"`));
   if (!match) return undefined;
-  const fields = match[1].split(",");
+  const fields = (match[1] ?? "").split(",");
   const raw =
     fields.length > FX_PRICE_FIELD_INDEX ? fields[FX_PRICE_FIELD_INDEX] : undefined;
   let n = parseFxFloat(raw);

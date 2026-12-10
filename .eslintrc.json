@@ -43,5 +43,13 @@
     "out",
     "**/*.d.ts",
     "node_modules"
+  ],
+  "overrides": [
+    {
+      "files": ["src/**/*.ts"],
+      "rules": {
+        "@typescript-eslint/no-explicit-any": "error"
+      }
+    }
   ]
 }

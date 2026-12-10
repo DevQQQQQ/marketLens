@@ -5,6 +5,7 @@
 import { smartNetworkGet } from "./network.ts";
 import type { CryptoNetworkOptions } from "./network.ts";
 import { extractFxPrice } from "./fxRateService.ts";
+import { logger, describeErrorForLog } from "../utils/logger.ts";
 import {
   getZonedTimeParts,
   isAShareHoliday,
@@ -14,7 +15,7 @@ import {
   isUSHoliday,
   isUSMarketOpen,
 } from "../utils/marketHours.ts";
-import { decodeGbk } from "../utils/symbolHelper.ts";
+import { decodeGbk } from "../utils/encoding.ts";
 import type { MarketDistributionBins, FearGreedData } from "../utils/panoramaSvg.ts";
 import type { TreemapInputItem } from "../utils/treemap.ts";
 
@@ -139,7 +140,7 @@ export async function fetchASharePanorama(
       Referer: "https://quote.eastmoney.com/",
     },
     timeout: 5000,
-  }).catch(() => undefined);
+  }).catch((e) => { logger.warn("panorama eastmoney ulist fetch failed", { reason: describeErrorForLog(e) }); return undefined; });
 
   const clistUrl =
     "https://push2.eastmoney.com/api/qt/clist/get?pn=1&pz=80&po=1&np=1&ut=bd1d9ddb04089700cf9c27f6f7426281&fltt=2&invt=2&fid=f6&fs=m:90+t:2+f:!50&fields=f12,f14,f2,f3,f62,f6";
@@ -160,7 +161,7 @@ export async function fetchASharePanorama(
       Referer: "https://quote.eastmoney.com/center/boardlist.html?industry_board",
     },
     timeout: 5000,
-  }).catch(() => undefined);
+  }).catch((e) => { logger.warn("panorama eastmoney clist fetch failed", { reason: describeErrorForLog(e) }); return undefined; });
 
   // 涨跌停专题池获取精准真实涨跌停家数；异常或非交易时段自动平滑回退
   const ztUrl = "https://push2ex.eastmoney.com/getTopicZTPool?ut=7eea3ed0793160c760e83a0c0914a873&dpt=wz.ztzt&Pageindex=0&pagesize=1";
@@ -184,7 +185,7 @@ export async function fetchASharePanorama(
   const aIndexReq = smartNetworkGet<ArrayBuffer>(aIndexUrl, options, {
     responseType: "arraybuffer",
     timeout: 5000,
-  }).catch(() => undefined);
+  }).catch((e) => { logger.warn("panorama tencent a-share index fetch failed", { reason: describeErrorForLog(e) }); return undefined; });
 
   // 1. 两市大盘统计 (上证 1.000001, 深证 0.399001)
   const ulistResp = await ulistReq;
@@ -343,7 +344,7 @@ export async function fetchCryptoPanorama(
       value_classification: string;
       timestamp: string;
     }>;
-  }>(fngUrl, options, { timeout: 4000 }).catch(() => undefined);
+  }>(fngUrl, options, { timeout: 4000 }).catch((e) => { logger.warn("panorama fear&greed fetch failed", { reason: describeErrorForLog(e) }); return undefined; });
 
   // 2. Binance 现货主流币 24hr Ticker
   const TARGET_SYMBOLS = new Set([
@@ -383,7 +384,7 @@ export async function fetchCryptoPanorama(
       priceChangePercent?: string;
       quoteVolume: string;
     }>
-  >(binanceUrl, options, { timeout: 8000 }).catch(() => undefined);
+  >(binanceUrl, options, { timeout: 8000 }).catch((e) => { logger.warn("panorama binance ticker fetch failed", { reason: describeErrorForLog(e) }); return undefined; });
 
   const fngResp = await fngReq;
   const fngList = fngResp?.data?.data;
@@ -392,12 +393,26 @@ export async function fetchCryptoPanorama(
     const prev = fngList[1];
     const week = fngList[6];
 
+    // 外部 JSON 的 value 不可信：必须是 0~100 的有限整数才采信，否则回退默认 50。
+    // 旧版 `parseInt(...) || 50` 会把合法的 0 分也当成缺失，且 NaN/越界值会直接污染 SVG 文案。
+    const toFearGreedScore = (raw: unknown): number | undefined => {
+      const n = typeof raw === "number" ? raw : Number.parseInt(String(raw ?? ""), 10);
+      return Number.isInteger(n) && n >= 0 && n <= 100 ? n : undefined;
+    };
+    const curScore = toFearGreedScore(cur.value) ?? 50;
+    const prevScore = prev ? toFearGreedScore(prev.value) : undefined;
+    const weekScore = week ? toFearGreedScore(week.value) : undefined;
+
+    // timestamp 是 Unix 秒时间戳（远大于 100），不能用 score 校验器；单独验整型，非法则回退当前时间。
+    const rawTs = Number.parseInt(String(cur.timestamp ?? ""), 10);
+    const ts = Number.isInteger(rawTs) && rawTs > 0 ? rawTs * 1000 : Date.now();
+
     fearGreed = {
-      score: parseInt(cur.value, 10) || 50,
-      classification: cur.value_classification || "Neutral",
-      timestamp: parseInt(cur.timestamp, 10) * 1000,
-      previousClose: prev ? parseInt(prev.value, 10) : undefined,
-      oneWeekAgo: week ? parseInt(week.value, 10) : undefined,
+      score: curScore,
+      classification: typeof cur.value_classification === "string" ? cur.value_classification : "Neutral",
+      timestamp: ts,
+      previousClose: prevScore,
+      oneWeekAgo: weekScore,
     };
   }
 
@@ -660,7 +675,7 @@ export async function fetchGlobalPanorama(
   const tencentReq = smartNetworkGet<ArrayBuffer>(url, options, {
     responseType: "arraybuffer",
     timeout: 5000,
-  }).catch(() => undefined);
+  }).catch((e) => { logger.warn("panorama global tencent indices fetch failed", { reason: describeErrorForLog(e) }); return undefined; });
   const sinaKeys = [
     ...GLOBAL_SINA_INDICES.map((item) => item.key),
     "hf_GC",
@@ -676,7 +691,7 @@ export async function fetchGlobalPanorama(
     responseType: "arraybuffer",
     timeout: 5000,
     headers: { Referer: "https://finance.sina.com.cn/" },
-  }).catch(() => undefined);
+  }).catch((e) => { logger.warn("panorama global sina indices fetch failed", { reason: describeErrorForLog(e) }); return undefined; });
 
   const indices: IndexCardItem[] = [];
   const tencentResp = await tencentReq;

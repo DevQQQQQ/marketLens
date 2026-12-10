@@ -1,8 +1,9 @@
 // src/services/tencentBaseService.ts
 import type { MarketItem } from "../types";
 import { smartNetworkGet } from "./network.ts";
-import { logger, describeForLog } from "../utils/logger.ts";
-import { chunkArray, decodeGbk } from "../utils/symbolHelper.ts";
+import { logger, describeForLog, describeListForLog } from "../utils/logger.ts";
+import { chunkArray } from "../utils/array.ts";
+import { decodeGbk } from "../utils/encoding.ts";
 
 /**
  * 腾讯报文「字段不足」守卫的最小字段数（三个腾讯服务共用的**单一真相源**）。
@@ -165,8 +166,12 @@ export abstract class TencentBaseService {
       this.failoverUntilMs = 0;
       return { items, hadError: false };
     } catch (err) {
+      // 解析失败 ≠ 主源网络故障：报文已成功取回，只是字段/编码异常，说明腾讯主源是通的。
+      // 若把解析异常也走 handlePrimaryFailure，会错误累积连续失败计数，把「腾讯正常返回但偶发坏包」
+      // 误判成「主源不可达」并切到新浪备用源，反而丢弃了可用的主源数据。
+      // 这里只按「本批次失败」上报，不推进 failover 计数，也不触发备用源熔断。
       logger.error(`[${this.serviceName}] fetchBatch parse error:`, err);
-      return this.handlePrimaryFailure(batch, options);
+      return { items: [], hadError: true };
     }
   }
 
@@ -200,6 +205,15 @@ export abstract class TencentBaseService {
       return { items: [], hadError: true };
     }
 
+    // 备用源无法映射的代码本轮必然无报价。若仍上报 hadError: false，调度器与板块故障计数会把
+    // 「部分标的静默缺失」当成整轮成功，用户既看不到报价也收不到通道异常提示。
+    const unmapped = batch.filter((c) => this.toSinaCode(c) === null);
+    if (unmapped.length > 0) {
+      logger.warn(
+        `[${this.serviceName}] 新浪备用源无法映射 ${describeListForLog(unmapped)}，这些标的本轮无报价`
+      );
+    }
+
     const url = `https://hq.sinajs.cn/list=${sinaCodes.join(",")}`;
     try {
       const response = await smartNetworkGet<ArrayBuffer>(url, options, {
@@ -214,7 +228,7 @@ export abstract class TencentBaseService {
       if (items.length === 0) {
         return { items: [], hadError: true };
       }
-      return { items, hadError: false };
+      return { items, hadError: unmapped.length > 0 };
     } catch (err) {
       logger.error(`[${this.serviceName}] Sina fallback fetch error:`, err);
       return { items: [], hadError: true };
@@ -260,6 +274,20 @@ export abstract class TencentBaseService {
           changePct: Number(expectedPct.toFixed(2)),
         };
       }
+    }
+
+    // prevClose 缺失（0 / NaN）时无法由价格反推涨跌，上游又可能压根没给涨跌字段：
+    // A 股报文解析就固定传入 Number.NaN。若把 NaN 原样返回，它会一路穿过缓存落盘变成 null，
+    // UI 侧对 null.toFixed() 直接抛 TypeError，打断整条列表渲染（§5.5 不得让缺失值伪装成真实零值
+    // 的例外情形：此处缺失的是「涨跌」，中性 0 不会伪造出错误的涨跌方向，且是唯一能安全渲染的值）。
+    if (!Number.isFinite(changeAmt) || !Number.isFinite(changePct)) {
+      logger.warn(
+        `[${this.serviceName}] 标的 ${describeForLog(fullCode)} 缺少昨收/涨跌字段，涨跌已收敛为 0 以避免 NaN 污染下游`
+      );
+      return {
+        changeAmt: Number.isFinite(changeAmt) ? changeAmt : 0,
+        changePct: Number.isFinite(changePct) ? changePct : 0,
+      };
     }
     return { changeAmt, changePct };
   }

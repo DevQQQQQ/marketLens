@@ -1,7 +1,8 @@
 // src/services/symbolSearchService.ts
 import { smartNetworkGet } from "./network.ts";
 import { readConfig } from "../utils/config.ts";
-import { decodeGbk, isContractAddress } from "../utils/symbolHelper.ts";
+import { decodeGbk } from "../utils/encoding.ts";
+import { isContractAddress, stripUSExchangeSuffix } from "../utils/symbolIdentity.ts";
 import { logger, describeForLog } from "../utils/logger.ts";
 
 /** 搜索命中结果条目 */
@@ -24,11 +25,17 @@ interface CacheEntry {
 }
 const SEARCH_CACHE_TTL_MS = 60 * 1000;
 const MAX_SEARCH_CACHE_SIZE = 200;
-const _searchCache = new Map<string, CacheEntry>();
+/** 搜索服务运行时状态：集中管理模块级可变缓存，便于统一重置与测试隔离。 */
+interface SymbolSearchRuntimeState {
+  searchCache: Map<string, CacheEntry>;
+}
+const state: SymbolSearchRuntimeState = {
+  searchCache: new Map<string, CacheEntry>(),
+};
 
 /** 重置搜索缓存（供测试使用） */
 export function resetSearchCacheForTesting(): void {
-  _searchCache.clear();
+  state.searchCache.clear();
 }
 
 /** 解码腾讯接口返回的 Unicode 转义字符 (如 \u8d35\u5dde -> 贵州) */
@@ -106,7 +113,11 @@ export function parseSmartboxResponse(rawText: string): SearchResultItem[] {
 
     // 2. 港股市场
     if (market === "hk") {
-      const formattedCode = rawCode.padStart(5, "0");
+      // 港股标的分两类，绝不能一律 padStart(5,"0")：
+      // - 数字代码（00700）才需要补足 5 位；
+      // - 字母指数/衍生代码（HSI、HSTECH）补零会变成 hk00HSI，腾讯接口查不到，
+      //   后续 toSinaCode 也返回 null，用户从搜索框添加恒生指数会得到一个永久空报价。
+      const formattedCode = /^\d+$/.test(rawCode) ? rawCode.padStart(5, "0") : rawCode.toUpperCase();
       const fullSymbol = `hk${formattedCode}`;
       results.push({
         symbol: fullSymbol,
@@ -121,8 +132,10 @@ export function parseSmartboxResponse(rawText: string): SearchResultItem[] {
 
     // 3. 美股市场
     if (market === "us") {
-      // 剔除交易所后缀 (如 .oq, .n, .am, .ps)
-      const ticker = rawCode.replace(/\.(?:oq|n|am|ps|otc)$/i, "").toUpperCase();
+      // 剔除交易所后缀 (如 .oq, .n, .am, .ps)，但保留 BRK.B 这类类股后缀。
+      // 共用 stripUSExchangeSuffix：搜素结果与行情解析必须同一口径，
+      // 否则「搜索到的 BRK.B」与「行情回报的 BRK.B」会被归成不同标的（§5.5）。
+      const ticker = stripUSExchangeSuffix(rawCode).toUpperCase();
       if (!ticker) continue;
       results.push({
         symbol: ticker,
@@ -170,7 +183,7 @@ export async function searchSymbols(
   }
 
   const cacheKey = trimmed.toLowerCase();
-  const cached = _searchCache.get(cacheKey);
+  const cached = state.searchCache.get(cacheKey);
   if (cached && Date.now() - cached.timestamp < SEARCH_CACHE_TTL_MS) {
     return cached.items;
   }
@@ -204,15 +217,15 @@ export async function searchSymbols(
     const items = parseSmartboxResponse(rawText);
 
     // 写入内存短期缓存
-    if (_searchCache.size >= MAX_SEARCH_CACHE_SIZE) {
+    if (state.searchCache.size >= MAX_SEARCH_CACHE_SIZE) {
       // 清除最老的一半条目
-      const keys = Array.from(_searchCache.keys());
+      const keys = Array.from(state.searchCache.keys());
       for (let i = 0; i < Math.floor(keys.length / 2); i++) {
         const k = keys[i];
-        if (k) _searchCache.delete(k);
+        if (k) state.searchCache.delete(k);
       }
     }
-    _searchCache.set(cacheKey, { timestamp: Date.now(), items });
+    state.searchCache.set(cacheKey, { timestamp: Date.now(), items });
 
     return items;
   } catch (err: unknown) {

@@ -86,6 +86,14 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      # tag 触发不重跑 ci.yml，静态门禁必须在发布链上自证（P3-19）：
+      # lint / typecheck / sync-version:check 任一红即中止，避免把未过门禁的提交直接打包发版。
+      - name: Code style check (ESLint)
+        run: npm run lint
+
+      - name: Type check (TypeScript)
+        run: npm run typecheck
+
       - name: Run unit tests
         run: npm test
 

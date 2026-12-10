@@ -2,8 +2,9 @@
 import * as vscode from "vscode";
 import type { MarketLensConfig, MarketSection, MarketClosingSection } from "../types/index.ts";
 import { MARKET_SECTIONS, MARKET_CLOSING_SECTIONS } from "../types/index.ts";
-import { computeStatusBarEnabled, sanitizeAlerts, sanitizeWatchlist } from "./symbolHelper.ts";
-import { getSystemProxyUrl, DEFAULT_PROXY_PORT } from "../services/network.ts";
+
+import { sanitizeAlerts, sanitizeWatchlist } from "./configSanitize.ts";
+import { getSystemProxyUrl, DEFAULT_PROXY_PORT } from "./proxyUrl.ts";
 import { logger } from "./logger.ts";
 
 function getConfiguration(section?: string): vscode.WorkspaceConfiguration {
@@ -157,13 +158,24 @@ export function readConfig(): MarketLensConfig {
   };
 }
 
+/**
+ * 纯算法函数：计算状态栏总控与分板块开关聚合后的最终展示状态
+ * @param explicitStatusBarEnabled 用户是否显式配置了 statusBar.enabled（undefined 表示未显式配置，遵循默认值开启）
+ * @param anyTabsStatusBar 是否至少有一个分板块开启了状态栏轮播
+ */
+export function computeStatusBarEnabled(
+  explicitStatusBarEnabled: boolean | undefined,
+  anyTabsStatusBar: boolean
+): boolean {
+  return explicitStatusBarEnabled !== false && anyTabsStatusBar;
+}
+
 export {
   getWatchlistFingerprint,
-  computeStatusBarEnabled,
   sanitizeWatchlist,
   sanitizeAlerts,
   applyAlertRuleDelta,
-} from "./symbolHelper.ts";
+} from "./configSanitize.ts";
 
 /**
  * 板块六项枚举的**唯一真相源**位于 `src/types/index.ts`（`MARKET_SECTIONS as const`）。

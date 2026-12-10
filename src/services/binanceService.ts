@@ -1,8 +1,11 @@
 // src/services/binanceService.ts
 import type { MarketItem } from "../types";
-import { cryptoGet, DEFAULT_PROXY_URL, type CryptoNetworkOptions } from "./network.ts";
-import { logger, describeForLog, describeListForLog } from "../utils/logger.ts";
-import { chunkArray } from "../utils/symbolHelper.ts";
+import { cryptoGet, type CryptoNetworkOptions } from "./network.ts";
+import { DEFAULT_PROXY_URL } from "../utils/proxyUrl.ts";
+import { logger, describeListForLog } from "../utils/logger.ts";
+import { chunkArray } from "../utils/array.ts";
+import { mapWithConcurrency, DEFAULT_CONCURRENCY_LIMIT } from "../utils/concurrency.ts";
+import { InvalidSymbolCache } from "../utils/invalidSymbolCache.ts";
 
 export interface BinanceTicker24hr {
   symbol: string;
@@ -20,53 +23,42 @@ export interface BinanceTicker24hr {
 /** 币安现货常见计价资产后缀（显示名拆分与计价币种识别共用同一列表） */
 const QUOTE_ASSETS = ["USDT", "USDC", "FDUSD", "BUSD", "BTC", "ETH"] as const;
 
-export class BinanceService {
-  // 记录已被确认失效（返回 400 或下架）的 symbol，避免每轮轮询都导致批量接口 400 并引发降级风暴
-  private invalidSymbols = new Map<string, number>();
-  private readonly INVALID_CACHE_TTL = 10 * 60 * 1000; // 10分钟后允许重新探测一次
+/** fetchQuotes 的结果：行情 + 本次调用是否发生网络/代理级失败（区别于「币对下架返回 400」） */
+export interface BinanceFetchResult {
+  quotes: MarketItem[];
+  hadNetworkError: boolean;
+}
 
-  // 记录单币降级时的连续失败次数，防止坏币因超时/网络故障未返回 400 导致每轮反复重演 N 次单查
-  private symbolFailureCounts = new Map<string, number>();
-  private readonly MAX_CONSECUTIVE_FAILURES = 3;
+export class BinanceService {
+  /** 无效标的临时抑制缓存（下架/400/连续超时） */
+  private readonly suppression = new InvalidSymbolCache({
+    maxConsecutiveFailures: 3,
+    normalize: (raw) => this.normalizeSymbol(raw),
+    serviceTag: "[BinanceService]",
+  });
+
   private readonly CHUNK_SIZE = 50;
 
   public clearInvalidCache(): void {
-    this.invalidSymbols.clear();
-    this.symbolFailureCounts.clear();
+    this.suppression.clear();
+  }
+
+  /** 清除指定标的的临时失效抑制与失败计数（用于 TTL 内重新添加的标的立即重试，P2-4） */
+  public clearSuppression(symbols: readonly string[]): void {
+    this.suppression.clearSuppression(symbols);
   }
 
   /** 修剪已不在当前自选中的标的的抑制与失败计数，防止 Map 随历史标的无界增长 */
   public pruneInactiveSymbols(activeSymbols: readonly string[]): void {
-    const active = new Set(activeSymbols.map((s) => this.normalizeSymbol(s)));
-    for (const key of this.invalidSymbols.keys()) {
-      if (!active.has(key)) this.invalidSymbols.delete(key);
-    }
-    for (const key of this.symbolFailureCounts.keys()) {
-      if (!active.has(key)) this.symbolFailureCounts.delete(key);
-    }
+    this.suppression.pruneInactive(activeSymbols);
   }
 
   public isSymbolSuppressed(s: string): boolean {
-    return this.isSymbolInvalid(s);
+    return this.suppression.isSuppressed(s);
   }
 
   public markSymbolInvalidForTest(s: string): void {
-    this.markSymbolInvalid(s);
-  }
-
-  private isSymbolInvalid(s: string): boolean {
-    const expireAt = this.invalidSymbols.get(s);
-    if (!expireAt) return false;
-    if (Date.now() > expireAt) {
-      this.invalidSymbols.delete(s);
-      return false;
-    }
-    return true;
-  }
-
-  private markSymbolInvalid(s: string): void {
-    this.invalidSymbols.set(s, Date.now() + this.INVALID_CACHE_TTL);
-    logger.warn(`[BinanceService] 标的 ${describeForLog(s)} 在币安不可用或已下架，已加入临时抑制黑名单(10分钟)`);
+    this.suppression.markInvalid(s);
   }
 
   public normalizeSymbol(raw: string): string {
@@ -119,27 +111,39 @@ export class BinanceService {
   async fetchQuotes(
     symbols: string[],
     options: CryptoNetworkOptions = { mode: "proxy", proxyUrl: DEFAULT_PROXY_URL }
-  ): Promise<MarketItem[]> {
-    if (!symbols.length) { return []; }
+  ): Promise<BinanceFetchResult> {
+    if (!symbols.length) { return { quotes: [], hadNetworkError: false }; }
 
     const cleanSymbols = [...new Set(symbols.map((s) => this.normalizeSymbol(s)).filter(Boolean))];
-    if (!cleanSymbols.length) { return []; }
+    if (!cleanSymbols.length) { return { quotes: [], hadNetworkError: false }; }
 
     // 过滤掉当前仍在抑制期内的失效币种，保证批量接口可以一次性成功
-    const activeSymbols = cleanSymbols.filter((s) => !this.isSymbolInvalid(s));
-    if (!activeSymbols.length) { return []; }
+    const activeSymbols = cleanSymbols.filter((s) => !this.suppression.isSuppressed(s));
+    if (!activeSymbols.length) { return { quotes: [], hadNetworkError: false }; }
 
     const chunks = chunkArray(activeSymbols, this.CHUNK_SIZE);
-    const chunkPromises = chunks.map((batch) => this.fetchBatch(batch, options));
-    const results = await Promise.all(chunkPromises);
-    return results.flat();
+    // 分片并发上限（P3-18）：数百币对按 50/批切分后仍有若干批，用信号量把在飞批次钳制在 8 路，
+    // 避免极端自选规模下打满本地 socket 与上游连接池。
+    const results = await mapWithConcurrency(chunks, DEFAULT_CONCURRENCY_LIMIT, (batch) =>
+      this.fetchBatch(batch, options)
+    );
+
+    const quotes: MarketItem[] = [];
+    let hadNetworkError = false;
+    for (const r of results) {
+      quotes.push(...r.quotes);
+      if (r.hadNetworkError) {
+        hadNetworkError = true;
+      }
+    }
+    return { quotes, hadNetworkError };
   }
 
   private async fetchBatch(
     activeSymbols: string[],
     options: CryptoNetworkOptions
-  ): Promise<MarketItem[]> {
-    if (!activeSymbols.length) { return []; }
+  ): Promise<BinanceFetchResult> {
+    if (!activeSymbols.length) { return { quotes: [], hadNetworkError: false }; }
 
     const symbolsParam = encodeURIComponent(JSON.stringify(activeSymbols));
     const endpoints = [
@@ -158,11 +162,9 @@ export class BinanceService {
 
         const rawList = Array.isArray(response.data) ? response.data : [response.data];
         // 只清零本批次标的的失败计数：多批次并发时不得互相重置其他批次的坏币累计
-        for (const s of activeSymbols) {
-          this.symbolFailureCounts.delete(s);
-        }
+        this.suppression.clearSuppression(activeSymbols);
 
-        return rawList.map((item) => this.parseTickerItem(item));
+        return { quotes: rawList.map((item) => this.parseTickerItem(item)), hadNetworkError: false };
       } catch (err: unknown) {
         const httpErr = err as { response?: { status?: number }; status?: number } | null | undefined;
         // 只认结构化 HTTP 400：错误消息含 URL/端口/超时数字，字符串匹配 "400" 会把网络故障误判为退市
@@ -176,42 +178,45 @@ export class BinanceService {
     // 若属于网络连接失败、超时或代理未通等网络级故障，直接返回，绝不放大并发重放 N 次单币请求
     if (!is400Error) {
       logger.error("[BinanceService] All endpoints failed (network or proxy error) for: " + describeListForLog(activeSymbols));
-      return [];
+      return { quotes: [], hadNetworkError: true };
     }
 
     // 兜底策略：如果批量查询因某个退市/无效币种导致 400 失败，转为单币并发查询，保障正常币种正常展示并识别出失效币种
+    // 单币并发同样受 8 路信号量约束（P3-18）：一个 400 批次最多 50 个币对，若不限流会瞬时 50 路并发。
     const successfulItems: MarketItem[] = [];
-    await Promise.allSettled(
-      activeSymbols.map(async (s) => {
-        const singleUrl = `https://data-api.binance.vision/api/v3/ticker/24hr?symbol=${encodeURIComponent(s)}`;
-        try {
-          const res = await cryptoGet<BinanceTicker24hr>(singleUrl, options, { timeout: 3500 });
-          const item = res.data;
-          const sym = item.symbol;
-          this.symbolFailureCounts.delete(sym);
-          this.symbolFailureCounts.delete(s);
-          successfulItems.push(this.parseTickerItem(item));
-        } catch (err: unknown) {
-          const httpErr = err as { response?: { status?: number }; status?: number } | null | undefined;
-          const is400 = httpErr?.response?.status === 400 || httpErr?.status === 400;
-          const failCount = (this.symbolFailureCounts.get(s) || 0) + 1;
-          this.symbolFailureCounts.set(s, failCount);
-
-          // 若单币查询明确返回 400（即 Invalid symbol），或连续非 400 失败达到阈值（如连续 3 次超时），
-          // 将其标为失效抑制，防止下轮继续拖垮批量接口引发单查重演风暴
-          if (is400 || failCount >= this.MAX_CONSECUTIVE_FAILURES) {
-            this.markSymbolInvalid(s);
-            this.symbolFailureCounts.delete(s);
-          }
+    // 400 降级路径同样可能整体是网络故障（批量接口的 400 只是个别坏币，但单查时代理已断），
+    // 只有「没有任何一条成功且失败原因不含 400」时才记为网络故障，避免把退市误报成断网。
+    let sawNetworkFailure = false;
+    await mapWithConcurrency(activeSymbols, DEFAULT_CONCURRENCY_LIMIT, async (s) => {
+      const singleUrl = `https://data-api.binance.vision/api/v3/ticker/24hr?symbol=${encodeURIComponent(s)}`;
+      try {
+        const res = await cryptoGet<BinanceTicker24hr>(singleUrl, options, { timeout: 3500 });
+        const item = res.data;
+        const sym = item.symbol;
+        this.suppression.clearSuppression([sym, s]);
+        successfulItems.push(this.parseTickerItem(item));
+      } catch (err: unknown) {
+        const httpErr = err as { response?: { status?: number }; status?: number } | null | undefined;
+        const is400 = httpErr?.response?.status === 400 || httpErr?.status === 400;
+        if (!is400) {
+          sawNetworkFailure = true;
         }
-      })
-    );
+
+        // 若单币查询明确返回 400（即 Invalid symbol），或连续非 400 失败达到阈值（如连续 3 次超时），
+        // 将其标为失效抑制，防止下轮继续拖垮批量接口引发单查重演风暴
+        if (is400) {
+          this.suppression.markInvalid(s);
+        } else {
+          this.suppression.incrementFailure(s);
+        }
+      }
+    });
 
     if (successfulItems.length > 0) {
-      return successfulItems;
+      return { quotes: successfulItems, hadNetworkError: false };
     }
 
     logger.error("[BinanceService] All endpoints and individual fallbacks failed for: " + describeListForLog(activeSymbols));
-    return [];
+    return { quotes: [], hadNetworkError: sawNetworkFailure };
   }
 }

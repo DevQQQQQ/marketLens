@@ -4,9 +4,11 @@
 import * as vscode from "vscode";
 import type { MarketItem } from "../types/index.ts";
 import { getProxyStatus } from "../services/network.ts";
-import { escapeMarkdownInline, toMarkdownCodeSpan, currencyPrefix, currencySuffix, normalizeSymbolKey, type HoldingItemQuote } from "../utils/symbolHelper.ts";
+import type { HoldingItemQuote } from "../utils/holdingQuotes.ts";
+import { normalizeSymbolKey } from "../utils/symbolIdentity.ts";
+import { escapeMarkdownInline, toMarkdownCodeSpan, currencyPrefix, currencySuffix } from "../utils/format.ts";
 import { isDisplayMasked } from "../utils/maskState.ts";
-import { isAShareMarketOpen, isHKMarketOpen, isUSMarketOpen, getHolidayCalendarStatus } from "../utils/marketHours.ts";
+import { isAShareMarketOpen, isHKMarketOpen, isUSMarketOpen, getHolidayCalendarStatus, getUSSession, getUSSessionLabel } from "../utils/marketHours.ts";
 import { closePortfolioHud } from "./portfolioHud.ts";
 import { MarketPanoramaWebviewPanel } from "./panoramaWebview.ts";
 import {
@@ -32,7 +34,9 @@ const CAMO_LABELS = [
 
 /** 把价格伪装成文件大小/构建产物体积 */
 function toCamoPrice(price: number): string {
-  if (price === 0) return "0.0";
+  // 非有限价格（NaN / ±Infinity）不得渲染成 "NaN"，否则伪装态会自曝数据异常。
+  // 上游已尽量保证 price 有限，这里做最后一道兜底：非法值显示为占位 0.0。
+  if (!Number.isFinite(price) || price === 0) return "0.0";
   if (price < 0.001) return `${(price * 1_000_000).toFixed(0)}n`;
   if (price < 1)     return `${(price * 1000).toFixed(1)}m`;
   if (price >= 1e6)  return `${(price / 1e6).toFixed(2)}M`;
@@ -64,11 +68,11 @@ function symbolHash(str: string): number {
 }
 
 function camoLabel(item: MarketItem): string {
-  return CAMO_LABELS[symbolHash(item.id ?? item.symbol) % CAMO_LABELS.length];
+  return CAMO_LABELS[symbolHash(item.id ?? item.symbol) % CAMO_LABELS.length]!;
 }
 
 function camoBranch(item: MarketItem): string {
-  return CAMO_BRANCHES[symbolHash(item.symbol) % CAMO_BRANCHES.length];
+  return CAMO_BRANCHES[symbolHash(item.symbol) % CAMO_BRANCHES.length]!;
 }
 
 /**
@@ -142,6 +146,8 @@ export class StatusBar implements vscode.Disposable {
   private networkBackoffSeconds = 0;
   private tencentFailures = 0;
   private tencentFailedSections: string[] = [];
+  private cryptoFailures = 0;
+  private cryptoFailedSections: string[] = [];
 
   // 轮播
   private carouselIndex = 0;
@@ -200,6 +206,25 @@ export class StatusBar implements vscode.Disposable {
     }
     this.tencentFailures = nextFailures;
     this.tencentFailedSections = [...failedSections];
+    if (!this.bossKeyActive && this.quotes.length > 0 && !this.flashAlertTimer) {
+      this.render();
+    }
+  }
+
+  /**
+   * 同步加密/链上通道（Binance / SafeTrade / Alpha）故障状态。
+   *
+   * 与腾讯通道分开一条：两者故障域不同（走代理 vs 直连腾讯），混在一起会让用户
+   * 按错误方向排查（看到「腾讯行情通道异常」去查腾讯，实际是本地代理挂了）。
+   */
+  setCryptoStatus(consecutiveFailures: number, failedSections: string[] = []): void {
+    const nextFailures = Math.max(0, consecutiveFailures);
+    const nextSections = failedSections.join("、");
+    if (this.cryptoFailures === nextFailures && this.cryptoFailedSections.join("、") === nextSections) {
+      return;
+    }
+    this.cryptoFailures = nextFailures;
+    this.cryptoFailedSections = [...failedSections];
     if (!this.bossKeyActive && this.quotes.length > 0 && !this.flashAlertTimer) {
       this.render();
     }
@@ -265,6 +290,11 @@ export class StatusBar implements vscode.Disposable {
       this.carouselIndex = 0;
     }
     if (this.bossKeyActive) {
+      return;
+    }
+    // 预警闪光期间（flashAlertTimer 未清）保持闪光文案与停轮播状态：只更新底层行情数据，
+    // 不重启轮播、不渲染，避免下一轮行情刷新把 15s 预警闪光顶掉（P2-1）。
+    if (this.flashAlertTimer !== undefined) {
       return;
     }
     this.restartCarousel();
@@ -366,6 +396,10 @@ export class StatusBar implements vscode.Disposable {
   /** 隐藏状态栏 */
   hide(): void {
     this.barItem.hide();
+    // 行情轮播定时器与持仓轮播一样必须在此停掉：否则 hide() 后定时器仍在跑，
+    // 每帧还会把已隐藏的 barItem 重新 show 出来（render() 里会 show），
+    // 造成「隐藏了却隔几秒又自己冒出来」的状态栏幽灵。
+    this.stopCarousel();
     this.stopHoldingCarousel();
     this.holdingBarItem.hide();
   }
@@ -537,7 +571,7 @@ export class StatusBar implements vscode.Disposable {
     let visible: MarketItem[];
     const needCarousel = this.quotes.length > this.inlineMax;
     if (needCarousel) {
-      visible = [this.quotes[this.carouselIndex]]; // 轮播模式：一次显示 1 条
+      visible = [this.quotes[this.carouselIndex]!]; // 轮播模式：一次显示 1 条
     } else {
       visible = this.quotes;                        // 内联模式：全部显示
     }
@@ -553,14 +587,19 @@ export class StatusBar implements vscode.Disposable {
   private renderNormal(visible: MarketItem[], carousel: boolean): void {
     const parts = visible.map((q) => {
       const rawName = q.alias || q.name;
-      const displayName = carousel ? truncateStatusName(rawName) : rawName;
+      // 内联与轮播统一截断：内联模式下未截断的长名称会把状态栏撑得过宽，
+      // 挤占其他条目的显示空间（§ 可用性）。轮播单条展示本就依赖截断控制宽度。
+      const displayName = truncateStatusName(rawName);
+      // 美股在非盘中时段拿到的可能是盘前/盘后/夜盘价，不标注会让用户误读为常规收盘价。
+      // 仅在正常模式取用：伪装态出现「盘前」等于自曝这是一只美股（AGENTS.md §5.4）。
+      const sessionTag = q.type === "US_STOCK" ? `·${getUSSessionLabel(getUSSession())}` : "";
       const sign   = q.changePercent >= 0 ? "+" : "";
       const arrow  = q.changePercent >= 0 ? "▲" : "▼";
       if (this.compactMode) {
-        return `${displayName} ${arrow}${sign}${q.changePercent.toFixed(2)}%`;
+        return `${displayName}${sessionTag} ${arrow}${sign}${q.changePercent.toFixed(2)}%`;
       }
       const price  = toDisplayPrice(q.price);
-      return `${displayName} ${price} ${arrow}${sign}${q.changePercent.toFixed(2)}%`;
+      return `${displayName}${sessionTag} ${price} ${arrow}${sign}${q.changePercent.toFixed(2)}%`;
     });
 
     const progressPrefix = carousel
@@ -599,6 +638,9 @@ export class StatusBar implements vscode.Disposable {
     } else if (this.tencentFailures >= 2 && this.tencentFailedSections.length > 0) {
       tip += `\n⚠️ 腾讯行情通道异常 (${this.tencentFailedSections.join("、")} 连续失败 ${this.tencentFailures} 次)`;
     }
+    if (this.cryptoFailures >= 2 && this.cryptoFailedSections.length > 0) {
+      tip += `\n⚠️ 加密行情通道异常 (${this.cryptoFailedSections.join("、")} 连续失败 ${this.cryptoFailures} 次)`;
+    }
     const calStatus = getHolidayCalendarStatus();
     if (calStatus === "expired") {
       tip += `\n📅 休市日历已超出覆盖年份，请升级插件以防假日误判`;
@@ -614,7 +656,7 @@ export class StatusBar implements vscode.Disposable {
    * 示例：git:(main) build: 79.6k (+21) | dep: 2.5k (-15)  [1/5]
    */
   private renderCamouflage(visible: MarketItem[], carousel: boolean): void {
-    const branch = camoBranch(visible[0]);
+    const branch = camoBranch(visible[0]!);
     const parts = visible.map((q) => {
       const pct = Number.isFinite(q.changePercent) ? q.changePercent : 0;
       const diffLines = Math.round(Math.abs(pct) * 10);
@@ -676,6 +718,10 @@ export class StatusBar implements vscode.Disposable {
     this.stopCarousel();
     this.barItem.text = text;
     this.barItem.show();
+    // 预警闪光期间点击与悬停也必须收敛：不复位 command/tooltip 的话，用户点一下
+    // 或悬停就会进入真实自选看板/看到真实 Tooltip，等于把「闪光」变成「放大」。
+    this.barItem.command = undefined;
+    this.barItem.tooltip = undefined;
 
     this.flashAlertTimer = setTimeout(() => {
       this.flashAlertTimer = undefined;
@@ -762,7 +808,7 @@ export class StatusBar implements vscode.Disposable {
         this.holdingBarItem.hide();
         return;
       }
-      const [primaryCur, primaryData] = entries[0];
+      const [primaryCur, primaryData] = entries[0]!;
       const pSym = currencyPrefix(primaryCur);
       const pSuf = currencySuffix(primaryCur);
       const tSign = primaryData.todayProfit >= 0 ? "+" : "-";
@@ -794,13 +840,11 @@ export class StatusBar implements vscode.Disposable {
       const curSym = currencyPrefix(h.currency);
       const curSuf = currencySuffix(h.currency);
       const profit = (h.price - h.cost) * h.shares;
-      const profitRate = ((h.price - h.cost) / h.cost) * 100;
       const pSign = profit >= 0 ? "+" : "-";
-      const rSign = profitRate >= 0 ? "+" : "-";
       const pFmt = formatPortfolioAmount(profit);
-      const rFmt = Math.abs(profitRate).toFixed(2);
+      const rateText = this.formatHoldingRate(h.cost, h.price, h.shares);
 
-      this.holdingBarItem.text = `$(briefcase) ${h.name}: ${pSign}${curSym}${pFmt}${curSuf} (${rSign}${rFmt}%) [${this.holdingIndex}/${this.holdings.length}]`;
+      this.holdingBarItem.text = `$(briefcase) ${h.name}: ${pSign}${curSym}${pFmt}${curSuf} (${rateText}) [${this.holdingIndex}/${this.holdings.length}]`;
       this.applyHoldingColor(profit > 0, Math.abs(profit) < 0.01);
     }
 
@@ -818,7 +862,7 @@ export class StatusBar implements vscode.Disposable {
     if (entries.length === 0) {
       md.appendMarkdown(`_当前没有标的参与状态栏轮播（板块轮播开关或休市折叠已过滤），本看板与下方明细为空。_\n\n`);
     } else if (entries.length === 1) {
-      const [cur, d] = entries[0];
+      const [cur, d] = entries[0]!;
       const s = currencyPrefix(cur);
       const suf = currencySuffix(cur);
       const tSign = d.todayProfit >= 0 ? "+" : "-";
@@ -875,21 +919,37 @@ export class StatusBar implements vscode.Disposable {
 
     md.appendMarkdown(`---\n**持仓明细（状态栏轮播口径 · 共 ${this.holdings.length} 只标的，当前轮播: ${this.holdingIndex === 0 ? "总览" : `${this.holdingIndex}/${this.holdings.length}`}）**：\n\n`);
     for (let i = 0; i < this.holdings.length; i++) {
-      const h = this.holdings[i];
+      const h = this.holdings[i]!;
       const s = currencyPrefix(h.currency);
       const suf = currencySuffix(h.currency);
       const profit = (h.price - h.cost) * h.shares;
-      const profitRate = ((h.price - h.cost) / h.cost) * 100;
       const pSign = profit >= 0 ? "+" : "-";
-      const rSign = profitRate >= 0 ? "+" : "-";
       const pFmt = formatPortfolioAmount(profit);
-      const rFmt = Math.abs(profitRate).toFixed(2);
+      const rateText = this.formatHoldingRate(h.cost, h.price, h.shares);
       const currentIndicator = this.holdingIndex === i + 1 ? " 👈" : "";
-      md.appendMarkdown(`- **${escapeMarkdownInline(h.name)}** (${toMarkdownCodeSpan(h.symbol)}): 成本 ${s}${toDisplayPrice(h.cost)}${suf} ｜ 现价 ${s}${toDisplayPrice(h.price)}${suf} ｜ 浮盈: **${pSign}${s}${pFmt}${suf} (${rSign}${rFmt}%)**${currentIndicator}\n`);
+      md.appendMarkdown(`- **${escapeMarkdownInline(h.name)}** (${toMarkdownCodeSpan(h.symbol)}): 成本 ${s}${toDisplayPrice(h.cost)}${suf} ｜ 现价 ${s}${toDisplayPrice(h.price)}${suf} ｜ 浮盈: **${pSign}${s}${pFmt}${suf} (${rateText})**${currentIndicator}\n`);
     }
 
     md.appendMarkdown(`\n_点击查看持仓总资产总账 (Alt+P) · 轮播间隔 ${this.holdingInterval}s_`);
     return md;
+  }
+
+  /**
+   * 单标的持仓累计收益率文案：cost=0（零成本赠股，isValidHoldingQuote 允许）时收益率未定义，
+   * 返回 "—" 而非 `±Infinity%`；计算公式复用 deriveTotalProfitRate 唯一出口（P2-2）。
+   */
+  private formatHoldingRate(cost: number, price: number, shares: number): string {
+    const costVal = cost * shares;
+    if (!(costVal > 0)) {
+      return "—";
+    }
+    const rate = deriveTotalProfitRate({
+      marketVal: price * shares,
+      costVal,
+      todayProfit: 0,
+      totalProfit: (price - cost) * shares,
+    });
+    return `${rate >= 0 ? "+" : "-"}${Math.abs(rate).toFixed(2)}%`;
   }
 
   private applyHoldingColor(isProfit: boolean, isZero: boolean): void {

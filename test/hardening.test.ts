@@ -24,7 +24,13 @@ import {
   isHolidayCalendarReliable,
   MAX_COVERED_HOLIDAY_YEAR,
 } from "../src/utils/marketHours.ts";
-import { extractHoldingQuotes } from "../src/utils/symbolHelper.ts";
+import { extractHoldingQuotes } from "../src/utils/holdingQuotes.ts";
+import { extractStatusBarQuotes } from "../src/utils/statusBarQuotes.ts";
+import type { HoldingItemQuote } from "../src/utils/holdingQuotes.ts";
+import { normalizeSymbolKey, stripUSExchangeSuffix } from "../src/utils/symbolIdentity.ts";
+import { USStockService } from "../src/services/usStockService.ts";
+import { parseSmartboxResponse } from "../src/services/symbolSearchService.ts";
+import { DexScreenerService } from "../src/services/dexScreenerService.ts";
 import { computePortfolioSummary } from "../src/utils/portfolio.ts";
 import { scrubUrlsForLog, logger } from "../src/utils/logger.ts";
 import { StatusBar } from "../src/ui/statusBar.ts";
@@ -36,7 +42,7 @@ import {
   refreshPortfolioHudIfVisible,
 } from "../src/ui/portfolioHud.ts";
 import type { MarketItem, WatchlistConfig } from "../src/types/index.ts";
-import type { HoldingItemQuote } from "../src/utils/symbolHelper.ts";
+
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const read = (rel: string): string => fs.readFileSync(path.join(repoRoot, rel), "utf8");
@@ -54,9 +60,9 @@ const holding = (overrides: Partial<HoldingItemQuote> = {}): HoldingItemQuote =>
   ...overrides,
 });
 
-// ── P1-3：Webview 配置写入消毒 ──────────────────────────────────────
+// ── R2026-12-P1-3：Webview 配置写入消毒 ──────────────────────────────────────
 
-void test("P1-3 coerceConfigValue - 数值/枚举/布尔/代理地址四类消毒与白名单拦截", () => {
+void test("R2026-12-P1-3 coerceConfigValue - 数值/枚举/布尔/代理地址四类消毒与白名单拦截", () => {
   assert.deepStrictEqual(coerceConfigValue("refreshInterval", 5000), { ok: true, value: 5000 });
   assert.deepStrictEqual(coerceConfigValue("refreshInterval", 1), { ok: true, value: 1000 }, "下界收敛");
   assert.deepStrictEqual(coerceConfigValue("refreshInterval", 1e9), { ok: true, value: 300000 }, "上界收敛");
@@ -77,7 +83,7 @@ void test("P1-3 coerceConfigValue - 数值/枚举/布尔/代理地址四类消�
   assert.deepStrictEqual(coerceConfigValue("__proto__.polluted", true), { ok: false });
 });
 
-void test("P1-3 消毒范围表与 package.json 元数据一致，且白名单每个键都有分类", () => {
+void test("R2026-12-P1-3 消毒范围表与 package.json 元数据一致，且白名单每个键都有分类", () => {
   const props = readJson("package.json").contributes.configuration.properties as Record<string, any>;
   for (const [key, [min, max]] of Object.entries(NUMERIC_CONFIG_RANGES)) {
     const meta = props[`marketlens.${key}`];
@@ -102,16 +108,16 @@ void test("P1-3 消毒范围表与 package.json 元数据一致，且白名单�
   }
 });
 
-void test("P1-3 updateSetting - 内存镜像与磁盘写入消费同一份已消毒值（源码契约）", () => {
+void test("R2026-12-P1-3 updateSetting - 内存镜像与磁盘写入消费同一份已消毒值（源码契约）", () => {
   const src = read("src/ui/settingsWebview.ts");
   assert.ok(src.includes("const coerced = coerceConfigValue(message.key, message.value)"));
   assert.ok(src.includes("onDidUpdateSetting?.(message.key, value)"), "内存侧不得再用未消毒的 message.value");
   assert.ok(!/cfg\.update\(message\.key, message\.value/.test(src), "磁盘侧不得再直写原始 message.value");
 });
 
-// ── P1-1：备份导出的脱敏守卫 ────────────────────────────────────────
+// ── R2026-12-P1-1：备份导出的脱敏守卫 ────────────────────────────────────────
 
-void test("P1-1 简洁展示模式（maskMode 而非老板键）下导出/导入备份均静默拒绝", async () => {
+void test("R2026-12-P1-1 简洁展示模式（maskMode 而非老板键）下导出/导入备份均静默拒绝", async () => {
   const originalSave = vscode.window.showSaveDialog;
   const originalOpen = vscode.window.showOpenDialog;
   const calls: string[] = [];
@@ -135,15 +141,277 @@ void test("P1-1 简洁展示模式（maskMode 而非老板键）下导出/导入
   }
 });
 
-void test("P1-1 备份守卫与 showLogs / 总账浮窗共用 isMasked() 谓词（源码契约）", () => {
+void test("R2026-12-P1-1 备份守卫与 showLogs / 总账浮窗共用 isMasked() 谓词（源码契约）", () => {
   const src = read("src/utils/backupHelper.ts");
   assert.ok(!src.includes("isBossKeyActive"), "不得退回只判老板键的旧谓词");
   assert.strictEqual((src.match(/if \(isMasked\(\)\)/g) || []).length, 2, "导出与导入两处都要有守卫");
 });
 
-// ── P2-6：备份预警归一化 ───────────────────────────────────────────
+// ── R2026-12-P1-1：命令入口脱敏口径统一 ──────────────────────────────────────
 
-void test("P2-6 validateBackupData - 非有限、非正阈值与危险键统一由 sanitizeAlerts 剔除", () => {
+void test("R2026-12-P1-1 openSettings / showMarketPanorama 与 showLogs 共用 isMasked() 谓词（源码契约）", () => {
+  const src = read("src/commands/index.ts");
+
+  // 这两个命令会铺满真实标的名/持仓/预警规则，只看老板键会让「简洁展示模式」下
+  // 的命令面板成为漏网入口。断言它们不再退回 canEmitUserFeedback(仅老板键) 的旧写法。
+  for (const cmd of ["marketlens.openSettings", "marketlens.showMarketPanorama"]) {
+    const start = src.indexOf(`registerCommand("${cmd}"`);
+    assert.ok(start > 0, `未找到命令 ${cmd}`);
+    const body = src.slice(start, start + 600);
+    assert.ok(body.includes("if (isMasked())"), `${cmd} 必须使用 isMasked() 判定`);
+    assert.ok(!body.includes("canEmitUserFeedback"), `${cmd} 不得退回只判老板键的旧谓词`);
+  }
+});
+
+void test("R2026-12-P1-1 脱敏态下命令入口真实拒绝执行（行为验证）", async () => {
+  // 用模块级谓词直接验证：isMasked() 必须把「简洁展示模式」也算作脱敏，
+  // 而 canEmitUserFeedback(仅老板键) 在同样状态下返回 true —— 这正是旧守卫的漏口。
+  setMaskSnapshotSource(() => ({ bossKeyActive: false, maskMode: true }));
+  try {
+    const { isMasked } = await import("../src/utils/feedback.ts");
+    const { canEmitUserFeedback } = await import("../src/utils/maskState.ts");
+    assert.strictEqual(isMasked(), true, "简洁展示模式必须算作脱敏");
+    assert.strictEqual(
+      canEmitUserFeedback(false),
+      true,
+      "仅判老板键的旧谓词在此状态下会放行，故新守卫必须改用 isMasked()"
+    );
+  } finally {
+    setMaskSnapshotSource(() => ({ bossKeyActive: false, maskMode: false }));
+  }
+});
+
+// ── R2026-12-P1-4：美股类股身份与港股指数代码 ────────────────────────────────
+
+void test("R2026-12-P1-4 stripUSExchangeSuffix - 剥交易所后缀但保留类股点号", () => {
+  assert.strictEqual(stripUSExchangeSuffix("AAPL.OQ"), "AAPL");
+  assert.strictEqual(stripUSExchangeSuffix("IBM.N"), "IBM");
+  assert.strictEqual(stripUSExchangeSuffix("BRK.B.N"), "BRK.B", "只剥末段交易所标识，类股点号必须保留");
+  assert.strictEqual(stripUSExchangeSuffix("BRK.A"), "BRK.A", "类股后缀 B/A 不在交易所白名单内，原样保留");
+  assert.strictEqual(stripUSExchangeSuffix("BF.B"), "BF.B");
+  assert.strictEqual(stripUSExchangeSuffix("TSLA"), "TSLA");
+  assert.strictEqual(stripUSExchangeSuffix(""), "");
+  assert.strictEqual(stripUSExchangeSuffix("  "), "");
+});
+
+void test("R2026-12-P1-4 USStockService - BRK.A 与 BRK.B 不得归一为同一身份", () => {
+  const svc = new USStockService();
+  const mk = (code: string, name: string) => {
+    const f = new Array(70).fill("0");
+    f[0] = "200"; f[1] = name; f[2] = code; f[3] = "100"; f[4] = "100"; f[5] = "100"; f[6] = "1000";
+    f[31] = "0"; f[32] = "0"; f[33] = "100"; f[34] = "100";
+    return `v_us${code.replace(/\./g, "")}="${f.join("~")}";`;
+  };
+
+  const a = svc.parseResponse(mk("BRK.A.N", "Berkshire Hathaway A"));
+  const b = svc.parseResponse(mk("BRK.B.N", "Berkshire Hathaway B"));
+  assert.strictEqual(a[0]?.symbol, "BRK.A");
+  assert.strictEqual(b[0]?.symbol, "BRK.B");
+  assert.notStrictEqual(
+    normalizeSymbolKey(a[0]?.symbol),
+    normalizeSymbolKey(b[0]?.symbol),
+    "BRK.A 与 BRK.B 的标准化身份必须不同，否则自选/预警/别名会互相覆盖"
+  );
+
+  // 普通 ticker 的交易所后缀仍须剥净
+  const apple = svc.parseResponse(mk("AAPL.OQ", "Apple"));
+  assert.strictEqual(apple[0]?.symbol, "AAPL");
+});
+
+void test("R2026-12-P1-4 parseSmartboxResponse - 港股字母指数不得补零成 hk00HSI", () => {
+  const res = parseSmartboxResponse(
+    'v_hint="hk~HSI~\\u6052\\u751f\\u6307\\u6570~HSI~IDX^hk~00700~\\u817e\\u8baf\\u63a7\\u80a1~txkg~GP";'
+  );
+  assert.strictEqual(res[0]?.symbol, "hkHSI", "字母指数代码必须原样大写，补零会得到查不到的 hk00HSI");
+  assert.strictEqual(res[1]?.symbol, "hk00700", "数字代码仍须补足 5 位");
+
+  // 美股类股在搜索侧同样不得被截断
+  const usRes = parseSmartboxResponse('v_hint="us~brk.b.n~\\u4f2f\\u514b\\u5e0c\\u5c14B~bkxeb~GP";');
+  assert.strictEqual(usRes[0]?.symbol, "BRK.B", "搜索侧与行情侧必须同一口径");
+});
+
+// ── R2026-12-P1-5 / R2026-12-P1-6：上游脏数据不得产出 NaN ─────────────────────────────
+
+void test("R2026-12-P1-5 selfHealChange - 昨收缺失时涨跌不得产出 NaN（否则落盘变 null、UI toFixed 抛错）", async () => {
+  const { TencentBaseService } = await import("../src/services/tencentBaseService.ts");
+  // 借子类暴露 protected 方法，避免为测试放宽生产代码可见性
+  class Probe extends TencentBaseService {
+    public readonly serviceName = "Probe";
+    public readonly currency = "CNY" as const;
+    public readonly assetType = "A_SHARE" as const;
+    public parseResponse(): never[] {
+      return [];
+    }
+    public normalizeCode(raw: string): string {
+      return raw;
+    }
+    public heal(price: number, prevClose: number, amt: number, pct: number) {
+      return this.selfHealChange(price, prevClose, amt, pct, "sh600519");
+    }
+  }
+  const probe = new Probe();
+
+  // A 股解析路径固定传入 NaN/NaN（报文无涨跌字段）
+  const noPrev = probe.heal(1800, 0, Number.NaN, Number.NaN);
+  assert.ok(Number.isFinite(noPrev.changeAmt), `changeAmt 不得为 NaN，实得 ${noPrev.changeAmt}`);
+  assert.ok(Number.isFinite(noPrev.changePct), `changePct 不得为 NaN，实得 ${noPrev.changePct}`);
+  assert.strictEqual(noPrev.changePct, 0);
+
+  // 正常三角自洽不受影响
+  const healed = probe.heal(110, 100, Number.NaN, Number.NaN);
+  assert.strictEqual(healed.changeAmt, 10);
+  assert.strictEqual(healed.changePct, 10);
+
+  // 平盘日仍按真实 0 返回，不得被误判成缺失
+  const flat = probe.heal(100, 100, 0, 0);
+  assert.strictEqual(flat.changeAmt, 0);
+  assert.strictEqual(flat.changePct, 0);
+});
+
+void test("R2026-12-P1-6 DexScreener - priceChange.h24 脏值（字符串/NaN）不得污染 changePercent", async () => {
+  const { setCustomHttpExecutor } = await import("../src/services/network.ts");
+  const svc = new DexScreenerService();
+  const addr = "0xbb4CdB9CBd36B01bD1cBaEBF2De08d9173bc095c";
+  const mkResp = (h24: unknown) => ({
+    schemaVersion: "1.0.0",
+    pairs: [
+      {
+        chainId: "bsc",
+        dexId: "pancakeswap",
+        pairAddress: "0x1234567890abcdef1234567890abcdef12345678",
+        baseToken: { address: addr, name: "Doge", symbol: "DOGE" },
+        quoteToken: { address: "0x0000000000000000000000000000000000000000", symbol: "WBNB" },
+        priceUsd: "0.001",
+        priceChange: { h24 },
+        liquidity: { usd: 1000 },
+        volume: { h24: 500 },
+      },
+    ],
+  });
+
+  try {
+    const cases: unknown[] = ["abc", Number.NaN, Number.POSITIVE_INFINITY, null, undefined];
+    for (const dirty of cases) {
+      setCustomHttpExecutor(async () => ({
+        status: 200,
+        statusText: "OK",
+        headers: {},
+        data: mkResp(dirty),
+      }));
+      const items = await svc.fetchQuotes([addr], { mode: "direct" });
+      assert.strictEqual(items.quotes.length, 1, `脏值 ${String(dirty)} 不应丢弃标的`);
+      assert.ok(
+        Number.isFinite(items.quotes[0]?.changePercent),
+        `changePercent 必须有限，脏值 ${String(dirty)} 实得 ${items.quotes[0]?.changePercent}`
+      );
+      assert.strictEqual(items.quotes[0]?.changePercent, 0);
+      if (items.quotes[0]?.open !== undefined) {
+        assert.ok(Number.isFinite(items.quotes[0]!.open), `estimatedOpen 不得为 NaN，脏值 ${String(dirty)}`);
+      }
+    }
+
+    // 正常数值必须原样保留
+    setCustomHttpExecutor(async () => ({
+      status: 200,
+      statusText: "OK",
+      headers: {},
+      data: mkResp(12.5),
+    }));
+    const ok = await svc.fetchQuotes([addr], { mode: "direct" });
+    assert.strictEqual(ok.quotes[0]?.changePercent, 12.5);
+  } finally {
+    setCustomHttpExecutor(undefined);
+  }
+});
+
+
+void test("R2026-12-P1-2 maskNumbers 必须连标的身份一起收敛，不得只遮数字", async () => {
+  const { maskNumbers, MASKED_VALUE_TEXT } = await import("../src/utils/feedback.ts");
+
+  setMaskSnapshotSource(() => ({ bossKeyActive: false, maskMode: true }));
+  try {
+    // 只替换数字时，旁观者读到的正是屏幕上唯一一处真实名称——打码结果被原样奉还。
+    assert.strictEqual(
+      maskNumbers("请输入【贵州茅台】突破上限价格（需大于 0，现价 1800）:"),
+      "请输入【****】突破上限价格（需大于 ****，现价 ****）:",
+      "【】包裹的标的名称必须收敛"
+    );
+    assert.strictEqual(maskNumbers("$(check) 已添加 \"宁德时代\" 到 A股"), "$(check) 已添加 \"****\" 到 A股");
+    assert.strictEqual(maskNumbers("$(pin) 已将 「腾讯控股」 置顶"), "$(pin) 已将 「****」 置顶");
+    assert.strictEqual(maskNumbers("已设置别名为 “模块架构”"), "已设置别名为 “****”");
+
+    // 幂等性：出口侧会再过一遍，二次打码不得破坏占位符
+    const once = maskNumbers("【贵州茅台】现价 1800");
+    assert.strictEqual(maskNumbers(once), once, "maskNumbers 必须幂等，否则出口侧重复打码会污染文案");
+    assert.ok(once.includes(MASKED_VALUE_TEXT));
+  } finally {
+    setMaskSnapshotSource(() => ({ bossKeyActive: false, maskMode: false }));
+  }
+
+  // 常态必须原样返回，不得误伤正常文案
+  assert.strictEqual(
+    maskNumbers("请输入【贵州茅台】突破上限价格（现价 1800）:"),
+    "请输入【贵州茅台】突破上限价格（现价 1800）:",
+    "非脱敏态不得改写任何字符"
+  );
+});
+
+void test("R2026-12-P1-2 三个反馈出口在简洁展示模式下必须打码，老板键下必须静默", async () => {
+  const { emitStatusMessage, showInfoMessage, showInfoMessageWithActions } = await import(
+    "../src/utils/feedback.ts"
+  );
+  const statusMessages: string[] = [];
+  const infoMessages: string[] = [];
+  const origSetStatus = (vscode.window as any).setStatusBarMessage;
+  const origShowInfo = (vscode.window as any).showInformationMessage;
+  (vscode.window as any).setStatusBarMessage = (msg: string) => {
+    statusMessages.push(msg);
+    return { dispose() {} };
+  };
+  (vscode.window as any).showInformationMessage = (msg: string) => {
+    infoMessages.push(msg);
+    return Promise.resolve(undefined);
+  };
+
+  try {
+    // 1. 简洁展示模式：消息照常出现，但正文必须打码
+    setMaskSnapshotSource(() => ({ bossKeyActive: false, maskMode: true }));
+    emitStatusMessage("$(check) 已添加 \"宁德时代\" 到 A股");
+    showInfoMessage("已清除【贵州茅台】的持仓信息");
+    await showInfoMessageWithActions("已设置【贵州茅台】预警规则 1800", "撤销");
+    assert.strictEqual(statusMessages.length, 1, "打码态仍应回显操作回执");
+    assert.ok(!statusMessages[0].includes("宁德时代"), `状态栏回执泄漏了标的名称: ${statusMessages[0]}`);
+    assert.ok(!infoMessages[0].includes("贵州茅台"), `信息提示泄漏了标的名称: ${infoMessages[0]}`);
+    assert.ok(!infoMessages[1].includes("贵州茅台"), `带按钮提示泄漏了标的名称: ${infoMessages[1]}`);
+    assert.ok(!infoMessages[1].includes("1800"), `带按钮提示泄漏了数值: ${infoMessages[1]}`);
+
+    // 2. 老板键：一票否决，一条都不许出
+    statusMessages.length = 0;
+    infoMessages.length = 0;
+    setMaskSnapshotSource(() => ({ bossKeyActive: true, maskMode: false }));
+    emitStatusMessage("$(check) 已添加 \"宁德时代\" 到 A股");
+    showInfoMessage("已清除【贵州茅台】的持仓信息");
+    const r = await showInfoMessageWithActions("已设置【贵州茅台】预警规则", "撤销");
+    assert.strictEqual(statusMessages.length, 0, "老板键态不得有任何状态栏回显");
+    assert.strictEqual(infoMessages.length, 0, "老板键态不得有任何弹窗");
+    assert.strictEqual(r, undefined, "老板键态带按钮提示必须返回 undefined");
+
+    // 3. 常态：原样回显，不得误伤
+    setMaskSnapshotSource(() => ({ bossKeyActive: false, maskMode: false }));
+    emitStatusMessage("$(check) 已添加 \"宁德时代\" 到 A股");
+    showInfoMessage("已清除【贵州茅台】的持仓信息");
+    assert.ok(statusMessages[0].includes("宁德时代"), "常态不得打码");
+    assert.ok(infoMessages[0].includes("贵州茅台"), "常态不得打码");
+  } finally {
+    setMaskSnapshotSource(() => ({ bossKeyActive: false, maskMode: false }));
+    (vscode.window as any).setStatusBarMessage = origSetStatus;
+    (vscode.window as any).showInformationMessage = origShowInfo;
+  }
+});
+
+// ── R2026-12-P2-6：备份预警归一化 ───────────────────────────────────────────
+
+void test("R2026-12-P2-6 validateBackupData - 非有限、非正阈值与危险键统一由 sanitizeAlerts 剔除", () => {
   const result = validateBackupData({
     watchlist: { "A股": ["sh600519"] },
     alerts: {
@@ -172,9 +440,9 @@ void test("P2-6 validateBackupData - 非有限、非正阈值与危险键统一�
   assert.strictEqual(result.summary?.alertCount, 1);
 });
 
-// ── P1-4：发布排除 ─────────────────────────────────────────────────
+// ── R2026-12-P1-4：发布排除 ─────────────────────────────────────────────────
 
-void test("P1-4 .vscodeignore - 内部设计稿、截图与记忆目录不得进入 VSIX", () => {
+void test("R2026-12-P1-4 .vscodeignore - 内部设计稿、截图与记忆目录不得进入 VSIX", () => {
   const ignore = read(".vscodeignore");
   for (const pattern of [".trae/**", ".screenshots/**", ".workbuddy/**", ".workbuddy-ai/**", "docs/**", "test/**"]) {
     assert.ok(ignore.includes(pattern), `缺少排除规则 ${pattern}`);
@@ -183,9 +451,9 @@ void test("P1-4 .vscodeignore - 内部设计稿、截图与记忆目录不得进
   assert.strictEqual(readJson("package.json").files, undefined);
 });
 
-// ── P2-5：节假日日历护栏 ───────────────────────────────────────────
+// ── R2026-12-P2-5：节假日日历护栏 ───────────────────────────────────────────
 
-void test("P2-5 日历越界时保守禁用「闭市停止轮询」，不得把法定假日误判为交易日", () => {
+void test("R2026-12-P2-5 日历越界时保守禁用「闭市停止轮询」，不得把法定假日误判为交易日", () => {
   const base = {
     stopOnMarketClosed: true,
     isMarketOpen: false,
@@ -208,7 +476,7 @@ void test("P2-5 日历越界时保守禁用「闭市停止轮询」，不得把�
   );
 });
 
-void test("P2-5 extractTargets - 每轮只算一次日历可靠性并透传四个板块（源码契约）", () => {
+void test("R2026-12-P2-5 extractTargets - 每轮只算一次日历可靠性并透传四个板块（源码契约）", () => {
   const src = read("src/scheduler.ts");
   assert.ok(src.includes("isHolidayCalendarReliable"));
   assert.strictEqual(
@@ -218,9 +486,9 @@ void test("P2-5 extractTargets - 每轮只算一次日历可靠性并透传四�
   );
 });
 
-// ── P2-1：行情报价消毒 ─────────────────────────────────────────────
+// ── R2026-12-P2-1：行情报价消毒 ─────────────────────────────────────────────
 
-void test("P2-1 extractHoldingQuotes - NaN/Infinity/负报价不得进入总账计算", () => {
+void test("R2026-12-P2-1 extractHoldingQuotes - NaN/Infinity/负报价不得进入总账计算", () => {
   const watchlist: WatchlistConfig = {
     "A股": [
       { symbol: "sh600000", type: "A_SHARE", cost: 9, shares: 100 },
@@ -254,9 +522,9 @@ void test("P2-1 extractHoldingQuotes - NaN/Infinity/负报价不得进入总账�
   assert.ok(Number.isFinite(summary.total.totalProfit));
 });
 
-// ── P1-2 / P2-3 / P2-9：状态栏持仓条 ───────────────────────────────
+// ── R2026-12-P1-2 / R2026-12-P2-3 / R2026-12-P2-9：状态栏持仓条 ───────────────────────────────
 
-void test("P1-2 状态栏轮播子集为空但全量总账非空时，第 0 帧仍必须展示总账", () => {
+void test("R2026-12-P1-2 状态栏轮播子集为空但全量总账非空时，第 0 帧仍必须展示总账", () => {
   const bar = new StatusBar({ maskMode: false, colorNeutral: false, colorScheme: "greenUpRedDown" });
   try {
     bar.setHoldings([], true, 3);
@@ -272,7 +540,7 @@ void test("P1-2 状态栏轮播子集为空但全量总账非空时，第 0 帧�
   }
 });
 
-void test("P2-3 同间隔重复 setHoldings 不重建轮播定时器，间隔变化才重建", () => {
+void test("R2026-12-P2-3 同间隔重复 setHoldings 不重建轮播定时器，间隔变化才重建", () => {
   const bar = new StatusBar({ maskMode: false, colorNeutral: false, colorScheme: "greenUpRedDown" });
   try {
     bar.setHoldings([holding()], true, 3);
@@ -288,15 +556,15 @@ void test("P2-3 同间隔重复 setHoldings 不重建轮播定时器，间隔变
   }
 });
 
-void test("P2-9 Tooltip 明确标注总账全量口径与轮播子集口径可能不一致（源码契约）", () => {
+void test("R2026-12-P2-9 Tooltip 明确标注总账全量口径与轮播子集口径可能不一致（源码契约）", () => {
   const src = read("src/ui/statusBar.ts");
   assert.ok(src.includes("口径说明：上方总账为**全量持仓**"));
   assert.ok(src.includes("状态栏轮播口径"));
 });
 
-// ── P2-7：日志 message 通道 ────────────────────────────────────────
+// ── R2026-12-P2-7：日志 message 通道 ────────────────────────────────────────
 
-void test("P2-7 logger.emit - message 通道清洗 URL，且保留方法名可读性", () => {
+void test("R2026-12-P2-7 logger.emit - message 通道清洗 URL，且保留方法名可读性", () => {
   const url = "https://hq.sinajs.cn/list=fx_susdcny?q=sh600519,sz000001";
   const scrubbed = scrubUrlsForLog(`请求失败 ${url}`);
   assert.ok(!scrubbed.includes("sh600519"), "URL 查询串里的整批自选代码不得明文进日志");
@@ -320,7 +588,7 @@ void test("P2-7 logger.emit - message 通道清洗 URL，且保留方法名可�
   assert.ok(src.includes("`[MarketLens] ${safeMessage}`"), "OutputChannel 与 console 必须共用同一份已清洗文本");
 });
 
-void test("P2-7 外部错误文本不得裸插 message 模板（源码契约）", () => {
+void test("R2026-12-P2-7 外部错误文本不得裸插 message 模板（源码契约）", () => {
   const network = read("src/services/network.ts");
   assert.strictEqual(
     (network.match(/scrubForLog\(String\(\(err as Error\)\?\.message \|\| err\)\)/g) || []).length,
@@ -332,9 +600,9 @@ void test("P2-7 外部错误文本不得裸插 message 模板（源码契约）"
   assert.ok(search.includes("describeForLog(trimmed)"));
 });
 
-// ── P2-8：HUD 汇率到位后原地刷新 ───────────────────────────────────
+// ── R2026-12-P2-8：HUD 汇率到位后原地刷新 ───────────────────────────────────
 
-void test("P2-8 已打开的 HUD 在在线汇率到位后原地刷新，未打开时不得反向取数", () => {
+void test("R2026-12-P2-8 已打开的 HUD 在在线汇率到位后原地刷新，未打开时不得反向取数", () => {
   const originalFactory = vscode.window.createQuickPick;
   let captured: any;
   (vscode.window as any).createQuickPick = () => {
@@ -368,7 +636,7 @@ void test("P2-8 已打开的 HUD 在在线汇率到位后原地刷新，未打�
   }
 });
 
-void test("P2-8 汇率成功回调与命令打开共用同一 HUD 内容构造器（源码契约）", () => {
+void test("R2026-12-P2-8 汇率成功回调与命令打开共用同一 HUD 内容构造器（源码契约）", () => {
   const scheduler = read("src/scheduler.ts");
   assert.ok(scheduler.includes("refreshPortfolioHudIfVisible()"), "汇率到位后必须刷新 HUD");
   assert.ok(
@@ -385,21 +653,21 @@ void test("P2-8 汇率成功回调与命令打开共用同一 HUD 内容构造�
   assert.ok(commands.includes("showPortfolioHud(buildPortfolioHudItems("));
 });
 
-// ── P2-4：打新手动入口 ─────────────────────────────────────────────
+// ── R2026-12-P2-4：打新手动入口 ─────────────────────────────────────────────
 
-void test("P2-4 手动「今日打新」使用独立在途锁，且判定早于自动锁（源码契约）", () => {
+void test("R2026-12-P2-4 手动「今日打新」使用独立在途锁，且判定早于自动锁（源码契约）", () => {
   const src = read("src/services/ipoService.ts");
-  assert.ok(src.includes("_manualInFlightCheck"));
+  assert.ok(src.includes("state.manualInFlightCheck"));
   assert.ok(
-    src.indexOf("if (manual) {") < src.indexOf("if (_inFlightCheck) {"),
+    src.indexOf("if (manual) {") < src.indexOf("if (state.inFlightCheck) {"),
     "手动分支必须先于自动检查的单例锁，否则用户点击会被在途自动任务吞掉"
   );
-  assert.ok(src.includes("finally {\n      _manualInFlightCheck = null;"), "手动锁必须在 finally 释放");
+  assert.ok(src.includes("finally {\n      state.manualInFlightCheck = null;"), "手动锁必须在 finally 释放");
 });
 
-// ── P2-11：CI 版本一致性 ───────────────────────────────────────────
+// ── R2026-12-P2-11：CI 版本一致性 ───────────────────────────────────────────
 
-void test("P2-11 CI 在打包前执行 sync-version:check，拦截版本/文档漂移", () => {
+void test("R2026-12-P2-11 CI 在打包前执行 sync-version:check，拦截版本/文档漂移", () => {
   const ci = read(".github/workflows/ci.yml");
   assert.ok(ci.includes("npm run sync-version:check"));
   assert.ok(
@@ -438,4 +706,190 @@ void test("SettingsWebview 与 HTML 模版包含 statusBarCompact 紧凑模式�
   const html = read("src/ui/settingsHtml.ts");
   assert.ok(html.includes('id="statusBarCompact"'), "HTML 模版必须包含 statusBarCompact 复选框");
   assert.ok(html.includes("sendUpdate('statusBar.compact', this.checked)"), "必须监听并分发 statusBar.compact");
+});
+
+void test("D-1 混合批次走新浪备用源时，无法映射的代码必须上报 hadError 而非静默成功", async () => {
+  const { setCustomHttpExecutor } = await import("../src/services/network.ts");
+  const { HKStockService } = await import("../src/services/hkStockService.ts");
+  const svc = new HKStockService();
+
+  try {
+    setCustomHttpExecutor(async (req) => {
+      if (req.url.startsWith("https://hq.sinajs.cn/list=hk00700")) {
+        const body = 'var hq_str_hk00700="TENCENT,Tencent,377.000,376.000,380.000,375.000,378.200,2.200,0.585,378.000,378.200,123456789,326500";';
+        return { status: 200, statusText: "OK", headers: {}, data: Buffer.from(body, "utf-8") };
+      }
+      throw new Error("gtimg unreachable");
+    });
+
+    // 连续两次主源失败后进入熔断窗口；批次里混入 toSinaCode 返回 null 的 hk0700A
+    await svc.fetchQuotesWithResult(["00700", "0700A"], { mode: "direct" });
+    const res = await svc.fetchQuotesWithResult(["00700", "0700A"], { mode: "direct" });
+
+    assert.strictEqual(res.quotes.length, 1, "可映射的代码仍应拿到备用源报价");
+    assert.strictEqual(res.quotes[0]?.symbol, "00700");
+    assert.strictEqual(
+      res.hadError,
+      true,
+      "批次中存在无法映射的代码时必须上报 hadError，否则调度器与板块故障计数会把部分缺失当成整轮成功"
+    );
+  } finally {
+    setCustomHttpExecutor(undefined);
+  }
+});
+
+void test("A-1 标的身份单一真相源：裸 A 股码不得成为跨交易所通配符，裸港股码与前缀形式同键", async () => {
+  const { isSameSymbol, normalizeSymbolKey } = await import("../src/utils/symbolIdentity.ts");
+
+  // 上证指数 sh000001 与平安银行 sz000001 是两只不同证券；裸 000001 只能解析为 sz000001
+  assert.strictEqual(normalizeSymbolKey("000001"), "sz000001", "裸 6 位 A 股码必须按代码段推断交易所");
+  assert.strictEqual(isSameSymbol("sh000001", "000001"), false, "裸码不得命中另一交易所的同号标的");
+  assert.strictEqual(isSameSymbol("sz000001", "000001"), true, "裸码与推断交易所一致时仍应同键");
+  assert.strictEqual(isSameSymbol("sh000001", "sz000001"), false);
+
+  // 推断结果正确的普通代码保持原有等价
+  assert.strictEqual(normalizeSymbolKey("600030"), "sh600030");
+  assert.strictEqual(isSameSymbol("sh600030", "600030"), true);
+  assert.strictEqual(normalizeSymbolKey("510300"), "sh510300");
+
+  // 裸港股短码与带前缀/补零形式同键（此前 normalizeSymbolKey 只认 5 位，与 isSameSymbol 口径不一）
+  assert.strictEqual(normalizeSymbolKey("6030"), "hk6030");
+  assert.strictEqual(isSameSymbol("hk06030", "6030"), true);
+  assert.strictEqual(isSameSymbol("hk00700", "700"), true);
+
+  // 美股类股点号仍是身份的一部分
+  assert.strictEqual(isSameSymbol("BRK.A", "BRK.B"), false);
+});
+
+void test("D-1 批次全部可映射时备用源成功仍应上报 hadError=false", async () => {
+  const { setCustomHttpExecutor } = await import("../src/services/network.ts");
+  const { HKStockService } = await import("../src/services/hkStockService.ts");
+  const svc = new HKStockService();
+
+  try {
+    setCustomHttpExecutor(async (req) => {
+      if (req.url.startsWith("https://hq.sinajs.cn/list=hk00700")) {
+        const body = 'var hq_str_hk00700="TENCENT,Tencent,377.000,376.000,380.000,375.000,378.200,2.200,0.585,378.000,378.200,123456789,326500";';
+        return { status: 200, statusText: "OK", headers: {}, data: Buffer.from(body, "utf-8") };
+      }
+      throw new Error("gtimg unreachable");
+    });
+
+    await svc.fetchQuotesWithResult(["00700"], { mode: "direct" });
+    const res = await svc.fetchQuotesWithResult(["00700"], { mode: "direct" });
+
+    assert.strictEqual(res.quotes.length, 1);
+    assert.strictEqual(res.hadError, false, "全部代码均可映射且备用源有报价时不得误报通道异常");
+  } finally {
+    setCustomHttpExecutor(undefined);
+  }
+});
+
+void test("底部轮播口径：组内全部标的参与，逐标的开关不再过滤，休市组仍然剔除", () => {
+  // 出厂默认 26 只里有 20 只带 showInStatusBar:false，用户曾因此只剩 1 只标的、状态栏完全静止。
+  const watchlist = {
+    "加密组": [
+      { symbol: "BTCUSDT", name: "BTC", type: "CRYPTO", showInStatusBar: false },
+      { symbol: "ETHUSDT", name: "ETH", type: "CRYPTO" },
+    ],
+    "港股组": [
+      { symbol: "hk00700", name: "腾讯控股", type: "HK_STOCK", showInStatusBar: false },
+    ],
+  };
+  const cache = new Map<string, { symbol: string; name?: string; type?: string; price?: number; changePercent?: number }>();
+
+  // 2026-12-07 12:00Z = 北京时间 20:00：港股已休市，加密 7×24 不休市
+  const closedForHK = new Date("2026-12-07T12:00:00Z");
+  const all = extractStatusBarQuotes(watchlist, cache, {
+    autoCollapseClosedGroups: true,
+    now: closedForHK,
+    binance: { enabled: true, statusBar: true },
+    hkStock: { enabled: true, statusBar: true },
+  });
+  assert.deepStrictEqual(
+    all.map((q) => q.symbol),
+    ["BTCUSDT", "ETHUSDT"],
+    "组内全部标的都必须参与轮播；休市组仍应被折叠剔除"
+  );
+
+  // 关闭休市折叠时，休市组保留收盘报价继续参与
+  const keepClosed = extractStatusBarQuotes(watchlist, cache, {
+    autoCollapseClosedGroups: false,
+    now: closedForHK,
+    binance: { enabled: true, statusBar: true },
+    hkStock: { enabled: true, statusBar: true },
+  });
+  assert.strictEqual(keepClosed.length, 3, "关闭休市折叠后三只标的都应参与轮播");
+});
+
+void test("并发治理 - mapWithConcurrency 严格钳制在飞任务数并保持输入顺序", async () => {
+  const { mapWithConcurrency, DEFAULT_CONCURRENCY_LIMIT } = await import("../src/utils/concurrency.ts");
+
+  // 40 个任务、每任务 5ms、8 路并发：峰值在飞数必须 <= 8，且结果顺序与输入一致
+  const input = Array.from({ length: 40 }, (_, i) => i);
+  let inFlight = 0;
+  let peak = 0;
+  const results = await mapWithConcurrency(input, DEFAULT_CONCURRENCY_LIMIT, async (n) => {
+    inFlight += 1;
+    peak = Math.max(peak, inFlight);
+    await new Promise((r) => setTimeout(r, 5));
+    inFlight -= 1;
+    return n * 10;
+  });
+
+  assert.strictEqual(peak, DEFAULT_CONCURRENCY_LIMIT, `并发峰值必须正好命中信号量上限，实得 ${peak}`);
+  assert.deepStrictEqual(results, input.map((n) => n * 10), "结果顺序必须与输入一致");
+  assert.strictEqual(inFlight, 0, "全部任务完成后在飞数必须归零");
+});
+
+void test("并发治理 - DexScreenerService 分片拉取钳制到 8 路并发", async () => {
+  const { setCustomHttpExecutor } = await import("../src/services/network.ts");
+  const { DEFAULT_CONCURRENCY_LIMIT } = await import("../src/utils/concurrency.ts");
+
+  const service = new DexScreenerService();
+  // 60 个地址 -> 12 个批（5 地址/批），若不限流会 12 路并发；限流后峰值 <= 8
+  const addresses: string[] = [];
+  for (let i = 0; i < 60; i += 1) {
+    const hex = i.toString(16).padStart(40, "0");
+    addresses.push(`0x${hex}`);
+  }
+
+  let inFlight = 0;
+  let peak = 0;
+  setCustomHttpExecutor(async () => {
+    inFlight += 1;
+    peak = Math.max(peak, inFlight);
+    await new Promise((r) => setTimeout(r, 3));
+    inFlight -= 1;
+    return { status: 200, statusText: "OK", headers: {}, data: { schemaVersion: "1.0.0", pairs: [] } };
+  });
+
+  try {
+    const result = await service.fetchQuotes(addresses, { mode: "direct" });
+    assert.strictEqual(result.hadNetworkError, false);
+    assert.ok(peak <= DEFAULT_CONCURRENCY_LIMIT, `DexScreener 分片并发峰值 ${peak} 不得突破 ${DEFAULT_CONCURRENCY_LIMIT} 路`);
+  } finally {
+    setCustomHttpExecutor(undefined);
+  }
+});
+
+void test("并发治理 - pollAll 失败清单随返回值传递，不写入共享字段（R2026-12-P3-4）", async () => {
+  const { MarketManager } = await import("../src/services/marketManager.ts");
+
+  const manager = new MarketManager();
+  // 移除共享失败字段后，不应再暴露 getLast*FailedSections 这类读共享状态的出口
+  assert.strictEqual(
+    (manager as unknown as { getLastTencentFailedSections?: unknown }).getLastTencentFailedSections,
+    undefined,
+    "失败清单已返回值化，getLastTencentFailedSections 必须移除"
+  );
+  assert.strictEqual(
+    (manager as unknown as { getLastCryptoFailedSections?: unknown }).getLastCryptoFailedSections,
+    undefined,
+    "失败清单已返回值化，getLastCryptoFailedSections 必须移除"
+  );
+
+  // 空 targets 时 pollAll 返回结构化结果（quotes 空、两个失败清单空）
+  const empty = await manager.pollAll({});
+  assert.deepStrictEqual(empty, { quotes: [], failedTencentSections: [], failedCryptoSections: [] });
 });

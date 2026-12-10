@@ -8,7 +8,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/VS_Code-^1.85.0-007ACC?logo=visualstudiocode" alt="VS Code Version">
   <img src="https://img.shields.io/badge/License-MIT-green.svg" alt="License">
-  <img src="https://img.shields.io/badge/Release-v1.4.4-blue.svg" alt="Version">
+  <img src="https://img.shields.io/badge/Release-v1.4.5-blue.svg" alt="Version">
   <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-orange" alt="Platform">
 </p>
 
@@ -195,9 +195,10 @@
 - **各板块独立轮播开关**：
     - 支持单独控制 `基金`、`A股`、`港股`、`美股`、`Binance`、`Alpha` 标的是否进入状态栏轮播；
     - 例如：可设置左侧看板查看全部资产，但底部状态栏仅循环播放你最关心的美股或币安代币。
-- **单个标的独立轮播开关 (`toggleStatusBarItem`)**：
-    - 右键点击任意单只标的，选择「在状态栏显示 / 隐藏此标的」，即可精准控制该标的是否进入状态栏，实现精细化轮播；
-    - 侧边栏标的行通过 `👁️` 状态直观标记当前是否挂载在状态栏。
+- **轮播范围按分组生效**：
+    - 只要该板块的轮播开关开启且当前未休市，组内**全部**标的都会参与底部轮播，无需逐只设置；
+    - 已休市的板块整体不参与（可在设置中关闭 `autoCollapseClosedGroups` 改为保留收盘价继续轮播）；
+    - 历史配置中的逐标的开关 `showInStatusBar` 已不再影响轮播，命令 `marketlens.toggleStatusBarItem` 保留但仅作说明。
 - **状态栏紧凑模式 (`statusBar.compact`)**：
     - 支持在设置中一键开启紧凑展示模式，隐藏实时价格，仅保留「标的名称 + 涨跌幅百分比」（如 `腾讯控股 +1.85%`）；
     - 大幅压缩状态栏横向宽度，为 VS Code 底部状态栏节约 50% 的宝贵空间。
@@ -345,7 +346,7 @@
 | **🔔 设置价格预警...** | `marketlens.setAlert` | 向导式配置突破上限、跌破下限或日内涨跌幅预警 |
 | **💼 设置持仓成本与数量...** | `marketlens.setHolding` | 录入持仓均价与持仓数量，实时核算浮动盈亏与持仓总账 |
 | **🏷️ 设置标的展示简称 / 别名...** | `marketlens.setAlias` | 自定义标的展示别名（美化长代币名，或在工位改名摸鱼防窥） |
-| **👁️ 在状态栏显示 / 隐藏此标的** | `marketlens.toggleStatusBarItem` | 独立控制该标的是否进入底部状态栏平滑轮播 |
+| **👁️ 在状态栏显示 / 隐藏此标的** | `marketlens.toggleStatusBarItem` | 已不再逐只控制：轮播按分组生效，组内标的全部参与（命令保留仅作说明） |
 | **📋 复制标的代码 / 合约地址** | `marketlens.copyCode` | 快速将标的代码或链上合约地址写入系统剪贴板 |
 | **🗑️ 删除** | `marketlens.removeItem` | 安全移除该自选标的，并自动清理对应的内存缓存与预警规则 |
 

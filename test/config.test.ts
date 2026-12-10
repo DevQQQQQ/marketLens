@@ -77,7 +77,7 @@ void test("config - recomputeStatusBarEnabled 聚合判定（含 fund 修复回�
   assert.strictEqual(dummyConfig.statusBar.enabled, true);
 });
 
-void test("P2-1 recomputeStatusBarEnabled 必须使用与 readConfig 同源的一票否决谓词", () => {
+void test("R2026-12-P2-1 recomputeStatusBarEnabled 必须使用与 readConfig 同源的一票否决谓词", () => {
   const dummyConfig: any = {
     statusBar: { enabled: false },
     fund: { statusBar: true },

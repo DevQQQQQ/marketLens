@@ -2,6 +2,7 @@
 const fs = require("fs");
 const path = require("path");
 const esbuild = require("esbuild");
+const { compressTemplatesPlugin } = require("./scripts/compress-templates.js");
 
 const isProduction = process.argv.includes("--production");
 const isWatch     = process.argv.includes("--watch");
@@ -22,6 +23,9 @@ const buildOptions = {
   minifyIdentifiers: isProduction,
   minifySyntax: isProduction,
   logLevel: "info",
+  // esbuild 不压缩字符串字面量内部，Webview 的 HTML/CSS/JS 缩进会原样进产物。
+  // 仅生产构建启用，保留 dev/watch 产物与源码逐字一致，便于调试内联脚本。
+  plugins: isProduction ? [compressTemplatesPlugin] : [],
 };
 
 async function main() {

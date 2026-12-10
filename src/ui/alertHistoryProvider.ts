@@ -2,7 +2,7 @@
 import * as vscode from "vscode";
 import { formatAlertHistoryEntry, type AlertHistoryEntry } from "../services/alertManager.ts";
 import { isMasked } from "../utils/feedback.ts";
-import { escapeMarkdownInline, toMarkdownCodeSpan } from "../utils/symbolHelper.ts";
+import { escapeMarkdownInline, toMarkdownCodeSpan } from "../utils/format.ts";
 
 /**
  * 今日预警历史常驻侧边栏树视图提供器。

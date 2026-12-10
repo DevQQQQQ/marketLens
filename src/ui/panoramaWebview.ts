@@ -15,12 +15,27 @@ import {
   fetchUsPanorama,
   fetchFundPanorama,
 } from "../services/panoramaService.ts";
+import { fetchThemeComparison } from "../services/themeService.ts";
 import { logger } from "../utils/logger.ts";
 import type { ColorScheme } from "../types/index.ts";
 import { readConfig } from "../utils/config.ts";
 
+type MessageListener = Parameters<vscode.Webview["onDidReceiveMessage"]>[0];
+type WebviewMessage = Parameters<MessageListener>[0];
+
+/** 收敛 panorama Webview 消息处理器的 rejection（与 settingsWebview 对称） */
+function guardPanoramaHandler(
+  handler: (message: WebviewMessage) => Promise<void>
+): (message: WebviewMessage) => void {
+  return (message) => {
+    handler(message).catch((err) => {
+      logger.error("[MarketPanorama] 消息处理异常，已收敛为日志", err);
+    });
+  };
+}
+
 // 与 panoramaHtml.ts 的 data-tab 集合一致；Webview 消息按不可信输入处理
-const PANORAMA_TABS: ReadonlySet<string> = new Set(["ashare", "crypto", "global", "hk", "us", "fund"]);
+const PANORAMA_TABS: ReadonlySet<string> = new Set(["ashare", "crypto", "global", "hk", "us", "fund", "theme"]);
 
 export class MarketPanoramaWebviewPanel {
   public static currentPanel: MarketPanoramaWebviewPanel | undefined;
@@ -92,7 +107,7 @@ export class MarketPanoramaWebviewPanel {
     this._panel.webview.html = getPanoramaHtml({ nonce, cspSource, colorScheme: this._colorScheme });
 
     this._panel.webview.onDidReceiveMessage(
-      async (message) => {
+      guardPanoramaHandler(async (message) => {
         if (!message || typeof message !== "object") return;
         switch (message.command) {
           case "ready":
@@ -121,7 +136,7 @@ export class MarketPanoramaWebviewPanel {
             void this.refreshCurrentTab();
             break;
         }
-      },
+      }),
       null,
       this._disposables
     );
@@ -171,8 +186,11 @@ export class MarketPanoramaWebviewPanel {
     const tab = this._activeTab;
     const cached = MarketPanoramaWebviewPanel._tabCache.get(tab);
     if (cached) {
-      void this._panel.webview.postMessage({ type: tab, data: cached.data });
+      // 缓存命中且未过期：直接回放缓存并结束，避免多余的网络请求。
+      // 只有真正「新鲜」才 postMessage；过期/强制刷新时不要先把旧数据推给 webview，
+      // 否则用户会先看到一闪而过的旧图，再被新数据覆盖（旧版先 post 再判 TTL 的缺陷）。
       if (!force && Date.now() - cached.fetchedAt < MarketPanoramaWebviewPanel.TAB_CACHE_TTL_MS) {
+        void this._panel.webview.postMessage({ type: tab, data: cached.data });
         return;
       }
     }
@@ -259,6 +277,14 @@ export class MarketPanoramaWebviewPanel {
           popularEtfs: etfRects,
           topTurnover: raw.topTurnover,
         });
+      } else if (tab === "theme") {
+        const raw = await fetchThemeComparison({
+          aShare: { mode: cfg.aShare.networkMode, proxyUrl: cfg.aShare.proxyUrl },
+          usStock: { mode: cfg.usStock.networkMode, proxyUrl: cfg.usStock.proxyUrl },
+        });
+        if (isStale()) return;
+
+        this.postTabData("theme", { rows: raw.rows }, raw.rows.every((r) => !r.aShare && !r.us));
       }
     } catch (err) {
       logger.warn(`[MarketPanorama] 刷新 ${tab} 数据失败: ${String((err as Error)?.message || err)}`);
@@ -274,6 +300,10 @@ export class MarketPanoramaWebviewPanel {
       clearInterval(this._pollTimer);
       this._pollTimer = undefined;
     }
+
+    // 静态 tab 缓存随面板销毁一并清空：缓存内容跨面板实例复用本意是「同一次打开期间」快速切 tab，
+    // 若面板关闭后不清，下次快速重开会在 TTL 内先回放上一次会话的旧数据，造成短暂陈旧展示。
+    MarketPanoramaWebviewPanel._tabCache.clear();
 
     try {
       this._panel.dispose();

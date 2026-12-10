@@ -1,7 +1,10 @@
 // src/services/dexScreenerService.ts
 import type { MarketItem } from "../types";
-import { cryptoGet, DEFAULT_PROXY_URL, type CryptoNetworkOptions } from "./network.ts";
+import { cryptoGet, type CryptoNetworkOptions } from "./network.ts";
+import { DEFAULT_PROXY_URL } from "../utils/proxyUrl.ts";
 import { logger, describeForLog } from "../utils/logger.ts";
+import { mapWithConcurrency, DEFAULT_CONCURRENCY_LIMIT } from "../utils/concurrency.ts";
+import { InvalidSymbolCache } from "../utils/invalidSymbolCache.ts";
 
 interface DexPair {
   chainId: string;
@@ -62,54 +65,40 @@ function pickBestPair(pairs: DexPair[]): DexPair | null {
   , pairs[0]!);
 }
 
-export class DexScreenerService {
-  // 记录已被确认失效（无流动性池/已下架/不存在）的合约地址，避免每轮轮询重复发起批量与单查重试风暴
-  private invalidAddresses = new Map<string, number>();
-  private readonly INVALID_CACHE_TTL = 10 * 60 * 1000; // 10分钟后允许重新探测一次
+/** fetchQuotes 的结果：行情 + 本次调用是否发生网络/代理级失败（区别于「合约无池子/已下架」） */
+export interface DexScreenerFetchResult {
+  quotes: MarketItem[];
+  hadNetworkError: boolean;
+}
 
-  // 记录连续未检索到流动性池的失败次数，防止偶发网络抖动误判
-  private addressFailureCounts = new Map<string, number>();
-  private readonly MAX_CONSECUTIVE_FAILURES = 2; // 连续 2 轮确认无池子即加入抑制
+export class DexScreenerService {
+  /** 无效合约地址临时抑制缓存（无流动性池/已下架/不存在） */
+  private readonly suppression = new InvalidSymbolCache({
+    maxConsecutiveFailures: 2, // 连续 2 轮确认无池子即加入抑制
+    normalize: (raw) => raw.trim().toLowerCase(),
+    serviceTag: "[DexScreenerService]",
+  });
 
   public clearInvalidCache(): void {
-    this.invalidAddresses.clear();
-    this.addressFailureCounts.clear();
+    this.suppression.clear();
+  }
+
+  /** 清除指定合约地址的临时失效抑制与失败计数（用于 TTL 内重新添加的标的立即重试，P2-4） */
+  public clearSuppression(addresses: readonly string[]): void {
+    this.suppression.clearSuppression(addresses);
   }
 
   /** 修剪已不在当前自选中的合约的抑制与失败计数，防止 Map 随历史标的无界增长 */
   public pruneInactiveAddresses(activeAddresses: readonly string[]): void {
-    const active = new Set(activeAddresses.map((a) => a.trim().toLowerCase()));
-    for (const key of this.invalidAddresses.keys()) {
-      if (!active.has(key)) this.invalidAddresses.delete(key);
-    }
-    for (const key of this.addressFailureCounts.keys()) {
-      if (!active.has(key)) this.addressFailureCounts.delete(key);
-    }
+    this.suppression.pruneInactive(activeAddresses);
   }
 
   public isAddressSuppressed(addr: string): boolean {
-    return this.isAddressInvalid(addr);
+    return this.suppression.isSuppressed(addr);
   }
 
-  private isAddressInvalid(addr: string): boolean {
-    const key = addr.toLowerCase();
-    const expireAt = this.invalidAddresses.get(key);
-    if (!expireAt) return false;
-    if (Date.now() > expireAt) {
-      this.invalidAddresses.delete(key);
-      return false;
-    }
-    return true;
-  }
-
-  private markAddressInvalid(addr: string): void {
-    const key = addr.toLowerCase();
-    this.invalidAddresses.set(key, Date.now() + this.INVALID_CACHE_TTL);
-    // 同步清零失败计数：否则 TTL 过期恢复后残留计数使单次失败立即再抑制，「连续 N 轮」契约失效
-    this.addressFailureCounts.delete(key);
-    logger.warn(
-      `[DexScreenerService] 合约 ${describeForLog(addr)} 未检索到流动性池或已下架，已加入临时抑制黑名单(10分钟)`
-    );
+  public markAddressInvalidForTest(addr: string): void {
+    this.suppression.markInvalid(addr);
   }
 
   /**
@@ -118,8 +107,8 @@ export class DexScreenerService {
   async fetchQuotes(
     contractAddresses: string[],
     options: CryptoNetworkOptions = { mode: "proxy", proxyUrl: DEFAULT_PROXY_URL }
-  ): Promise<MarketItem[]> {
-    if (!contractAddresses?.length) { return []; }
+  ): Promise<DexScreenerFetchResult> {
+    if (!contractAddresses?.length) { return { quotes: [], hadNetworkError: false }; }
 
     const validAddresses = [...new Set(
       contractAddresses
@@ -136,11 +125,11 @@ export class DexScreenerService {
         })
     )];
 
-    if (!validAddresses.length) { return []; }
+    if (!validAddresses.length) { return { quotes: [], hadNetworkError: false }; }
 
     // 过滤掉当前正处于 10 分钟临时抑制期内的失效合约地址，彻底消除降级风暴与重复单查
-    const activeAddresses = validAddresses.filter((a) => !this.isAddressInvalid(a));
-    if (!activeAddresses.length) { return []; }
+    const activeAddresses = validAddresses.filter((a) => !this.suppression.isSuppressed(a));
+    if (!activeAddresses.length) { return { quotes: [], hadNetworkError: false }; }
 
     // DexScreener API 单次响应硬限制最多返回 30 个流动性池（pairs）。
     // 若代币较为热门，单个代币常包含 4~5 个交易池，若每批包含较多代币，总池数超过 30 就会导致排在后面的代币被服务端截断挤掉（如 quq）。
@@ -151,31 +140,33 @@ export class DexScreenerService {
       chunks.push(activeAddresses.slice(i, i + CHUNK_SIZE));
     }
 
-    const chunkResults = await Promise.allSettled(
-      chunks.map((chunk) => this.fetchBatch(chunk, options))
+    // 分片并发上限（P3-18）：5 地址/批意味着数百 DEX 标的会切成数百批，若不限流会瞬时数百路并发 HTTP。
+    const chunkResults = await mapWithConcurrency(chunks, DEFAULT_CONCURRENCY_LIMIT, (chunk) =>
+      this.fetchBatch(chunk, options)
     );
 
     const items: MarketItem[] = [];
     const acquiredAddresses = new Set<string>();
     // 记录因网络/代理错误彻底失败的批次地址——这些是真正的网络故障，不做补查
     const networkFailedAddresses = new Set<string>();
+    let hadNetworkError = false;
 
     for (let i = 0; i < chunkResults.length; i++) {
-      const r = chunkResults[i];
-      if (r.status === "fulfilled") {
-        if (r.value.networkError) {
-          // 批次因网络错误失败，将这批地址标记，补查无意义（只会再次超时）
-          for (const addr of chunks[i]) {
-            networkFailedAddresses.add(addr.toLowerCase());
-          }
-        } else {
-          for (const item of r.value.items) {
-            items.push(item);
-            if (item.id) {
-              const lowId = item.id.toLowerCase();
-              acquiredAddresses.add(lowId);
-              this.addressFailureCounts.delete(lowId);
-            }
+      // chunkResults 与 chunks 由同一批分片并行生成，长度严格一致，下标 i 必在界内
+      const r = chunkResults[i]!;
+      if (r.networkError) {
+        hadNetworkError = true;
+        // 批次因网络错误失败，将这批地址标记，补查无意义（只会再次超时）
+        for (const addr of chunks[i]!) {
+          networkFailedAddresses.add(addr.toLowerCase());
+        }
+      } else {
+        for (const item of r.items) {
+          items.push(item);
+          if (item.id) {
+            const lowId = item.id.toLowerCase();
+            acquiredAddresses.add(lowId);
+            this.suppression.clearSuppression([lowId]);
           }
         }
       }
@@ -188,30 +179,30 @@ export class DexScreenerService {
       return !acquiredAddresses.has(lower) && !networkFailedAddresses.has(lower);
     });
     if (missingAddresses.length > 0) {
-      const fallbackResults = await Promise.allSettled(
-        missingAddresses.map((addr) => this.fetchBatch([addr], options))
+      // 补查同样受 8 路信号量约束（P3-18），避免大量漏网地址瞬时并发。
+      const fallbackResults = await mapWithConcurrency(missingAddresses, DEFAULT_CONCURRENCY_LIMIT, (addr) =>
+        this.fetchBatch([addr], options)
       );
       for (let i = 0; i < fallbackResults.length; i++) {
-        const fr = fallbackResults[i];
-        const targetAddr = missingAddresses[i];
+        // fallbackResults 与 missingAddresses 由 mapWithConcurrency 保序生成，长度严格一致
+        const fr = fallbackResults[i]!;
+        const targetAddr = missingAddresses[i]!;
         const lower = targetAddr.toLowerCase();
-        if (fr.status === "fulfilled" && !fr.value.networkError) {
-          if (fr.value.items.length > 0) {
-            items.push(...fr.value.items);
-            this.addressFailureCounts.delete(lower);
-          } else {
-            // 明确返回 HTTP 成功但依然无交易对（已归零/撤池/无效地址）
-            const count = (this.addressFailureCounts.get(lower) || 0) + 1;
-            this.addressFailureCounts.set(lower, count);
-            if (count >= this.MAX_CONSECUTIVE_FAILURES) {
-              this.markAddressInvalid(targetAddr);
-            }
-          }
+        if (fr.networkError) {
+          hadNetworkError = true;
+          continue;
+        }
+        if (fr.items.length > 0) {
+          items.push(...fr.items);
+          this.suppression.clearSuppression([lower]);
+        } else {
+          // 明确返回 HTTP 成功但依然无交易对（已归零/撤池/无效地址）
+          this.suppression.incrementFailure(targetAddr);
         }
       }
     }
 
-    return items;
+    return { quotes: items, hadNetworkError };
   }
 
   private async fetchBatch(
@@ -247,10 +238,18 @@ export class DexScreenerService {
         if (!best) continue;
 
         const priceUsd = parseFloat(best.priceUsd) || 0;
-        const changeH24 = best.priceChange?.h24 ?? 0;
+        // DexScreener 的 priceChange 各档位在脏数据/新上线池子里可能是字符串或 null，
+        // 直接 `?? 0` 只挡住 null/undefined，挡不住 "abc" / NaN / Infinity：
+        // 一旦漏进来，`priceUsd / (1 + NaN / 100)` 会把 estimatedOpen 变成 NaN，
+        // changePercent 也会是 NaN，最终在 UI 的 toFixed 上抛 TypeError 打断整条渲染。
+        // 与下方 priceChangeMulti 使用同一验型口径（§5.5 上游数据必须验型）。
+        const rawH24 = best.priceChange?.h24;
+        const changeH24 = typeof rawH24 === "number" && Number.isFinite(rawH24) ? rawH24 : 0;
 
         let estimatedOpen: number | undefined = undefined;
-        if (priceUsd > 0 && changeH24 !== -100) {
+        // 开盘价反推要求分母 1 + h24/100 > 0，即 h24 > -100：只排除精确 -100 会让
+        // h24=-99.9 反推出「现价×1000」、h24=-120 反推出负开盘价（P3-6）。
+        if (priceUsd > 0 && changeH24 > -100) {
           estimatedOpen = priceUsd / (1 + changeH24 / 100);
         }
 

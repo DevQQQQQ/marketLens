@@ -3,8 +3,9 @@
 // 状态栏持仓条、侧边栏总览组与 QuickPick 总账浮窗共用本模块，
 // 禁止在任何 UI 层就地复制累加/换算公式（AGENTS.md §5.5）。
 import type { MarketSection } from "../types";
-import type { HoldingItemQuote } from "./symbolHelper.ts";
-import { deriveTodayProfit } from "./symbolHelper.ts";
+import type { HoldingItemQuote } from "./holdingQuotes.ts";
+import { deriveTodayProfit } from "./todayProfit.ts";
+
 import { logger } from "./logger.ts";
 
 /** 总账基准货币（用户可选，默认 CNY） */
@@ -106,6 +107,9 @@ export function setLiveFxRates(live: LiveFxRates | undefined): void {
 export function getEffectiveFxRates(): EffectiveFxRates {
   if (
     liveFxRates &&
+    // 时钟回拨防护：fetchedAt 晚于当前时间时 elapsed 为负，若不钳为 >= 0，
+    // 会把「未来时间戳」误判成「仍然新鲜」而长期沿用一条过期的实时汇率。
+    Date.now() - liveFxRates.fetchedAt >= 0 &&
     Date.now() - liveFxRates.fetchedAt < FX_LIVE_STALE_MS
   ) {
     return {

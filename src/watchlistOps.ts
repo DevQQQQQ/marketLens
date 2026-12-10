@@ -1,10 +1,14 @@
 import * as vscode from "vscode";
 import { StockItem, WatchlistProvider } from "./ui/watchlistProvider.ts";
 import type { MarketItem, PriceAlertItem, WatchlistConfig, WatchConfigItem, AssetType } from "./types/index.ts";
-import { isSameSymbol, normalizeSymbolKey, resolveItemDisplayName, batchReorderWatchlist, applyAlertRuleDelta, type ReorderItemDescriptor } from "./utils/symbolHelper.ts";
+import { resolveItemDisplayName } from "./utils/displayName.ts";
+import { batchReorderWatchlist, type ReorderItemDescriptor } from "./utils/reorder.ts";
+import { isSameSymbol, normalizeSymbolKey } from "./utils/symbolIdentity.ts";
+import { applyAlertRuleDelta, sanitizeAlerts } from "./utils/configSanitize.ts";
 import { validateAndParseInput, type ParsedItemInput } from "./utils/inputValidator.ts";
 import { searchSymbols } from "./services/symbolSearchService.ts";
 import { readConfig, SECTION_DEFAULT_GROUP_NAMES } from "./utils/config.ts";
+import { mutateWatchlist, readWatchlistFresh } from "./utils/watchlistWrite.ts";
 import { SettingsWebviewPanel } from "./ui/settingsWebview.ts";
 import { logger } from "./utils/logger.ts";
 import { canOpenPrompt, emitStatusMessage, isBossKeyActive, maskNumbers, showInfoMessage } from "./utils/feedback.ts";
@@ -20,6 +24,15 @@ export interface WatchlistOpsContext {
 interface AddItemQuickPickItem extends vscode.QuickPickItem {
   detected: ParsedItemInput;
   suggestedName?: string;
+}
+
+/**
+ * 测试桥接扩展：mock vscode 的 `show()` 通过读取 QuickPick 上的 `_validateInput` 来驱动
+ * `window.showInputBox` 的 validateInput（见 scripts/setup-mock-vscode.js:258-262）。
+ * 真实 VS Code 的 QuickPick 类型不含该字段，这里用收窄的交集类型标注，避免 `as any`。
+ */
+interface AddItemQuickPick extends vscode.QuickPick<AddItemQuickPickItem> {
+  _validateInput?: (v: string) => string | undefined;
 }
 
 export class WatchlistOps {
@@ -82,7 +95,7 @@ export class WatchlistOps {
    */
   private async promptForSymbol(): Promise<{ detected: ParsedItemInput; suggestedName?: string } | undefined> {
     return new Promise((resolve) => {
-      const qp = vscode.window.createQuickPick<AddItemQuickPickItem>();
+      const qp = vscode.window.createQuickPick<AddItemQuickPickItem>() as AddItemQuickPick;
 
       qp.title = "添加自选标的 (支持代码 / 拼音缩写 / 中文名 / 币对 / 合约)";
       qp.placeholder = "如：600519、gzmt、贵州茅台、BTCUSDT、AAPL、0x...";
@@ -91,7 +104,7 @@ export class WatchlistOps {
       qp.matchOnDetail = true;
 
       // 绑定校验函数供 mock 测试环境识别
-      (qp as any)._validateInput = (v: string) => {
+      qp._validateInput = (v: string) => {
         const res = validateAndParseInput(v);
         return res.error ? res.error : undefined;
       };
@@ -259,9 +272,6 @@ export class WatchlistOps {
     const sym = detected.symbol;
 
     // ── Step 2: 严格锁定到匹配的系统专属分组（防呆拦截跨市场错配，暂不支持自定义分组） ─
-    const watchlist: WatchlistConfig =
-      vscode.workspace.getConfiguration("marketlens").get<WatchlistConfig>("watchlist", {});
-
     const validGroups: string[] = [];
     if (detected.defaultGroup) {
       validGroups.push(detected.defaultGroup);
@@ -289,8 +299,9 @@ export class WatchlistOps {
       targetGroup = pickedGroup;
     }
 
-    // ── Step 3: 检查是否已存在（去重）───────────────────────────
-    const groupItems: WatchConfigItem[] = watchlist[targetGroup] ?? [];
+    // ── Step 3: 检查是否已存在（去重，快检）─────────────────────
+    // 以磁盘现值为基准，避免使用交互窗口前的陈旧快照（P1-1）；权威去重在下方 mutateWatchlist 内再次执行。
+    const groupItems: WatchConfigItem[] = readWatchlistFresh()[targetGroup] ?? [];
     const alreadyExists = groupItems.some(
       (item) => isSameSymbol(item?.symbol, sym) || item?.symbol?.toLowerCase() === sym.toLowerCase()
     );
@@ -311,6 +322,13 @@ export class WatchlistOps {
         title: `为 "${sym}" 设置显示名称（可选）`,
         prompt: "直接按 Enter 默认使用标的代码作为显示名称",
         placeHolder: `如：${defaultPlaceholder}`,
+        validateInput: (value) => {
+          const trimmed = value.trim();
+          if (trimmed.length > 24) {
+            return "显示名称过长（最多 24 个字符）";
+          }
+          return null;
+        },
       });
       if (customNameInput === undefined) {
         return; // 用户按下 Esc 取消
@@ -339,43 +357,60 @@ export class WatchlistOps {
       }
     }
 
-    const updated = {
-      ...watchlist,
-      [targetGroup]: [
-        ...groupItems,
-        { symbol: symToSave, name: finalName, type: finalType },
-      ],
-    };
-
+    // ── Step 4: 串行「读→改→写」落盘（以磁盘现值为基准，权威去重，杜绝 lost update）──
+    let updated: WatchlistConfig;
     try {
-      await vscode.workspace
-        .getConfiguration("marketlens")
-        .update("watchlist", updated, vscode.ConfigurationTarget.Global);
-
-      // 立即针对新增标的发起定向高速拉取并直接写入内存缓存（彻底消除全量轮询锁、VS Code 异步落盘与休市时序抖动）
-      try {
-        if (this.fetchAndCacheSymbols) {
-          await this.fetchAndCacheSymbols([{ symbol: symToSave, type: finalType, groupName: targetGroup }]);
-        } else if (this.refresh) {
-          await this.refresh(true, updated);
-        } else {
-          await vscode.commands.executeCommand("marketlens.refresh");
+      const result = await mutateWatchlist((fresh) => {
+        const freshGroupItems = fresh[targetGroup] ?? [];
+        const dup = freshGroupItems.some(
+          (item) =>
+            isSameSymbol(item?.symbol, symToSave) ||
+            item?.symbol?.toLowerCase() === symToSave.toLowerCase()
+        );
+        if (dup) {
+          return undefined;
         }
-      } catch (err) {
-        logger.debug("[addItem] instant symbol fetch error", err);
+        return {
+          ...fresh,
+          [targetGroup]: [
+            ...freshGroupItems,
+            { symbol: symToSave, name: finalName, type: finalType },
+          ],
+        };
+      });
+      if (result === undefined) {
+        void vscode.window.showWarningMessage(
+          `MarketLens: "${sym}" 已在分组 "${targetGroup}" 中`
+        );
+        return;
       }
-
-      // 拉取后（已写入 quoteCache）一次性重建树视图与设置面板，杜绝先显示“获取行情中...”的短暂闪烁
-      this.rebuildTree(updated);
-      SettingsWebviewPanel.syncSettings();
-
-      const displayDesc = finalName !== sym ? `${finalName} (${sym})` : sym;
-      emitStatusMessage(maskNumbers(`$(check) 已添加 "${displayDesc}" 到 ${targetGroup}`), 3000);
+      updated = result;
     } catch (err: unknown) {
       void vscode.window.showErrorMessage(
         `无法写入用户设置：${(err as Error)?.message || String(err)}。请检查 VS Code 的 settings.json 文件是否包含语法错误。`
       );
+      return;
     }
+
+    // 立即针对新增标的发起定向高速拉取并直接写入内存缓存（彻底消除全量轮询锁、VS Code 异步落盘与休市时序抖动）
+    try {
+      if (this.fetchAndCacheSymbols) {
+        await this.fetchAndCacheSymbols([{ symbol: symToSave, type: finalType, groupName: targetGroup }]);
+      } else if (this.refresh) {
+        await this.refresh(true, updated);
+      } else {
+        await vscode.commands.executeCommand("marketlens.refresh");
+      }
+    } catch (err) {
+      logger.debug("[addItem] instant symbol fetch error", err);
+    }
+
+    // 拉取后（已写入 quoteCache）一次性重建树视图与设置面板，杜绝先显示“获取行情中...”的短暂闪烁
+    this.rebuildTree(updated);
+    SettingsWebviewPanel.syncSettings();
+
+    const displayDesc = finalName !== sym ? `${finalName} (${sym})` : sym;
+    emitStatusMessage(maskNumbers(`$(check) 已添加 "${displayDesc}" 到 ${targetGroup}`), 3000);
   }
 
   /**
@@ -387,9 +422,6 @@ export class WatchlistOps {
       return;
     }
 
-    const cfg = readConfig();
-    const watchlist = { ...cfg.watchlist };
-
     let targetSymbol: string | undefined;
     let targetGroup: string | undefined;
     let targetName: string | undefined;
@@ -399,6 +431,7 @@ export class WatchlistOps {
       targetGroup  = node.groupName;
       targetName   = node.item?.name || targetSymbol;
     } else {
+      const watchlist = readWatchlistFresh();
       const allItems: { label: string; description: string; group: string; symbol: string }[] = [];
       for (const [grp, items] of Object.entries(watchlist)) {
         for (const it of items ?? []) {
@@ -429,44 +462,56 @@ export class WatchlistOps {
 
     if (!targetSymbol) { return; }
 
-    if (!targetGroup) {
-      for (const [grp, items] of Object.entries(watchlist)) {
-        if (items?.some((it) => isSameSymbol(it?.symbol, targetSymbol))) {
-          targetGroup = grp;
+    // 匹配谓词只认符号身份（与 removeItem 同口径，AGENTS.md §5.5）
+    const matchesTarget = (it?: { symbol?: string } | null): boolean => {
+      if (!it || !it.symbol) return false;
+      if (isSameSymbol(it.symbol, targetSymbol!)) return true;
+      if (node?.item?.id && isSameSymbol(it.symbol, node.item.id)) return true;
+      if (node?.item?.symbol && isSameSymbol(it.symbol, node.item.symbol)) return true;
+      return false;
+    };
+
+    // 预检（只读，用于定位分组与提示文案；权威写入在 mutateWatchlist 链内重读，见 P1-1）
+    const pre = readWatchlistFresh();
+    let resolvedGroup = targetGroup;
+    if (!resolvedGroup) {
+      for (const [grp, items] of Object.entries(pre)) {
+        if (items?.some((it) => matchesTarget(it))) {
+          resolvedGroup = grp;
           break;
         }
       }
     }
 
-    if (!targetGroup || !watchlist[targetGroup]) { return; }
+    if (!resolvedGroup || !pre[resolvedGroup]) { return; }
 
-    const items = [...watchlist[targetGroup]];
-    const index = items.findIndex(
-      (it) =>
-        isSameSymbol(it?.symbol, targetSymbol) ||
-        it?.symbol?.toLowerCase() === targetSymbol!.toLowerCase() ||
-        (node?.item?.id && isSameSymbol(it?.symbol, node.item.id)) ||
-        (node?.item?.symbol && isSameSymbol(it?.symbol, node.item.symbol))
-    );
-
-    if (index === -1) {
+    const preIndex = [...pre[resolvedGroup]!].findIndex((it) => matchesTarget(it));
+    if (preIndex === -1) {
       return;
     }
-    if (index === 0) {
+    if (preIndex === 0) {
       emitStatusMessage(maskNumbers(`$(info) "${targetName || targetSymbol}" 已在最顶部`), 2500);
       return;
     }
 
-    const [pinnedItem] = items.splice(index, 1);
-    items.unshift(pinnedItem);
-    watchlist[targetGroup] = items;
-
+    // 权威：串行「读→改→写」，以磁盘现值为基准避免 lost update
     try {
-      await vscode.workspace
-        .getConfiguration("marketlens")
-        .update("watchlist", watchlist, vscode.ConfigurationTarget.Global);
+      const result = await mutateWatchlist((fresh) => {
+        const group = resolvedGroup!;
+        const items = [...(fresh[group] || [])];
+        const index = items.findIndex((it) => matchesTarget(it));
+        if (index === -1 || index === 0) {
+          return undefined;
+        }
+        const [pinnedItem] = items.splice(index, 1);
+        items.unshift(pinnedItem!);
+        return { ...fresh, [group]: items };
+      });
+      if (result === undefined) {
+        return; // 竞态下被并发改动，静默放弃
+      }
 
-      this.rebuildTree(watchlist);
+      this.rebuildTree(result);
       SettingsWebviewPanel.syncSettings();
 
       emitStatusMessage(maskNumbers(`$(pin) 已将 "${targetName || targetSymbol}" 置顶`), 3000);
@@ -486,8 +531,7 @@ export class WatchlistOps {
       return;
     }
 
-    const cfg = readConfig();
-    const watchlist = { ...cfg.watchlist };
+    const watchlist = readWatchlistFresh();
 
     let targetSymbol: string | undefined;
     let targetGroup: string | undefined;
@@ -549,105 +593,117 @@ export class WatchlistOps {
       return false;
     };
 
-    // 严格限定在目标分组内移除；targetGroup 已锁定时不得越组做全局兜底清扫
-    let removed = false;
-    for (const [grp, items] of Object.entries(watchlist)) {
-      if (targetGroup && grp !== targetGroup) { continue; }
-      if (!Array.isArray(items)) { continue; }
-      const beforeLen = items.length;
-      const filtered = items.filter((it) => !matchItem(it));
-      if (filtered.length !== beforeLen) {
-        watchlist[grp] = filtered;
-        removed = true;
-      }
-    }
-
-    if (!removed) {
-      showInfoMessage(
-        `MarketLens: 未在${targetGroup ? `分组【${targetGroup}】的` : ""}自选里找到 "${targetName || targetSymbol}"`
-      );
-      return;
-    }
-
-    // 保存更新到全局配置
+    // 严格限定在目标分组内移除；targetGroup 已锁定时不得越组做全局兜底清扫。
+    // 串行「读→改→写」，以磁盘现值为基准，避免确认框期间的并发落盘被旧快照整幅覆盖（P1-1）。
+    let updated: WatchlistConfig;
     try {
-      await vscode.workspace
-        .getConfiguration("marketlens")
-        .update("watchlist", watchlist, vscode.ConfigurationTarget.Global);
-
-      // 检查该标的是否在其它分组中依然保留；若全部分组均已不存在该标的，同步清理孤儿预警规则与缓存
-      let stillExists = false;
-      for (const items of Object.values(watchlist)) {
-        if (items && items.some((it) => matchItem(it))) {
-          stillExists = true;
-          break;
-        }
-      }
-
-      if (!stillExists) {
-        // 清理孤儿预警规则
-        const currentAlerts = { ...(cfg.alerts || {}) };
-        const keysToDelete = new Set<string>();
-        if (targetSymbol) {
-          keysToDelete.add(targetSymbol);
-          keysToDelete.add(targetSymbol.toLowerCase());
-          keysToDelete.add(normalizeSymbolKey(targetSymbol));
-        }
-        if (node?.item?.id) {
-          keysToDelete.add(node.item.id);
-          keysToDelete.add(node.item.id.toLowerCase());
-          keysToDelete.add(normalizeSymbolKey(node.item.id));
-        }
-        if (node?.item?.symbol) {
-          keysToDelete.add(node.item.symbol);
-          keysToDelete.add(node.item.symbol.toLowerCase());
-          keysToDelete.add(normalizeSymbolKey(node.item.symbol));
-        }
-
-        let alertModified = false;
-        for (const k of keysToDelete) {
-          if (k && k in currentAlerts) {
-            delete currentAlerts[k];
-            alertModified = true;
+      const result = await mutateWatchlist((fresh) => {
+        let removed = false;
+        const next: WatchlistConfig = {};
+        for (const [grp, items] of Object.entries(fresh)) {
+          if (targetGroup && grp !== targetGroup) {
+            next[grp] = items;
+            continue;
           }
+          if (!Array.isArray(items)) {
+            next[grp] = items;
+            continue;
+          }
+          const filtered = items.filter((it) => !matchItem(it));
+          if (filtered.length !== items.length) {
+            removed = true;
+          }
+          next[grp] = filtered;
         }
+        return removed ? next : undefined;
+      });
 
-        if (alertModified) {
-          await vscode.workspace
-            .getConfiguration("marketlens")
-            .update("alerts", currentAlerts, vscode.ConfigurationTarget.Global);
-          this.treeProvider?.setAlerts(currentAlerts);
-        }
-
-        // 清理缓存（支持原生代码、小写、无符号及 normalizeSymbolKey 规范化键）
-        if (targetSymbol) {
-          this.quoteCache.delete(targetSymbol.toLowerCase());
-          this.quoteCache.delete(targetSymbol.toLowerCase().replace(/[\._\-]/g, ""));
-          const normTarget = normalizeSymbolKey(targetSymbol);
-          if (normTarget) { this.quoteCache.delete(normTarget); }
-        }
-        if (node?.item?.id) {
-          this.quoteCache.delete(node.item.id.toLowerCase());
-          const normId = normalizeSymbolKey(node.item.id);
-          if (normId) { this.quoteCache.delete(normId); }
-        }
-        if (node?.item?.symbol) {
-          this.quoteCache.delete(node.item.symbol.toLowerCase());
-          const normSym = normalizeSymbolKey(node.item.symbol);
-          if (normSym) { this.quoteCache.delete(normSym); }
-        }
+      if (result === undefined) {
+        showInfoMessage(
+          `MarketLens: 未在${targetGroup ? `分组【${targetGroup}】的` : ""}自选里找到 "${targetName || targetSymbol}"`
+        );
+        return;
       }
-
-      // 重新构建树视图
-      this.rebuildTree(watchlist);
-      SettingsWebviewPanel.syncSettings();
-
-      emitStatusMessage(maskNumbers(`$(trash) 已删除 "${targetName || targetSymbol}"`), 3000);
+      updated = result;
     } catch (err: unknown) {
       void vscode.window.showErrorMessage(
         `无法更新设置：${(err as Error)?.message || String(err)}。请检查 VS Code 的 settings.json 文件是否包含语法错误。`
       );
+      return;
     }
+
+    // 检查该标的是否在其它分组中依然保留；若全部分组均已不存在该标的，同步清理孤儿预警规则与缓存
+    let stillExists = false;
+    for (const items of Object.values(updated)) {
+      if (items && items.some((it) => matchItem(it))) {
+        stillExists = true;
+        break;
+      }
+    }
+
+    if (!stillExists) {
+      // 清理孤儿预警规则（P1-2）：以磁盘现值为基准消毒后删除，绝不使用确认框之前的旧快照
+      // 整幅覆盖——那会抹掉确认框停留期间在设置面板新增的预警规则。
+      const diskAlerts = sanitizeAlerts(
+        vscode.workspace.getConfiguration("marketlens").get("alerts", {})
+      );
+      const currentAlerts = { ...diskAlerts };
+      const keysToDelete = new Set<string>();
+      if (targetSymbol) {
+        keysToDelete.add(targetSymbol);
+        keysToDelete.add(targetSymbol.toLowerCase());
+        keysToDelete.add(normalizeSymbolKey(targetSymbol));
+      }
+      if (node?.item?.id) {
+        keysToDelete.add(node.item.id);
+        keysToDelete.add(node.item.id.toLowerCase());
+        keysToDelete.add(normalizeSymbolKey(node.item.id));
+      }
+      if (node?.item?.symbol) {
+        keysToDelete.add(node.item.symbol);
+        keysToDelete.add(node.item.symbol.toLowerCase());
+        keysToDelete.add(normalizeSymbolKey(node.item.symbol));
+      }
+
+      let alertModified = false;
+      for (const k of keysToDelete) {
+        if (k && k in currentAlerts) {
+          delete currentAlerts[k];
+          alertModified = true;
+        }
+      }
+
+      if (alertModified) {
+        await vscode.workspace
+          .getConfiguration("marketlens")
+          .update("alerts", currentAlerts, vscode.ConfigurationTarget.Global);
+        this.treeProvider?.setAlerts(currentAlerts);
+      }
+
+      // 清理缓存（支持原生代码、小写、无符号及 normalizeSymbolKey 规范化键）
+      if (targetSymbol) {
+        this.quoteCache.delete(targetSymbol.toLowerCase());
+        this.quoteCache.delete(targetSymbol.toLowerCase().replace(/[\._\-]/g, ""));
+        const normTarget = normalizeSymbolKey(targetSymbol);
+        if (normTarget) { this.quoteCache.delete(normTarget); }
+      }
+      if (node?.item?.id) {
+        this.quoteCache.delete(node.item.id.toLowerCase());
+        const normId = normalizeSymbolKey(node.item.id);
+        if (normId) { this.quoteCache.delete(normId); }
+      }
+      if (node?.item?.symbol) {
+        this.quoteCache.delete(node.item.symbol.toLowerCase());
+        const normSym = normalizeSymbolKey(node.item.symbol);
+        if (normSym) { this.quoteCache.delete(normSym); }
+      }
+    }
+
+    // 重新构建树视图
+    this.rebuildTree(updated);
+    SettingsWebviewPanel.syncSettings();
+
+    emitStatusMessage(maskNumbers(`$(trash) 已删除 "${targetName || targetSymbol}"`), 3000);
   }
 
   /**
@@ -899,18 +955,18 @@ export class WatchlistOps {
 
     if (!targetGroup || !targetSymbol) return;
 
-    const cfg = readConfig();
-    const watchlist = { ...cfg.watchlist };
-    const groupList = [...(watchlist[targetGroup] || [])];
-    const itemIndex = groupList.findIndex(
+    // 读取当前持仓作为输入框初始值（只读；权威写入在 mutateWatchlist 链内重读，见 P1-1）
+    const preWatchlist = readWatchlistFresh();
+    const preGroupList = [...(preWatchlist[targetGroup] || [])];
+    const preItemIndex = preGroupList.findIndex(
       (it) => normalizeSymbolKey(it.symbol) === normalizeSymbolKey(targetSymbol!) || it.symbol === targetSymbol
     );
-    if (itemIndex === -1) {
+    if (preItemIndex === -1) {
       void vscode.window.showWarningMessage(`未在分组【${targetGroup}】中找到标的 ${targetSymbol}`);
       return;
     }
 
-    const currentItem = { ...groupList[itemIndex] };
+    const currentItem = { ...preGroupList[preItemIndex] };
     const initialCost = currentItem.cost !== undefined ? String(currentItem.cost) : "";
     const initialShares = currentItem.shares !== undefined ? String(currentItem.shares) : "";
 
@@ -921,8 +977,9 @@ export class WatchlistOps {
       value: initialCost,
       validateInput: (v) => {
         const trimmed = v.trim();
-        if (!trimmed || trimmed === "0") return null;
+        if (!trimmed) return null;
         const num = parseFloat(trimmed);
+        if (num === 0) return null;
         if (!Number.isFinite(num) || num < 0) return "请输入合法的非负有效数字";
         return null;
       },
@@ -931,16 +988,26 @@ export class WatchlistOps {
     if (costInput === undefined) return;
 
     const trimmedCost = costInput.trim();
-    if (!trimmedCost || trimmedCost === "0") {
-      delete currentItem.cost;
-      delete currentItem.shares;
-      groupList[itemIndex] = currentItem;
-      watchlist[targetGroup] = groupList;
+    if (!trimmedCost || parseFloat(trimmedCost) === 0) {
+      // 清除持仓：串行「读→改→写」
       try {
-        await vscode.workspace
-          .getConfiguration("marketlens")
-          .update("watchlist", watchlist, vscode.ConfigurationTarget.Global);
-        this.rebuildTree(watchlist);
+        const result = await mutateWatchlist((fresh) => {
+          const groupList = [...(fresh[targetGroup!] || [])];
+          const idx = groupList.findIndex(
+            (it) => normalizeSymbolKey(it.symbol) === normalizeSymbolKey(targetSymbol!) || it.symbol === targetSymbol
+          );
+          if (idx === -1) return undefined;
+          const updated = { ...groupList[idx]! };
+          delete updated.cost;
+          delete updated.shares;
+          groupList[idx] = updated;
+          return { ...fresh, [targetGroup!]: groupList };
+        });
+        if (result === undefined) {
+          void vscode.window.showWarningMessage(`未在分组【${targetGroup}】中找到标的 ${targetSymbol}`);
+          return;
+        }
+        this.rebuildTree(result);
         SettingsWebviewPanel.syncSettings();
         showInfoMessage(maskNumbers(`已清除【${targetName}】的持仓信息`));
       } catch (err: unknown) {
@@ -969,16 +1036,23 @@ export class WatchlistOps {
 
     const sharesVal = parseFloat(sharesInput.trim());
     if (!Number.isFinite(sharesVal) || sharesVal <= 0) return;
-    currentItem.cost = costVal;
-    currentItem.shares = sharesVal;
-    groupList[itemIndex] = currentItem;
-    watchlist[targetGroup] = groupList;
 
+    // 设置持仓：串行「读→改→写」
     try {
-      await vscode.workspace
-        .getConfiguration("marketlens")
-        .update("watchlist", watchlist, vscode.ConfigurationTarget.Global);
-      this.rebuildTree(watchlist);
+      const result = await mutateWatchlist((fresh) => {
+        const groupList = [...(fresh[targetGroup!] || [])];
+        const idx = groupList.findIndex(
+          (it) => normalizeSymbolKey(it.symbol) === normalizeSymbolKey(targetSymbol!) || it.symbol === targetSymbol
+        );
+        if (idx === -1) return undefined;
+        groupList[idx] = { ...groupList[idx]!, cost: costVal, shares: sharesVal };
+        return { ...fresh, [targetGroup!]: groupList };
+      });
+      if (result === undefined) {
+        void vscode.window.showWarningMessage(`未在分组【${targetGroup}】中找到标的 ${targetSymbol}`);
+        return;
+      }
+      this.rebuildTree(result);
       SettingsWebviewPanel.syncSettings();
       showInfoMessage(
         maskNumbers(`✅ 已设置【${targetName}】持仓：${sharesVal} 股/份，成本价 ${costVal}`)
@@ -1068,7 +1142,8 @@ export class WatchlistOps {
   }
 
   /**
-   * 切换标的是否在底部状态栏参与轮播展示 (T1-4: 股票池与展示池解耦)
+   * 逐标的的底部轮播开关已不再生效：组内全部标的均参与轮播（见 extractStatusBarQuotes）。
+   * 命令 ID 与菜单入口作为已发布公开契约保留，执行时明确告知用户，避免「点了没反应」。
    */
   public async toggleStatusBarItem(node?: StockItem): Promise<void> {
     if (!canOpenPrompt(Boolean(node))) {
@@ -1076,67 +1151,9 @@ export class WatchlistOps {
       return;
     }
 
-    let targetGroup: string | undefined;
-    let targetSymbol: string | undefined;
-    let targetName: string | undefined;
-
-    if (node && node.item) {
-      targetGroup = node.groupName;
-      targetSymbol = node.confSymbol || node.item.symbol;
-      targetName = resolveItemDisplayName(node.confName, node.confSymbol, node.item, node.alias);
-    } else {
-      const cfg = readConfig();
-      const allItems: Array<{ label: string; description: string; group: string; symbol: string; name: string }> = [];
-      for (const [grp, items] of Object.entries(cfg.watchlist || {})) {
-        for (const it of items ?? []) {
-          if (!it?.symbol) continue;
-          allItems.push({
-            label: it.alias || it.name || it.symbol,
-            description: `分组: ${grp} · 代码: ${it.symbol}`,
-            group: grp,
-            symbol: it.symbol,
-            name: it.alias || it.name || it.symbol,
-          });
-        }
-      }
-      if (allItems.length === 0) {
-        showInfoMessage("自选列表为空，无法设置。");
-        return;
-      }
-      const picked = await vscode.window.showQuickPick(allItems, { placeHolder: "选择要切换状态栏轮播展示的标的" });
-      if (!picked) return;
-      targetGroup = picked.group;
-      targetSymbol = picked.symbol;
-      targetName = picked.name;
-    }
-
-    const cfg = readConfig();
-    const updated = { ...cfg.watchlist };
-    const list = updated[targetGroup] ? [...updated[targetGroup]!] : [];
-    const idx = list.findIndex(
-      (it) => it.symbol === targetSymbol || normalizeSymbolKey(it.symbol) === normalizeSymbolKey(targetSymbol!)
+    void vscode.window.showInformationMessage(
+      "底部状态栏轮播现在按分组生效：只要该板块开启轮播且未休市，组内全部标的都会参与，无需逐个开关。"
     );
-    if (idx === -1) return;
-
-    const currentItem = list[idx]!;
-    // 默认是 true（轮播），切换为 false 则停用，反之重新启用
-    const nextShow = currentItem.showInStatusBar === false ? true : false;
-    list[idx] = {
-      ...currentItem,
-      showInStatusBar: nextShow,
-    };
-    updated[targetGroup] = list;
-
-    try {
-      await vscode.workspace.getConfiguration("marketlens").update("watchlist", updated, vscode.ConfigurationTarget.Global);
-      this.rebuildTree(updated);
-      SettingsWebviewPanel.syncSettings();
-
-      const statusTip = nextShow ? "已开启状态栏轮播展示" : "已关闭状态栏轮播（仅在自选树常驻）";
-      emitStatusMessage(maskNumbers(`$(check) ${targetName} ${statusTip}`), 3000);
-    } catch (err: unknown) {
-      void vscode.window.showErrorMessage(`切换状态栏轮播失败: ${(err as Error)?.message || String(err)}`);
-    }
   }
 
   /**
@@ -1191,6 +1208,13 @@ export class WatchlistOps {
       prompt: "输入要在侧边栏和状态栏优先展示的简短别名（如“茅台”、“红利低波”）；留空清空别名并恢复默认",
       value: currentAlias || "",
       placeHolder: "例如：茅台",
+      validateInput: (value) => {
+        const trimmed = value.trim();
+        if (trimmed.length > 24) {
+          return "别名过长（最多 24 个字符）";
+        }
+        return null;
+      },
     });
 
     if (input === undefined) return;

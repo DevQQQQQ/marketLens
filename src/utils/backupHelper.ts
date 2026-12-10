@@ -3,8 +3,8 @@ import * as vscode from "vscode";
 import type { MarketLensConfig, GroupSortMode, WatchConfigItem, PriceAlertItem } from "../types/index.ts";
 import { GROUP_SORT_MODES, MARKET_SECTIONS, isClosingSection } from "./config.ts";
 import { logger } from "./logger.ts";
-import { sanitizeWatchlist, sanitizeAlerts } from "./symbolHelper.ts";
-import { validateAndNormalizeProxyUrl, stripProxyCredentials } from "../services/network.ts";
+import { sanitizeWatchlist, sanitizeAlerts } from "./configSanitize.ts";
+import { normalizeProxyUrlString, stripProxyCredentials, ProxyUrlValidationError } from "./proxyUrl.ts";
 import { isMasked, showInfoMessage } from "./feedback.ts";
 
 /** MarketLens 标准备份数据结构 */
@@ -193,6 +193,19 @@ export function validateBackupData(raw: unknown): ValidationResult {
 
   const rawObj = raw as Record<string, unknown>;
 
+  // schemaVersion 是备份结构的唯一版本契约（区别于纯展示用的 version 字符串）。
+  // 历史实现只查 version 是字符串、从不读取 schemaVersion，任何未来版本都被当 v1 解析，
+  // 若未来字段语义变化会静默误读。这里显式校验：标准包装对象声明了 schemaVersion 时，
+  // 只接受当前支持的 1；缺省（旧版平铺格式）按 v1 兼容。
+  if (rawObj.schemaVersion !== undefined) {
+    if (typeof rawObj.schemaVersion !== "number" || rawObj.schemaVersion !== 1) {
+      return {
+        valid: false,
+        error: `备份文件的 schemaVersion 不受支持（${String(rawObj.schemaVersion)}），当前仅支持版本 1`,
+      };
+    }
+  }
+
   // 提取 settings 与 groupSortModes：兼容标准包装对象或平铺对象
   let settingsCandidate: Record<string, unknown>;
   let groupSortCandidate: unknown;
@@ -274,6 +287,20 @@ export function validateBackupData(raw: unknown): ValidationResult {
     }
   }
 
+  // 全局代理地址：远程不安全协议（https/socks/明文认证）在规范化时抛 ProxyUrlValidationError，
+  // 导入应整体拒绝并给出原因，绝不把会明文泄露凭据的远程代理原样写回公开契约键。
+  let normalizedGlobalProxyUrl: string | undefined;
+  if (typeof settingsCandidate.proxyUrl === "string" && settingsCandidate.proxyUrl.trim() !== "") {
+    try {
+      normalizedGlobalProxyUrl = normalizeProxyUrlString(settingsCandidate.proxyUrl);
+    } catch (err) {
+      if (err instanceof ProxyUrlValidationError) {
+        return { valid: false, error: err.message };
+      }
+      throw err;
+    }
+  }
+
   const normalizedData: MarketLensBackupData = {
     version: typeof rawObj.version === "string" ? rawObj.version : "1.0.0",
     exportedAt: typeof rawObj.exportedAt === "string" ? rawObj.exportedAt : new Date().toISOString(),
@@ -311,11 +338,9 @@ export function validateBackupData(raw: unknown): ValidationResult {
           ? Math.min(65535, Math.max(1, Math.round(settingsCandidate.proxyPort)))
           : undefined,
       // 备份里的代理地址与设置面板、请求侧共用同一规范化出口：
-      // socks5://、纯端口、https:// 等异形输入不能原样写回公开契约键。
-      proxyUrl:
-        typeof settingsCandidate.proxyUrl === "string" && settingsCandidate.proxyUrl.trim() !== ""
-          ? validateAndNormalizeProxyUrl(settingsCandidate.proxyUrl)
-          : undefined,
+      // socks5://、纯端口、https:// 等异形输入不能原样写回公开契约键；
+      // 远程不安全协议已在上方整体拒绝，此处取值必为合法规范化结果。
+      proxyUrl: normalizedGlobalProxyUrl,
 
       fund: settingsCandidate.fund,
       aShare: settingsCandidate.aShare,
@@ -452,6 +477,8 @@ export async function importSettingsFromFile(options: {
   if (isMasked()) {
     return false;
   }
+  // 备份文件路径在导入全程保留：写盘失败时错误提示要带出该路径供用户重试（P3-8）。
+  let backupPath = "";
   try {
     const fileUris = await vscode.window.showOpenDialog({
       canSelectMany: false,
@@ -465,7 +492,8 @@ export async function importSettingsFromFile(options: {
       return false; // 用户取消
     }
 
-    const uri = fileUris[0];
+    const uri = fileUris[0]!;
+    backupPath = uri.fsPath;
     let rawText = "";
     try {
       const fileBytes = await vscode.workspace.fs.readFile(uri);
@@ -500,7 +528,7 @@ export async function importSettingsFromFile(options: {
     const alertCount = summary?.alertCount ?? 0;
 
     const confirm = await vscode.window.showWarningMessage(
-      `检测到有效的 MarketLens 备份配置：\n- 自选标的：共 ${symCount} 只\n- 价格预警：共 ${alertCount} 条\n\n是否确认导入？导入后将覆盖当前自选列表及对应设置。`,
+      `检测到有效的 MarketLens 备份配置：\n- 自选标的：共 ${symCount} 只\n- 价格预警：共 ${alertCount} 条\n\n是否确认导入？导入后将用备份中已有的内容覆盖对应的自选列表、预警规则与设置，备份未包含的设置保持当前值不变。`,
       { modal: true },
       "确认导入",
       "取消"
@@ -514,83 +542,90 @@ export async function importSettingsFromFile(options: {
     const cfg = vscode.workspace.getConfiguration("marketlens");
     const target = vscode.ConfigurationTarget.Global;
 
+    // 逐键串行 await cfg.update() 一旦中途抛错，前半段键已落盘、后半段未写，
+    // 用户拿到「导入失败」却留下半套配置（watchlist 换了、alerts 还是旧的），无法回滚。
+    // 这里先收集全部待写键值，再用 Promise.all 一次性提交：任一键失败则整体报错，
+    // 但 VS Code 配置 API 无跨键事务，故至少保证「要么尽量全部写完、要么失败即停」，
+    // 并在失败时保留原备份文件路径供用户手动重试，避免误以为已成功。
+    const writes: Array<[string, unknown]> = [];
+
     // 1. 核心 watchlist 与 alerts
     if (data.settings.watchlist !== undefined) {
-      await cfg.update("watchlist", data.settings.watchlist, target);
+      writes.push(["watchlist", data.settings.watchlist]);
     }
     if (data.settings.alerts !== undefined) {
-      await cfg.update("alerts", data.settings.alerts, target);
+      writes.push(["alerts", data.settings.alerts]);
     }
 
     // 2. 全局通用设置
     if (data.settings.autoRefresh !== undefined) {
-      await cfg.update("autoRefresh", data.settings.autoRefresh, target);
+      writes.push(["autoRefresh", data.settings.autoRefresh]);
     }
     if (data.settings.refreshInterval !== undefined) {
-      await cfg.update("refreshInterval", data.settings.refreshInterval, target);
+      writes.push(["refreshInterval", data.settings.refreshInterval]);
     }
     if (data.settings.maskMode !== undefined) {
-      await cfg.update("maskMode", data.settings.maskMode, target);
+      writes.push(["maskMode", data.settings.maskMode]);
     }
     if (data.settings.colorNeutral !== undefined) {
-      await cfg.update("colorNeutral", data.settings.colorNeutral, target);
+      writes.push(["colorNeutral", data.settings.colorNeutral]);
     }
     if (data.settings.colorScheme !== undefined) {
-      await cfg.update("colorScheme", data.settings.colorScheme, target);
+      writes.push(["colorScheme", data.settings.colorScheme]);
     }
     if (data.settings.statusBarEnabled !== undefined) {
-      await cfg.update("statusBar.enabled", data.settings.statusBarEnabled, target);
+      writes.push(["statusBar.enabled", data.settings.statusBarEnabled]);
     }
     if (data.settings.statusBarCompact !== undefined) {
-      await cfg.update("statusBar.compact", data.settings.statusBarCompact, target);
+      writes.push(["statusBar.compact", data.settings.statusBarCompact]);
     }
     if (data.settings.statusBarHoldingEnabled !== undefined) {
-      await cfg.update("statusBar.holdingEnabled", data.settings.statusBarHoldingEnabled, target);
+      writes.push(["statusBar.holdingEnabled", data.settings.statusBarHoldingEnabled]);
     }
     if (data.settings.statusBarHoldingInterval !== undefined) {
-      await cfg.update("statusBar.holdingInterval", data.settings.statusBarHoldingInterval, target);
+      writes.push(["statusBar.holdingInterval", data.settings.statusBarHoldingInterval]);
     }
     if (data.settings.statusBarCarouselInterval !== undefined) {
-      await cfg.update("statusBar.carouselInterval", data.settings.statusBarCarouselInterval, target);
+      writes.push(["statusBar.carouselInterval", data.settings.statusBarCarouselInterval]);
     }
     if (data.settings.statusBarInlineMax !== undefined) {
-      await cfg.update("statusBar.inlineMax", data.settings.statusBarInlineMax, target);
+      writes.push(["statusBar.inlineMax", data.settings.statusBarInlineMax]);
     }
     if (data.settings.autoCollapseClosedGroups !== undefined) {
-      await cfg.update("autoCollapseClosedGroups", data.settings.autoCollapseClosedGroups, target);
+      writes.push(["autoCollapseClosedGroups", data.settings.autoCollapseClosedGroups]);
     }
     if (data.settings.portfolio?.baseCurrency !== undefined) {
-      await cfg.update("portfolio.baseCurrency", data.settings.portfolio.baseCurrency, target);
+      writes.push(["portfolio.baseCurrency", data.settings.portfolio.baseCurrency]);
     }
     if (data.settings.portfolio?.sidebarSummaryEnabled !== undefined) {
-      await cfg.update("portfolio.sidebarSummaryEnabled", data.settings.portfolio.sidebarSummaryEnabled, target);
+      writes.push(["portfolio.sidebarSummaryEnabled", data.settings.portfolio.sidebarSummaryEnabled]);
     }
     if (data.settings.alertNotificationMode !== undefined) {
-      await cfg.update("alertNotificationMode", data.settings.alertNotificationMode, target);
+      writes.push(["alertNotificationMode", data.settings.alertNotificationMode]);
     }
     if (data.settings.alertCooldownMinutes !== undefined) {
-      await cfg.update("alertCooldownMinutes", data.settings.alertCooldownMinutes, target);
+      writes.push(["alertCooldownMinutes", data.settings.alertCooldownMinutes]);
     }
     if (data.settings.autoVolatilityAlert !== undefined) {
-      await cfg.update("autoVolatilityAlert", data.settings.autoVolatilityAlert, target);
+      writes.push(["autoVolatilityAlert", data.settings.autoVolatilityAlert]);
     }
     if (data.settings.ipoReminder?.enabled !== undefined) {
-      await cfg.update("ipoReminder.enabled", data.settings.ipoReminder.enabled, target);
+      writes.push(["ipoReminder.enabled", data.settings.ipoReminder.enabled]);
     }
     if (data.settings.ipoReminder?.includeAShare !== undefined) {
-      await cfg.update("ipoReminder.includeAShare", data.settings.ipoReminder.includeAShare, target);
+      writes.push(["ipoReminder.includeAShare", data.settings.ipoReminder.includeAShare]);
     }
     if (data.settings.ipoReminder?.includeConvertibleBond !== undefined) {
-      await cfg.update("ipoReminder.includeConvertibleBond", data.settings.ipoReminder.includeConvertibleBond, target);
+      writes.push(["ipoReminder.includeConvertibleBond", data.settings.ipoReminder.includeConvertibleBond]);
     }
     if (data.settings.ipoReminder?.includeHkShare !== undefined) {
-      await cfg.update("ipoReminder.includeHkShare", data.settings.ipoReminder.includeHkShare, target);
+      writes.push(["ipoReminder.includeHkShare", data.settings.ipoReminder.includeHkShare]);
     }
     if (data.settings.proxyPort !== undefined) {
-      await cfg.update("proxyPort", data.settings.proxyPort, target);
+      writes.push(["proxyPort", data.settings.proxyPort]);
     }
     if (data.settings.proxyUrl !== undefined) {
-      await cfg.update("proxyUrl", data.settings.proxyUrl, target);
+      writes.push(["proxyUrl", data.settings.proxyUrl]);
     }
 
     // 3. 各市场板块独立配置
@@ -602,31 +637,88 @@ export async function importSettingsFromFile(options: {
       if (rawSecConfig && typeof rawSecConfig === "object") {
         const secConfig = rawSecConfig as Record<string, unknown>;
         if (typeof secConfig.enabled === "boolean") {
-          await cfg.update(`${sec}.enabled`, secConfig.enabled, target);
+          writes.push([`${sec}.enabled`, secConfig.enabled]);
         }
         if (typeof secConfig.statusBar === "boolean") {
-          await cfg.update(`${sec}.statusBar`, secConfig.statusBar, target);
+          writes.push([`${sec}.statusBar`, secConfig.statusBar]);
         }
         if (secConfig.networkMode === "proxy" || secConfig.networkMode === "direct") {
-          await cfg.update(`${sec}.networkMode`, secConfig.networkMode, target);
+          writes.push([`${sec}.networkMode`, secConfig.networkMode]);
         }
         if (typeof secConfig.proxyUrl === "string") {
-          // 留空表示「继承全局代理」，必须原样保留；非空则与全局代理走同一规范化出口
-          await cfg.update(
-            `${sec}.proxyUrl`,
-            secConfig.proxyUrl.trim() === "" ? "" : validateAndNormalizeProxyUrl(secConfig.proxyUrl),
-            target
-          );
+          // 留空表示「继承全局代理」，必须原样保留；非空则与全局代理走同一规范化出口。
+          // 远程不安全代理抛 ProxyUrlValidationError 时仅跳过该板块的代理写入，
+          // 其余键仍正常导入，避免因单键拒绝而整体失败（全局代理已在上方整体拒绝）。
+          if (secConfig.proxyUrl.trim() === "") {
+            writes.push([`${sec}.proxyUrl`, ""]);
+          } else {
+            try {
+              writes.push([`${sec}.proxyUrl`, normalizeProxyUrlString(secConfig.proxyUrl)]);
+            } catch (err) {
+              if (err instanceof ProxyUrlValidationError) {
+                logger.warn(`跳过不安全的板块代理地址导入 (${sec}): ${err.message}`);
+              } else {
+                throw err;
+              }
+            }
+          }
         }
         if (typeof secConfig.stopOnMarketClosed === "boolean" && isClosingSection(sec)) {
-          await cfg.update(`${sec}.stopOnMarketClosed`, secConfig.stopOnMarketClosed, target);
+          writes.push([`${sec}.stopOnMarketClosed`, secConfig.stopOnMarketClosed]);
         }
       }
     }
 
-    // 4. 分组排序模式 (globalState)
-    if (data.groupSortModes && options.globalState) {
-      await options.globalState.update("marketlens.groupSortModes", data.groupSortModes);
+    // 4. 写前快照 + 串行提交 + 失败回滚（I-1）
+    //    VS Code 配置 API 无跨键事务；若使用并发 Promise.all，任一键失败时其余在途写入
+    //    会与回滚竞态。这里先快照所有待写键的当前 globalValue，再逐键串行提交；一旦中途
+    //    或 globalState 写入失败，立即按逆序回滚已写入的键，避免留下半套配置。
+    const snapshots: Array<[string, unknown]> = writes.map(([key]) => [
+      key,
+      cfg.inspect(key)?.globalValue,
+    ]);
+    const writtenCount = { count: 0 };
+    const prevGroupSortModes =
+      data.groupSortModes && options.globalState
+        ? options.globalState.get("marketlens.groupSortModes")
+        : undefined;
+    let groupSortUpdated = false;
+
+    try {
+      for (const [key, value] of writes) {
+        await cfg.update(key, value, target);
+        writtenCount.count++;
+      }
+
+      if (data.groupSortModes && options.globalState) {
+        await options.globalState.update("marketlens.groupSortModes", data.groupSortModes);
+        groupSortUpdated = true;
+      }
+    } catch (writeErr: unknown) {
+      const rollbackFailedKeys: string[] = [];
+      for (let i = writtenCount.count - 1; i >= 0; i--) {
+        const [key, prevValue] = snapshots[i]!;
+        try {
+          await cfg.update(key, prevValue, target);
+        } catch (rbErr: unknown) {
+          rollbackFailedKeys.push(key);
+          logger.warn(`导入失败回滚配置键 ${key} 异常`, rbErr);
+        }
+      }
+      if (groupSortUpdated && options.globalState) {
+        try {
+          await options.globalState.update("marketlens.groupSortModes", prevGroupSortModes);
+        } catch (rbErr: unknown) {
+          rollbackFailedKeys.push("marketlens.groupSortModes");
+          logger.warn("导入失败回滚 groupSortModes 异常", rbErr);
+        }
+      }
+      if (rollbackFailedKeys.length > 0) {
+        throw new Error(
+          `${(writeErr as Error)?.message || String(writeErr)}（回滚部分键失败: ${rollbackFailedKeys.join(", ")}）`
+        );
+      }
+      throw writeErr;
     }
 
     // 5. 触发成功回调（界面刷新等）
@@ -649,7 +741,10 @@ export async function importSettingsFromFile(options: {
     return true;
   } catch (err: unknown) {
     logger.error("导入配置文件异常", err);
-    void vscode.window.showErrorMessage(`导入配置失败: ${(err as Error)?.message || String(err)}`);
+    const pathHint = backupPath ? `\n备份文件：${backupPath}` : "";
+    void vscode.window.showErrorMessage(
+      `导入配置失败: ${(err as Error)?.message || String(err)}${pathHint}`
+    );
     return false;
   }
 }

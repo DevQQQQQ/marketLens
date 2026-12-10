@@ -1,10 +1,14 @@
 import * as crypto from "node:crypto";
 import * as vscode from "vscode";
-import { detectAvailablePort, getCachedWorkingPort, resetProxyCache, validateAndNormalizeProxyUrl, DEFAULT_PROXY_PORT, DEFAULT_PROXY_URL } from "../services/network.ts";
+import { detectAvailablePort, getCachedWorkingPort, resetProxyCache, validateAndNormalizeProxyUrl } from "../services/network.ts";
+import { DEFAULT_PROXY_PORT, DEFAULT_PROXY_URL, ProxyUrlValidationError } from "../utils/proxyUrl.ts";
 import { getSettingsWebviewHtml } from "./settingsHtml.ts";
 import { logger, describeForLog } from "../utils/logger.ts";
 import type { MarketItem, WatchlistConfig, GroupSortMode } from "../types/index.ts";
-import { normalizeSymbolKey, stripMarketPrefix, resolveItemDisplayName, sanitizeAlerts, applyAlertRuleDelta } from "../utils/symbolHelper.ts";
+import { resolveItemDisplayName } from "../utils/displayName.ts";
+import { normalizeSymbolKey, stripMarketPrefix } from "../utils/symbolIdentity.ts";
+import { sanitizeAlerts, applyAlertRuleDelta, isDangerousConfigKey } from "../utils/configSanitize.ts";
+import { mutateWatchlist } from "../utils/watchlistWrite.ts";
 import {
   readConfig,
   persistProxyToAllSections,
@@ -217,7 +221,7 @@ export class SettingsWebviewPanel {
   // 两条快速预警消息会在 await cfg.update 处交错，后读磁盘缺前一条规则导致后写覆盖前写
   private _alertWriteChain: Promise<void> = Promise.resolve();
 
-  public static createOrShow(extensionUri: vscode.Uri, version?: string) {
+  public static createOrShow(_extensionUri: vscode.Uri, version?: string) {
     const column = vscode.window.activeTextEditor
       ? vscode.window.activeTextEditor.viewColumn
       : undefined;
@@ -243,14 +247,14 @@ export class SettingsWebviewPanel {
       }
     );
 
-    SettingsWebviewPanel.currentPanel = new SettingsWebviewPanel(panel, extensionUri, resolvedVersion);
+    SettingsWebviewPanel.currentPanel = new SettingsWebviewPanel(panel, resolvedVersion);
   }
 
   private static _generateNonce(): string {
     return crypto.randomBytes(16).toString("base64");
   }
 
-  private constructor(panel: vscode.WebviewPanel, extensionUri: vscode.Uri, version: string = "") {
+  private constructor(panel: vscode.WebviewPanel, version: string = "") {
     this._panel = panel;
     this._version = version;
     this._panel.onDidDispose(() => this.dispose(), null, this._disposables);
@@ -272,6 +276,23 @@ export class SettingsWebviewPanel {
                 break;
               }
               const value = coerced.value;
+
+              // 代理地址的远程不安全协议校验（S-3 / P-1）：远程 https://、socks:// 或带认证的
+              // http:// 在规范化出口抛 ProxyUrlValidationError，此处明确拒绝——不更新内存、不落盘，
+              // 并提示用户改用本地代理或 HTTP/Mixed 地址，绝不静默降级为明文 HTTP 代理。
+              if (message.key === "proxyUrl" || message.key.endsWith(".proxyUrl")) {
+                if (typeof value === "string" && value.trim() !== "") {
+                  try {
+                    validateAndNormalizeProxyUrl(value);
+                  } catch (err) {
+                    if (err instanceof ProxyUrlValidationError) {
+                      void vscode.window.showWarningMessage(err.message);
+                      break;
+                    }
+                    throw err;
+                  }
+                }
+              }
 
               // 1. 立即同步触发内存配置更新（0ms 响应，立即刷新状态栏与看板，无需等待磁盘写入）
               try {
@@ -434,15 +455,20 @@ export class SettingsWebviewPanel {
               "取消"
             );
             if (confirm === "确认清空") {
-              try {
-                SettingsWebviewPanel.onDidUpdateSetting?.("alerts", {});
-              } catch (err) {
-                logger.warn("[SettingsWebview] notify clearAllAlerts failed", err);
-              }
-              const cfg = vscode.workspace.getConfiguration("marketlens");
-              await cfg.update("alerts", {}, vscode.ConfigurationTarget.Global);
-              this.sendCurrentSettings();
-              showInfoMessage("✅ 已清空所有价格预警规则");
+              this._alertWriteChain = this._alertWriteChain.then(async () => {
+                try {
+                  SettingsWebviewPanel.onDidUpdateSetting?.("alerts", {});
+                } catch (err) {
+                  logger.warn("[SettingsWebview] notify clearAllAlerts failed", err);
+                }
+                const cfg = vscode.workspace.getConfiguration("marketlens");
+                await cfg.update("alerts", {}, vscode.ConfigurationTarget.Global);
+                this.sendCurrentSettings();
+                showInfoMessage("✅ 已清空所有价格预警规则");
+              }).catch((err) => {
+                logger.warn("[SettingsWebview] clearAllAlerts write failed", err);
+              });
+              await this._alertWriteChain;
             }
             break;
           }
@@ -454,30 +480,49 @@ export class SettingsWebviewPanel {
             }
             break;
           case "updateHolding": {
-            if (message.group && message.symbol) {
-              const cfg = vscode.workspace.getConfiguration("marketlens");
-              const watchlist = JSON.parse(JSON.stringify(cfg.get("watchlist") || {}));
-              const grpList = watchlist[message.group] || [];
-              const it = grpList.find(
-                (x: { symbol?: string }) =>
-                  x &&
-                  typeof x.symbol === "string" &&
-                  (normalizeSymbolKey(x.symbol) === normalizeSymbolKey(message.symbol) ||
-                    x.symbol === message.symbol)
-              );
-              if (it) {
-                if (typeof message.cost === "number" && Number.isFinite(message.cost) && message.cost >= 0) {
-                  it.cost = message.cost;
-                } else {
-                  delete it.cost;
+            if (
+              typeof message.group === "string" &&
+              message.group.length > 0 &&
+              typeof message.symbol === "string" &&
+              message.symbol.length > 0
+            ) {
+              // 组名来自 webview 消息，属外部可控输入：`__proto__` 等危险键会命中原型链（P3-10）。
+              if (isDangerousConfigKey(String(message.group))) {
+                logger.warn(`[SettingsWebview] 拒绝非法自选分组名: ${describeForLog(String(message.group))}`);
+                break;
+              }
+              // 持仓写入同样走串行「读→改→写」，避免与命令层的 addItem / removeItem / setHolding
+              // 并发时用旧快照整幅覆盖（P1-1）。
+              try {
+                const result = await mutateWatchlist((fresh) => {
+                  const grpList = [...(fresh[message.group] || [])];
+                  const idx = grpList.findIndex(
+                    (x: { symbol?: string } | undefined) =>
+                      x &&
+                      typeof x.symbol === "string" &&
+                      (normalizeSymbolKey(x.symbol) === normalizeSymbolKey(message.symbol) ||
+                        x.symbol === message.symbol)
+                  );
+                  if (idx === -1) return undefined;
+                  const updated = { ...grpList[idx]! };
+                  if (typeof message.cost === "number" && Number.isFinite(message.cost) && message.cost >= 0) {
+                    updated.cost = message.cost;
+                  } else {
+                    delete updated.cost;
+                  }
+                  if (typeof message.shares === "number" && Number.isFinite(message.shares) && message.shares > 0) {
+                    updated.shares = message.shares;
+                  } else {
+                    delete updated.shares;
+                  }
+                  grpList[idx] = updated;
+                  return { ...fresh, [message.group]: grpList };
+                });
+                if (result !== undefined) {
+                  this.sendCurrentSettings();
                 }
-                if (typeof message.shares === "number" && Number.isFinite(message.shares) && message.shares > 0) {
-                  it.shares = message.shares;
-                } else {
-                  delete it.shares;
-                }
-                await cfg.update("watchlist", watchlist, vscode.ConfigurationTarget.Global);
-                this.sendCurrentSettings();
+              } catch (err) {
+                logger.error("[SettingsWebview] updateHolding write failed", err);
               }
             }
             break;
@@ -532,22 +577,23 @@ export class SettingsWebviewPanel {
       return false;
     }
 
-    // 1. 立即同步重置内存状态（0延迟清空树节点 🔔 图标与状态栏预警）
+    const cfg = vscode.workspace.getConfiguration("marketlens");
+    const keys = Array.from(ALLOWED_CONFIG_KEYS);
+
+    // 1. 先清空磁盘配置（watchlist、alerts 及所有公开配置项），再通知内存层重读；
+    //    否则 extension.ts 在 onDidUpdateSetting("restoreDefaults") 中调用 readConfig()
+    //    时会读到尚未清空的旧配置，导致状态栏与侧边栏先用旧配置闪现一帧。
+    await Promise.all([
+      cfg.update("watchlist", undefined, vscode.ConfigurationTarget.Global),
+      cfg.update("alerts", undefined, vscode.ConfigurationTarget.Global),
+      ...keys.map((k) => cfg.update(k, undefined, vscode.ConfigurationTarget.Global)),
+    ]);
+
+    // 2. 同步重置内存状态（清空树节点 🔔 图标、冷却记录与排序缓存并按默认配置重绘）
     try {
       SettingsWebviewPanel.onDidUpdateSetting?.("restoreDefaults", true);
     } catch (err) {
       logger.warn("[SettingsWebview] notify restoreDefaults failed", err);
-    }
-
-    const cfg = vscode.workspace.getConfiguration("marketlens");
-    // 先清空核心 watchlist 与价格预警 alerts
-    await cfg.update("watchlist", undefined, vscode.ConfigurationTarget.Global);
-    await cfg.update("alerts", undefined, vscode.ConfigurationTarget.Global);
-
-    const keys = Array.from(ALLOWED_CONFIG_KEYS);
-
-    for (const k of keys) {
-      await cfg.update(k, undefined, vscode.ConfigurationTarget.Global);
     }
 
     if (SettingsWebviewPanel.currentPanel) {

@@ -1,7 +1,7 @@
 // src/services/usStockService.ts
 import type { MarketItem } from "../types";
 import { logger, describeForLog } from "../utils/logger.ts";
-import { normalizeUSCode } from "../utils/symbolHelper.ts";
+import { normalizeUSCode, stripUSExchangeSuffix } from "../utils/symbolIdentity.ts";
 import { TencentBaseService, MIN_TENCENT_FIELDS, parseOptionalFloat } from "./tencentBaseService.ts";
 
 /**
@@ -48,8 +48,8 @@ export class USStockService extends TencentBaseService {
       const match = line.match(/^v_([a-zA-Z0-9._-]+)="(.+)"$/);
       if (!match) { continue; }
 
-      const fullCode = match[1];
-      const f = match[2].split("~");
+      const fullCode = match[1] ?? "";
+      const f = (match[2] ?? "").split("~");
       if (f.length < MIN_TENCENT_FIELDS) {
         logger.warn(
           `[USStockService] 标的 ${describeForLog(fullCode)} 返回字段不足 (length=${f.length})，该代码可能不存在或已退市`
@@ -57,17 +57,17 @@ export class USStockService extends TencentBaseService {
         continue;
       }
 
-      const price     = parseFloat(f[F.PRICE])      || 0;
-      const prevClose = parseFloat(f[F.PREV_CLOSE]) || 0;
-      const open      = parseFloat(f[F.OPEN])       || 0;
-      const high      = parseFloat(f[F.HIGH])       || 0;
-      const low       = parseFloat(f[F.LOW])        || 0;
-      const rawChangeAmt = parseFloat(f[F.CHANGE_AMT]) || 0;
-      const rawChangePct = parseFloat(f[F.CHANGE_PCT]) || 0;
+      const price     = parseFloat(f[F.PRICE] ?? "")      || 0;
+      const prevClose = parseFloat(f[F.PREV_CLOSE] ?? "") || 0;
+      const open      = parseFloat(f[F.OPEN] ?? "")       || 0;
+      const high      = parseFloat(f[F.HIGH] ?? "")       || 0;
+      const low       = parseFloat(f[F.LOW] ?? "")        || 0;
+      const rawChangeAmt = parseFloat(f[F.CHANGE_AMT] ?? "") || 0;
+      const rawChangePct = parseFloat(f[F.CHANGE_PCT] ?? "") || 0;
 
       const { changeAmt, changePct } = this.selfHealChange(price, prevClose, rawChangeAmt, rawChangePct, fullCode);
 
-      const volume    = parseFloat(f[F.VOLUME_SHARES]) || 0;
+      const volume    = parseFloat(f[F.VOLUME_SHARES] ?? "") || 0;
       // ⚠ `F.TURNOVER` = 37 落在上方 `f.length < MIN_TENCENT_FIELDS` 守卫的覆盖范围之外，
       // 必须走可选解析出口，禁止用 `|| 0` 把「上游未供数」伪装成「成交额为 0」（§5.5）。
       const turnover  = parseOptionalFloat(f[F.TURNOVER]);
@@ -90,9 +90,12 @@ export class USStockService extends TencentBaseService {
       const rawAvgPrice  = parseOptionalFloat(f[F.AVG_PRICE]);
       const avgPrice     = (rawAvgPrice !== undefined && rawAvgPrice > 0) ? rawAvgPrice : undefined;
 
+      // 腾讯返回的 CODE 形如 "AAPL.OQ"、"BRK.B.N"：末尾一段是交易所后缀（OQ/N/AM/P），
+      // 必须只剥离**最后一个**点段，不能 split(".")[0] 一刀切。
+      // 旧写法把 BRK.A 与 BRK.B 同时归一为 "brk"，两者身份撞车 —— 加自选、预警匹配、
+      // 别名键都会互相覆盖（§5.5 标的身份必须按标准化后的身份匹配）。
       const rawSymbol = f[F.CODE] || fullCode.replace(/^us[\._\-]?/i, "");
-      const parts = rawSymbol.split(".").filter(Boolean);
-      const symbol = (parts.length > 0 ? parts[0] : rawSymbol).toUpperCase();
+      const symbol = stripUSExchangeSuffix(rawSymbol).toUpperCase();
 
       items.push({
         id:           fullCode,
@@ -134,17 +137,17 @@ export class USStockService extends TencentBaseService {
       const match = line.match(/^var\s+hq_str_gb_([a-zA-Z0-9._-]+)="([^"]*)"$/);
       if (!match || !match[2]) { continue; }
 
-      const symbol = match[1].toUpperCase();
+      const symbol = (match[1] ?? "").toUpperCase();
       const fullCode = `us${symbol}`;
       const f = match[2].split(",");
       if (f.length < 11) { continue; }
 
-      const price = parseFloat(f[1]) || 0;
-      const rawChangePct = parseFloat(f[2]);
-      const rawChangeAmt = parseFloat(f[4]);
-      const open = parseFloat(f[5]) || 0;
-      const high = parseFloat(f[6]) || 0;
-      const low = parseFloat(f[7]) || 0;
+      const price = parseFloat(f[1] ?? "") || 0;
+      const rawChangePct = parseFloat(f[2] ?? "");
+      const rawChangeAmt = parseFloat(f[4] ?? "");
+      const open = parseFloat(f[5] ?? "") || 0;
+      const high = parseFloat(f[6] ?? "") || 0;
+      const low = parseFloat(f[7] ?? "") || 0;
       const parsedPrevClose = f.length > 26 ? parseOptionalFloat(f[26]) : undefined;
       const prevClose = parsedPrevClose !== undefined && parsedPrevClose > 0
         ? parsedPrevClose
@@ -166,7 +169,7 @@ export class USStockService extends TencentBaseService {
         high,
         low,
         change: changeAmt,
-        volume: parseFloat(f[10]) || 0,
+        volume: parseFloat(f[10] ?? "") || 0,
         currency: this.currency,
         dataSource: "新浪财经 (备用源)",
       });

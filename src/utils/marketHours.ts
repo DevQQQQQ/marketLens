@@ -194,6 +194,7 @@ export const US_HOLIDAYS = new Set<string>([
  * 仅覆盖当前至 2027 年底（2026 感恩节次日/平安夜、2027 感恩节次日；2027-12-24 为全天休市）。
  */
 export const US_HALF_DAYS = new Set<string>([
+  "2025-11-28", "2025-12-24",
   "2026-11-27", "2026-12-24",
   "2027-11-26",
 ]);
@@ -348,6 +349,79 @@ export function isUSMarketOpen(date?: Date): boolean {
     return totalMinutes >= 9 * 60 && totalMinutes <= 13 * 60 + 30;
   }
   return totalMinutes >= 9 * 60 && totalMinutes <= 16 * 60 + 30;
+}
+
+/**
+ * 美股交易时段标识。
+ *
+ * 与 `isUSMarketOpen()` 的口径**不可互相替代**：后者是刻意放宽到 09:00–16:30 的
+ * 轮询窗口（给撮合与结算留缓冲），回答「现在该不该轮询」；本类型回答
+ * 「当前报价属于哪个时段」，边界严格按交易所公开时段划分。
+ */
+export type USSession = "premarket" | "regular" | "afterhours" | "overnight" | "closed";
+
+const US_SESSION_LABELS: Record<USSession, string> = {
+  premarket: "盘前",
+  regular: "盘中",
+  afterhours: "盘后",
+  overnight: "夜盘",
+  closed: "休市",
+};
+
+export function getUSSessionLabel(session: USSession): string {
+  return US_SESSION_LABELS[session];
+}
+
+/**
+ * 纯日历运算求「下一天」，**禁止**对时间戳加 24 小时：
+ * 夏令时切换日只有 23 或 25 小时，加 24 小时会跨错日界。
+ */
+function nextCalendarDate(dateStr: string): string {
+  // dateStr 恒为 YYYY-MM-DD，split 必得 3 段，断言为定长元组
+  const [year, month, day] = dateStr.split("-").map(Number) as [number, number, number];
+  return new Date(Date.UTC(year, month - 1, day + 1)).toISOString().slice(0, 10);
+}
+
+function isUSTradingDay(dateStr: string, weekday: number): boolean {
+  return weekday !== 0 && weekday !== 6 && !US_HOLIDAYS.has(dateStr);
+}
+
+/**
+ * 判定当前所处的美股交易时段（严格按美东 America/New_York，区间左闭右开）。
+ *
+ * 夜盘 21:00–次日 04:00 跨零点，归属的是它**所通向的交易日**而非当天：
+ * - 21:00–24:00 段归属次日，仅当次日是交易日时才算夜盘；
+ * - 00:00–04:00 段归属当天，仅当当天是交易日时才算夜盘。
+ *
+ * 由此自然推出周五 20:00 之后一律休市（次日是周六）。实现上必须用
+ * 「目标交易日是否为交易日」判定，只看当天星期几会在周五晚间误报夜盘。
+ */
+export function getUSSession(date?: Date): USSession {
+  const targetDate = date || new Date();
+  checkHolidayCoverage(targetDate, newYorkDateFormatter);
+
+  const { day, totalMinutes } = getZonedTimeParts(newYorkFormatter, targetDate);
+  const dateStr = getZonedDateString(newYorkDateFormatter, targetDate);
+  const todayIsTradingDay = isUSTradingDay(dateStr, day);
+  const regularClose = US_HALF_DAYS.has(dateStr) ? 13 * 60 : 16 * 60;
+
+  if (totalMinutes < 4 * 60) {
+    return todayIsTradingDay ? "overnight" : "closed";
+  }
+  if (totalMinutes < 9 * 60 + 30) {
+    return todayIsTradingDay ? "premarket" : "closed";
+  }
+  if (totalMinutes < regularClose) {
+    return todayIsTradingDay ? "regular" : "closed";
+  }
+  if (totalMinutes < 20 * 60) {
+    return todayIsTradingDay ? "afterhours" : "closed";
+  }
+  // 20:00–21:00 为交易所维护窗口，恒为休市
+  if (totalMinutes < 21 * 60) {
+    return "closed";
+  }
+  return isUSTradingDay(nextCalendarDate(dateStr), (day + 1) % 7) ? "overnight" : "closed";
 }
 
 export interface AdaptiveThrottleOptions {

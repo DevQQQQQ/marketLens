@@ -21,7 +21,7 @@ import { setCachedIpoForTesting, resetIpoCache } from "../src/services/ipoServic
 import { setFxRateFetcherForTesting } from "../src/services/fxRateService.ts";
 import { MASKED_TOOLTIP_TEXT } from "../src/utils/maskState.ts";
 import { isPortfolioHudVisible, closePortfolioHud } from "../src/ui/portfolioHud.ts";
-import { applyAlertRuleDelta, sanitizeAlerts } from "../src/utils/symbolHelper.ts";
+import { applyAlertRuleDelta, sanitizeAlerts } from "../src/utils/configSanitize.ts";
 import { logger } from "../src/utils/logger.ts";
 import type { MarketItem } from "../src/types/index.ts";
 
@@ -46,7 +46,7 @@ async function withCapturedConsole(run: () => void | Promise<void>): Promise<str
 
 /**
  * 设置面板消息总线夹具：接管 createWebviewPanel 并收集 onDidReceiveMessage 监听器，
- * 让用例能真实走完「webview 报文 → 后端处理器」链路（P1-1、P1-2 的守卫都在这条链上）。
+ * 让用例能真实走完「webview 报文 → 后端处理器」链路（R2026-12-P1-1、R2026-12-P1-2 的守卫都在这条链上）。
  */
 function installWebviewMessageHarness() {
   const listeners: Array<(msg: any) => any> = [];
@@ -144,7 +144,7 @@ void test("config - persistProxyToAllSections 与 persistStatusBarToAllSections 
   assert.strictEqual(affects3, false);
 });
 
-void test("P2-1 关闭单个板块不得把用户显式关闭的状态栏总控抬回开启", async () => {
+void test("R2026-12-P2-1 关闭单个板块不得把用户显式关闭的状态栏总控抬回开启", async () => {
   (vscode as any).__resetMock();
   const vcfg = vscode.workspace.getConfiguration("marketlens");
   await vcfg.update("statusBar.enabled", false, vscode.ConfigurationTarget.Global);
@@ -518,14 +518,14 @@ void test("extension 与 commands - 扩展完整生命周期与命令分发集�
     true,
     "toggleMask 执行后 maskMode 必须切换为 true"
   );
-  // P2-2 回归①：命令落盘后必须立刻同步 statusBar 内存态，不等 50ms 防抖，
+  // R2026-12-P2-2 回归①：命令落盘后必须立刻同步 statusBar 内存态，不等 50ms 防抖，
   // 也不依赖配置变更事件（测试宿主根本不派发 onDidChangeConfiguration）。
   assert.deepStrictEqual(
     getMaskSnapshot(),
     { bossKeyActive: false, maskMode: true },
     "toggleMask 后脱敏快照必须立即反映新状态，不得存在 50ms 空窗"
   );
-  // P2-2 回归②：连续切换时决议必须取内存单一真相，不能因 readConfig() 滞后而反向。
+  // R2026-12-P2-2 回归②：连续切换时决议必须取内存单一真相，不能因 readConfig() 滞后而反向。
   await vscode.commands.executeCommand("marketlens.toggleMask");
   assert.strictEqual(vscode.workspace.getConfiguration("marketlens").get("maskMode"), false);
   assert.strictEqual(getMaskSnapshot().maskMode, false);
@@ -545,10 +545,10 @@ void test("extension 与 commands - 扩展完整生命周期与命令分发集�
   await vscode.commands.executeCommand("marketlens.addItem");
   await vscode.commands.executeCommand("marketlens.sortGroup");
 
-  // 3.1 P1-1 回归：命令面板入口的 showLogs 必须与设置面板入口共用同一脱敏判定。
+  // 3.1 R2026-12-P1-1 回归：命令面板入口的 showLogs 必须与设置面板入口共用同一脱敏判定。
   //     此刻老板键已连按两次回到未激活，唯一生效的是 toggleMask 置起的 maskMode；
   //     旧实现只看老板键，命令面板就成了「简洁展示模式」下的漏网入口。
-  //     P2-2 之后命令已会直接同步状态栏内存态；这里仍显式注入脱敏快照，
+  //     R2026-12-P2-2 之后命令已会直接同步状态栏内存态；这里仍显式注入脱敏快照，
   //     是为了把该用例与状态栏实例解耦，只验证 showLogs 守卫本身。
   let logPanelOpened = 0;
   const originalLoggerShow = logger.show;
@@ -616,7 +616,7 @@ void test("extension 与 commands - 扩展完整生命周期与命令分发集�
   await vscode.commands.executeCommand("marketlens.copyCode", "0xbb4CdB9CBd36B01bD1cBaEBF2De08d9173bc095c");
 
   // 5. 测试生命周期注销
-  //    P2-4 回归：三个静态注入位都要复位。遗留引用会让 deactivate 之后仍存活的 webview
+  //    R2026-12-P2-4 回归：三个静态注入位都要复位。遗留引用会让 deactivate 之后仍存活的 webview
   //    回调继续持有上一轮的 scheduler / globalState（内存泄漏 + 跨轮脏写）。
   const { SettingsWebviewPanel } = await import("../src/ui/settingsWebview.ts");
   assert.ok(typeof SettingsWebviewPanel.onDidUpdateSetting === "function", "激活期间必须注入内存更新回调");
@@ -653,7 +653,7 @@ async function seedWatchlist(watchlist: Record<string, unknown>): Promise<void> 
     .update("watchlist", watchlist, vscode.ConfigurationTarget.Global);
 }
 
-void test("P1-6 回归 - 板块开关与条目过滤同源：基金分组不得被 aShare 开关误过滤", async () => {
+void test("R2026-12-P1-6 回归 - 板块开关与条目过滤同源：基金分组不得被 aShare 开关误过滤", async () => {
   const provider = new WatchlistProvider(false, false, "greenUpRedDown");
   const quoteMap = new Map<string, MarketItem>();
   for (const q of [
@@ -690,14 +690,16 @@ void test("P1-6 回归 - 板块开关与条目过滤同源：基金分组不得�
   assert.strictEqual((await provider.getChildren())?.length, 0, "关闭基金板块后分组不得残留");
 });
 
-void test("P1-7 回归 - 今日盈亏公式单一出口，Tooltip 关闭 HTML 渲染并转义外部报文名称", async () => {
-  const { deriveTodayProfit } = await import("../src/utils/symbolHelper.ts");
+void test("R2026-12-P1-7 回归 - 今日盈亏公式单一出口，Tooltip 关闭 HTML 渲染并转义外部报文名称", async () => {
+  const { deriveTodayProfit } = await import("../src/utils/todayProfit.ts");
 
   // 1. 反推优先级：真实涨跌额 > 今开 > 昨收 > 涨跌幅反推
   assert.strictEqual(deriveTodayProfit({ price: 12, change: 1.5, open: 11, prevClose: 10, changePercent: 20 }, 100), 150);
   assert.strictEqual(deriveTodayProfit({ price: 12, change: NaN, open: 11, prevClose: 10 }, 100), 100);
   assert.strictEqual(deriveTodayProfit({ price: 12, open: 0, prevClose: 10 }, 100), 200);
   assert.strictEqual(deriveTodayProfit({ price: 12, changePercent: 20 }, 100), 200, "由涨跌幅反推昨收：12 / 1.2 = 10");
+  assert.strictEqual(deriveTodayProfit({ price: 12, changePercent: -100 }, 100), 0, "changePercent=-100 时锁定 prevPrice 防除零");
+  assert.strictEqual(deriveTodayProfit({ price: 12, changePercent: -150 }, 100), 0, "changePercent<-100 时同样锁定 prevPrice");
   assert.strictEqual(deriveTodayProfit({ price: 12 }, 100), 0, "无任何基准字段时不得凭空生成盈亏");
 
   // 2. 单一实现：侧边栏卡片与状态栏持仓条必须给出同一个今日盈亏数字
@@ -894,7 +896,7 @@ void test("P1 回归 - 预警冷却以绝对到期时刻计量，到期自动回
   }
 });
 
-void test("P2-8 回归 - 预警规则消毒与增量回写（拒绝原型污染键、别名键回收）", () => {
+void test("R2026-12-P2-8 回归 - 预警规则消毒与增量回写（拒绝原型污染键、别名键回收）", () => {
   // 1. 消毒：危险键名与非法阈值一律丢弃（JSON.parse 才会产出真正拥有 __proto__ 自有键的对象）
   const dirty = JSON.parse(`{
     "__proto__": { "symbol": "x", "above": 1 },
@@ -935,7 +937,7 @@ void test("P2-8 回归 - 预警规则消毒与增量回写（拒绝原型污染�
   assert.strictEqual(applyAlertRuleDelta(disk as any, 123 as any, { symbol: "x", above: 1 }), null);
 });
 
-void test("P2-8 回归 - 设置面板消息分发全量分支：alerts 只接受按标的增量回写", async () => {
+void test("R2026-12-P2-8 回归 - 设置面板消息分发全量分支：alerts 只接受按标的增量回写", async () => {
   (vscode as any).__resetMock();
   setMaskSnapshotSource(() => ({ bossKeyActive: false, maskMode: false }));
 
@@ -1079,7 +1081,7 @@ void test("P0-4 回归 - 老板键激活时导出/导入/恢复默认/清空自�
   }
 });
 
-void test("P1-1 回归 - 设置面板 showLogs 入口与命令面板共用同一脱敏谓词", async () => {
+void test("R2026-12-P1-1 回归 - 设置面板 showLogs 入口与命令面板共用同一脱敏谓词", async () => {
   (vscode as any).__resetMock();
   setMaskSnapshotSource(() => ({ bossKeyActive: false, maskMode: false }));
 
@@ -1124,7 +1126,7 @@ void test("P1-1 回归 - 设置面板 showLogs 入口与命令面板共用同一
   }
 });
 
-void test("P1-2 回归 - 设置面板拦截分支的日志只落不可逆标签，处理器 reject 一律收敛", async () => {
+void test("R2026-12-P1-2 回归 - 设置面板拦截分支的日志只落不可逆标签，处理器 reject 一律收敛", async () => {
   (vscode as any).__resetMock();
   setMaskSnapshotSource(() => ({ bossKeyActive: false, maskMode: false }));
 
@@ -1184,7 +1186,7 @@ void test("P1-2 回归 - 设置面板拦截分支的日志只落不可逆标签�
   assert.deepStrictEqual(rejections, [], `存在未被接住的 Promise 拒绝（AGENTS.md §5.6）: ${String(rejections[0])}`);
 });
 
-void test("P1-3 回归 - 设置面板与备份导入的代理地址全部走同一规范化出口", async () => {
+void test("R2026-12-P1-3 回归 - 设置面板与备份导入的代理地址全部走同一规范化出口", async () => {
   (vscode as any).__resetMock();
   setMaskSnapshotSource(() => ({ bossKeyActive: false, maskMode: false }));
 
@@ -1205,10 +1207,19 @@ void test("P1-3 回归 - 设置面板与备份导入的代理地址全部走同�
     );
 
     // 2. 板块级代理：留空 = 继承全局，必须原样保留；非空必须规范化
-    await harness.fire({ command: "updateSetting", key: "binance.proxyUrl", value: "https://proxy.corp.example:3128/" });
+    await harness.fire({ command: "updateSetting", key: "binance.proxyUrl", value: "http://proxy.corp.example:3128/" });
     assert.strictEqual(readConfig().binance.proxyUrl, "http://proxy.corp.example:3128", readConfig().binance.proxyUrl);
     await harness.fire({ command: "updateSetting", key: "alpha.proxyUrl", value: "   " });
     assert.strictEqual(readConfig().alpha.proxyUrl, "   ", "空白输入表示继承，不得被写成规范化后的默认地址");
+
+    // 2b. 远程不安全协议与远程认证代理必须被拒绝且不落盘（S-3 / P-1）
+    const binanceBeforeReject = readConfig().binance.proxyUrl;
+    await harness.fire({ command: "updateSetting", key: "binance.proxyUrl", value: "https://proxy.corp.example:3128/" });
+    assert.strictEqual(readConfig().binance.proxyUrl, binanceBeforeReject, "远程 https 代理必须被拒绝，保持原值");
+    await harness.fire({ command: "updateSetting", key: "binance.proxyUrl", value: "socks5://proxy.corp.example:1080" });
+    assert.strictEqual(readConfig().binance.proxyUrl, binanceBeforeReject, "远程 socks 代理必须被拒绝，保持原值");
+    await harness.fire({ command: "updateSetting", key: "binance.proxyUrl", value: "http://user:pass@proxy.corp.example:8080" });
+    assert.strictEqual(readConfig().binance.proxyUrl, binanceBeforeReject, "远程认证代理必须被拒绝，保持原值");
 
     // 3. 备份链路：异形代理经导出→导入这一整条外部 JSON 往返后，必须被规范化落盘
     const vcfg = vscode.workspace.getConfiguration("marketlens");
@@ -1234,7 +1245,7 @@ void test("P1-3 回归 - 设置面板与备份导入的代理地址全部走同�
   }
 });
 
-void test("P2-6 回归 - WatchlistOps 向导 happy path：输入校验 → 选组 → 命名 → 落盘", async () => {
+void test("R2026-12-P2-6 回归 - WatchlistOps 向导 happy path：输入校验 → 选组 → 命名 → 落盘", async () => {
   (vscode as any).__resetMock();
   setMaskSnapshotSource(() => ({ bossKeyActive: false, maskMode: false }));
 
@@ -1435,6 +1446,77 @@ void test("WatchlistOps - 交互向导边界：持仓取消、无持仓清仓提
     (vscode.window as any).showInputBox = originalInput;
     (vscode.window as any).showQuickPick = originalPick;
     setMaskSnapshotSource(() => ({ bossKeyActive: false, maskMode: false }));
+  }
+});
+
+void test("I-1 回归 - importSettingsFromFile 写盘中途失败时必须回滚已写入的配置键", async () => {
+  (vscode as any).__resetMock();
+  setMaskSnapshotSource(() => ({ bossKeyActive: false, maskMode: false }));
+
+  const cfg = vscode.workspace.getConfiguration("marketlens");
+  const initialWatchlist = { "A股": [{ symbol: "sh600519", type: "A_SHARE", name: "贵州茅台" }] };
+  await cfg.update("watchlist", initialWatchlist, vscode.ConfigurationTarget.Global);
+  await cfg.update("refreshInterval", 5000, vscode.ConfigurationTarget.Global);
+
+  const backupJson = JSON.stringify({
+    version: "1.4.5",
+    exportedAt: "2026-12-09T00:00:00.000Z",
+    schemaVersion: 1,
+    settings: {
+      watchlist: { "美股": [{ symbol: "usAAPL", type: "US_STOCK", name: "苹果" }] },
+      refreshInterval: 10000,
+      maskMode: true,
+    },
+  });
+  (vscode as any).__setMockFile("/mock/backup.json", backupJson);
+
+  const originalGetConfiguration = vscode.workspace.getConfiguration;
+  const originalShowError = vscode.window.showErrorMessage;
+  const originalShowWarning = vscode.window.showWarningMessage;
+  const errors: string[] = [];
+  (vscode.window as any).showWarningMessage = async () => "确认导入";
+  (vscode.window as any).showErrorMessage = async (msg: string) => {
+    errors.push(msg);
+    return undefined;
+  };
+
+  let updateCalls = 0;
+  (vscode.workspace as any).getConfiguration = (section?: string) => {
+    const real = originalGetConfiguration(section);
+    return {
+      get: (k: string, d?: unknown) => real.get(k, d),
+      inspect: (k: string) => real.inspect(k),
+      update: async (k: string, v: unknown, target?: vscode.ConfigurationTarget) => {
+        updateCalls++;
+        // 第 3 次写入（maskMode）模拟磁盘异常，前两次（watchlist、refreshInterval）已落盘
+        if (updateCalls === 3) {
+          throw new Error("模拟 settings.json 写入失败");
+        }
+        return real.update(k, v, target);
+      },
+    };
+  };
+
+  try {
+    const ok = await importSettingsFromFile({});
+    assert.strictEqual(ok, false, "写盘失败时导入必须返回 false");
+    assert.strictEqual(errors.length, 1, "必须向用户弹出失败提示");
+
+    const afterCfg = originalGetConfiguration("marketlens");
+    assert.deepStrictEqual(
+      afterCfg.get("watchlist"),
+      initialWatchlist,
+      "失败回滚后 watchlist 必须恢复导入前快照"
+    );
+    assert.strictEqual(
+      afterCfg.get("refreshInterval"),
+      5000,
+      "失败回滚后 refreshInterval 必须恢复导入前快照"
+    );
+  } finally {
+    (vscode.workspace as any).getConfiguration = originalGetConfiguration;
+    (vscode.window as any).showErrorMessage = originalShowError;
+    (vscode.window as any).showWarningMessage = originalShowWarning;
   }
 });
 

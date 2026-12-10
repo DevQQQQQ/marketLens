@@ -1,8 +1,15 @@
 import * as vscode from "vscode";
 import type { MarketItem, WatchlistConfig, WatchConfigItem, PriceAlertItem, AlertsConfig, GroupSortMode, MarketSection } from "../types/index.ts";
-import { normalizeSymbolKey, stripMarketPrefix, resolveItemAssetType, resolveItemDisplayName, resolveTrendColors, type ColorScheme, isFundGroupName, resolveItemSection, resolveGroupSection, deriveTodayProfit, escapeMarkdownInline, toMarkdownCodeSpan, isGroupMarketClosed, buildGroupNodeId, isItemMarketClosed, resolveQuoteCurrency, currencyPrefix, currencySuffix } from "../utils/symbolHelper.ts";
+import { resolveItemAssetType, isFundGroupName, resolveItemSection, resolveGroupSection } from "../utils/sectionResolve.ts";
+import { resolveItemDisplayName } from "../utils/displayName.ts";
+import { deriveTodayProfit } from "../utils/todayProfit.ts";
+import { isGroupMarketClosed, isItemMarketClosed } from "../utils/marketClosed.ts";
+import { buildGroupNodeId } from "../utils/treeNode.ts";
+import { normalizeSymbolKey, stripMarketPrefix } from "../utils/symbolIdentity.ts";
+import { resolveTrendColors, type ColorScheme, escapeMarkdownInline, toMarkdownCodeSpan, resolveQuoteCurrency, currencyPrefix, currencySuffix } from "../utils/format.ts";
 import { isDisplayMasked, resolveStockTooltip, MASKED_TOOLTIP_TEXT } from "../utils/maskState.ts";
-import { DEFAULT_PROXY_PORT, getProxyStatus, stripProxyCredentials } from "../services/network.ts";
+import { getProxyStatus } from "../services/network.ts";
+import { DEFAULT_PROXY_PORT, stripProxyCredentials } from "../utils/proxyUrl.ts";
 import { logger, describeErrorNameForLog } from "../utils/logger.ts";
 import type { PortfolioSummary } from "../utils/portfolio.ts";
 import {
@@ -343,7 +350,13 @@ export class StockItem extends vscode.TreeItem {
     // 预警铃铛本身就是一个可见的「该标的设有到价预警」信号，脱敏态下与价格同等对待：
     // 只遮价格却留着 🔔，等同于向旁观者交代了关注范围与预警存在（§5.4 只在 UI 上遮挡不算完整防护）。
     const alertSuffix = hasAlert && !maskMode ? " 🔔" : "";
-    const displayName = resolveItemDisplayName(this.confName, this.confSymbol, item, this.alias);
+    // 脱敏态下 label 是比 description 更彻底的暴露面：树视图每一行都以 label 为主体，
+    // 只遮价格/涨跌幅而留着「贵州茅台」，等于把持仓清单原样摆在屏幕上。
+    // 唯一允许放行的例外是用户自己设置的别名——别名本就是为摸鱼防窥而生的伪装名
+    //（README「标的自定义展示简称 / 别名」），它不含真实标的信息。
+    // 没有别名时一律收敛为占位符，不回退到行情接口返回的官方名称。
+    const maskedLabel = this.alias?.trim() || "****";
+    const displayName = maskMode ? maskedLabel : resolveItemDisplayName(this.confName, this.confSymbol, item, this.alias);
     this.label = displayName;
     this.description = maskMode
       ? `****  **${holdingBadge}${alertSuffix}`
@@ -351,7 +364,7 @@ export class StockItem extends vscode.TreeItem {
 
     // ── 差异化构建 Tooltip ──
     this.tooltip = resolveStockTooltip(maskMode, () => {
-      const isAlpha = item.type === "ALPHA_TOKEN" || item.type === "BSC_TOKEN" || item.chain !== undefined;
+      const isAlpha = item.type === "ALPHA_TOKEN" || item.type === "BSC_TOKEN";
 
       let mdText = "";
       if (isAlpha) {
@@ -413,6 +426,11 @@ export class StockItem extends vscode.TreeItem {
           `\n_数据源: DexScreener · ${new Date().toLocaleTimeString()}_`;
       } else {
         // A 股与 Binance 传统金融卡片
+        // 估值与涨跌停字段只存在于股票板块，按 type 收窄后再读取（§5.5 字段存在性与板块绑定）
+        const stock =
+          item.type === "A_SHARE" || item.type === "HK_STOCK" || item.type === "US_STOCK"
+            ? item
+            : undefined;
         const openStr = item.open !== undefined && item.open > 0 ? formatPrice(item.open, currency) : "--";
         const prevCloseStr = item.prevClose !== undefined && item.prevClose > 0 ? formatPrice(item.prevClose, currency) : "--";
         const highStr = item.high !== undefined && item.high > 0 ? formatPrice(item.high, currency) : "--";
@@ -446,45 +464,45 @@ export class StockItem extends vscode.TreeItem {
         ];
 
         // 均价与振幅
-        if (item.avgPrice !== undefined || item.amplitude !== undefined) {
-          const avgStr = item.avgPrice !== undefined ? formatPrice(item.avgPrice, currency) : "--";
-          const ampStr = item.amplitude !== undefined ? `${item.amplitude.toFixed(2)}%` : "--";
+        if (stock && (stock.avgPrice !== undefined || stock.amplitude !== undefined)) {
+          const avgStr = stock.avgPrice !== undefined ? formatPrice(stock.avgPrice, currency) : "--";
+          const ampStr = stock.amplitude !== undefined ? `${stock.amplitude.toFixed(2)}%` : "--";
           tableRows.push(`| **均价 / 振幅** | ${avgStr} / ${ampStr} |`);
         }
 
         // 换手率与量比
-        if (item.turnoverRate !== undefined || item.volumeRatio !== undefined) {
-          const toStr = item.turnoverRate !== undefined ? `${item.turnoverRate.toFixed(2)}%` : "--";
-          const vrStr = item.volumeRatio !== undefined ? item.volumeRatio.toFixed(2) : "--";
+        if (stock && (stock.turnoverRate !== undefined || (stock.type === "A_SHARE" && stock.volumeRatio !== undefined))) {
+          const toStr = stock.turnoverRate !== undefined ? `${stock.turnoverRate.toFixed(2)}%` : "--";
+          const vrStr = stock.type === "A_SHARE" && stock.volumeRatio !== undefined ? stock.volumeRatio.toFixed(2) : "--";
           tableRows.push(`| **换手 / 量比** | ${toStr} / ${vrStr} |`);
         }
 
-        // 涨跌停价（打板关键线）
-        if (item.limitUp !== undefined || item.limitDown !== undefined) {
-          const upStr = item.limitUp !== undefined ? formatPrice(item.limitUp, currency) : "--";
-          const downStr = item.limitDown !== undefined ? formatPrice(item.limitDown, currency) : "--";
+        // 涨跌停价（打板关键线，仅 A 股）
+        if (stock?.type === "A_SHARE" && (stock.limitUp !== undefined || stock.limitDown !== undefined)) {
+          const upStr = stock.limitUp !== undefined ? formatPrice(stock.limitUp, currency) : "--";
+          const downStr = stock.limitDown !== undefined ? formatPrice(stock.limitDown, currency) : "--";
           tableRows.push(`| **涨停 / 跌停** | ${upStr} / ${downStr} |`);
         }
 
         // 估值（市盈率 TTM / 市净率 PB）
-        if (item.peTtm !== undefined || item.pb !== undefined) {
-          const peStr = item.peTtm !== undefined ? `${item.peTtm.toFixed(2)}` : "--";
-          const pbStr = item.pb !== undefined ? item.pb.toFixed(2) : "--";
+        if (stock && (stock.peTtm !== undefined || stock.pb !== undefined)) {
+          const peStr = stock.peTtm !== undefined ? `${stock.peTtm.toFixed(2)}` : "--";
+          const pbStr = stock.pb !== undefined ? stock.pb.toFixed(2) : "--";
           tableRows.push(`| **市盈 / 市净** | ${peStr} / ${pbStr} |`);
         }
 
         // 体量（流通市值 / 总市值）
-        if (item.circulationMarketValue !== undefined || item.totalMarketValue !== undefined) {
-          const circStr = formatLargeNumber(item.circulationMarketValue, false, currency);
-          const totStr = formatLargeNumber(item.totalMarketValue, false, currency);
+        if (stock && (stock.circulationMarketValue !== undefined || stock.totalMarketValue !== undefined)) {
+          const circStr = formatLargeNumber(stock.circulationMarketValue, false, currency);
+          const totStr = formatLargeNumber(stock.totalMarketValue, false, currency);
           tableRows.push(`| **流通 / 总市值** | ${circStr} / ${totStr} |`);
         }
 
-        // 场内 ETF 实时参考净值 (IOPV) 与溢价率
-        if (item.iopv !== undefined) {
-          const iopvStr = formatPrice(item.iopv, currency);
-          const premStr = item.premiumRate !== undefined
-            ? `${item.premiumRate >= 0 ? "+" : ""}${item.premiumRate.toFixed(2)}%`
+        // 场内 ETF 实时参考净值 (IOPV) 与溢价率（仅 A 股/基金）
+        if (stock?.type === "A_SHARE" && stock.iopv !== undefined) {
+          const iopvStr = formatPrice(stock.iopv, currency);
+          const premStr = stock.premiumRate !== undefined
+            ? `${stock.premiumRate >= 0 ? "+" : ""}${stock.premiumRate.toFixed(2)}%`
             : "--";
           tableRows.push(`| **ETF 估值 / 溢价** | ${iopvStr} / **${premStr}** |`);
         }
@@ -530,10 +548,6 @@ export class StockItem extends vscode.TreeItem {
         mdText += `\n\n---\n🔔 **到价与波动预警（已生效）**\n• ${parts.join("\n• ")}`;
       }
 
-      if (this.showInStatusBar === false) {
-        mdText += `\n\n> 📌 *状态栏轮播展示：已停用（仅在自选树常驻）*`;
-      }
-
       const sourceStr =
         item.dataSource ||
         (item.symbol.toLowerCase().startsWith("safetrade:")
@@ -565,6 +579,10 @@ export class StockItem extends vscode.TreeItem {
 
     if (!hasQuote) {
       this.iconPath = new vscode.ThemeIcon("sync~spin");
+    } else if (maskMode) {
+      // 脱敏态：图标不得透露涨跌方向。arrow-up / arrow-down 本身就是一行
+      // 「这只涨、那只跌」的答案，与真实数值同等敏感（§5.4）；统一收敛为中性图标。
+      this.iconPath = new vscode.ThemeIcon("circle-outline");
     } else if (colorNeutral || !themeColor) {
       // 颜色脱敏：使用系统默认前景色，杜绝红绿色视觉刺激
       this.iconPath = new vscode.ThemeIcon(
@@ -1274,6 +1292,12 @@ export class WatchlistProvider
     };
 
     filteredEntries.sort((a, b) => getGroupWeight(a[0], a[1]) - getGroupWeight(b[0], b[1]));
+
+    // P1-2：清理已删除分组在 groupSortModes 中的残留 key（双源存储，watchlist 侧删除后此处同步回收）
+    const validGroupNames = new Set(filteredEntries.map(([name]) => name));
+    for (const key of this.groupSortModes.keys()) {
+      if (!validGroupNames.has(key)) this.groupSortModes.delete(key);
+    }
 
     this.groups = filteredEntries.map(([groupName, items]) => {
       const activeItems = (items || []).filter((conf) =>

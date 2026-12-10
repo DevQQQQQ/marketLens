@@ -8,6 +8,7 @@ import {
   FX_RATES_TO_CNY,
   toBaseCurrency,
   isFiatConvertibleCurrency,
+  isValidHoldingQuote,
   aggregateHoldingsByCurrency,
   computePortfolioSummary,
   setLiveFxRates,
@@ -21,8 +22,9 @@ import {
   FX_LIVE_STALE_MS,
 } from "../src/utils/portfolio.ts";
 import { parseSinaFxResponse, resolveFxNetworkOptions } from "../src/services/fxRateService.ts";
-import { extractHoldingQuotes } from "../src/utils/symbolHelper.ts";
-import type { HoldingItemQuote } from "../src/utils/symbolHelper.ts";
+import { extractHoldingQuotes } from "../src/utils/holdingQuotes.ts";
+import type { HoldingItemQuote } from "../src/utils/holdingQuotes.ts";
+
 import type { MarketItem, WatchlistConfig } from "../src/types/index.ts";
 
 function makeHolding(
@@ -201,6 +203,28 @@ void test("computePortfolioSummary - 除零守卫：costVal 为 0 时不产生 N
   assert.ok(Number.isFinite(summary.total.totalProfit));
 });
 
+void test("isValidHoldingQuote - 真值表：shares/price/cost 边界脏值一律拒绝（R2026-12-P3-16）", () => {
+  assert.strictEqual(isValidHoldingQuote(makeHolding({ currency: "CNY", cost: 10, shares: 100, price: 20 })), true, "合法基线");
+  assert.strictEqual(isValidHoldingQuote(makeHolding({ currency: "CNY", cost: 0, shares: 100, price: 20 })), true, "cost=0 赠股合法");
+  assert.strictEqual(isValidHoldingQuote(makeHolding({ currency: "CNY", cost: 10, shares: 0, price: 20 })), false, "shares=0 拒绝");
+  assert.strictEqual(isValidHoldingQuote(makeHolding({ currency: "CNY", cost: 10, shares: -1, price: 20 })), false, "shares<0 拒绝");
+  assert.strictEqual(isValidHoldingQuote(makeHolding({ currency: "CNY", cost: 10, shares: Number.NaN, price: 20 })), false, "shares=NaN 拒绝");
+  assert.strictEqual(isValidHoldingQuote(makeHolding({ currency: "CNY", cost: 10, shares: 100, price: -1 })), false, "price<0 拒绝");
+  assert.strictEqual(isValidHoldingQuote(makeHolding({ currency: "CNY", cost: 10, shares: 100, price: Number.NaN })), false, "price=NaN 拒绝");
+  assert.strictEqual(isValidHoldingQuote(makeHolding({ currency: "CNY", cost: -1, shares: 100, price: 20 })), false, "cost<0 拒绝");
+  assert.strictEqual(isValidHoldingQuote(makeHolding({ currency: "CNY", cost: Number.NaN, shares: 100, price: 20 })), false, "cost=NaN 拒绝");
+  assert.strictEqual(isValidHoldingQuote(makeHolding({ currency: "CNY", cost: Number.POSITIVE_INFINITY, shares: 100, price: 20 })), false, "cost=Infinity 拒绝");
+});
+
+void test("toBaseCurrency - NaN/Infinity 与非可折算币种一律回落 0（R2026-12-P3-16）", () => {
+  assert.strictEqual(toBaseCurrency(Number.NaN, "USD", "CNY"), 0, "NaN 不得污染总账");
+  assert.strictEqual(toBaseCurrency(Number.POSITIVE_INFINITY, "USD", "CNY"), 0, "Infinity 不得污染总账");
+  assert.strictEqual(toBaseCurrency(Number.NEGATIVE_INFINITY, "USD", "CNY"), 0, "-Infinity 不得污染总账");
+  // BTC/ETH 无可靠法币汇率，即便数值有限也不折算（§5.5）
+  assert.strictEqual(toBaseCurrency(100, "BTC", "CNY"), 0);
+  assert.strictEqual(toBaseCurrency(100, "ETH", "USD"), 0);
+});
+
 void test("extractHoldingQuotes - forPortfolio 口径：保留休市标的、忽略 statusBar 开关、enabled 仍过滤、默认行为不变", () => {
   const watchlist: WatchlistConfig = {
     "A股": [
@@ -356,6 +380,22 @@ void test("getEffectiveFxRates - 超过 FX_LIVE_STALE_MS 的快照过期回退�
   }
 });
 
+void test("getEffectiveFxRates - 时钟回拨（fetchedAt 晚于当前）不得误判为新鲜", () => {
+  try {
+    // 注入一个「未来时间戳」，模拟系统时钟回拨：elapsed 为负，
+    // 若不钳为 >= 0 会被当成仍然新鲜而长期沿用过期实时汇率。
+    const future = Date.now() + FX_LIVE_STALE_MS + 60_000;
+    setLiveFxRates({ usdToCny: 6.67, hkdToCny: 0.85, fetchedAt: future });
+    const fx = getEffectiveFxRates();
+    assert.strictEqual(fx.source, "static", "未来时间戳必须回退静态参考值");
+    assert.strictEqual(fx.usdToCny, FX_RATES_TO_CNY.USD);
+    assert.strictEqual(fx.hkdToCny, FX_RATES_TO_CNY.HKD);
+    assert.strictEqual(fx.fetchedAt, 0);
+  } finally {
+    resetLiveFxRatesForTest();
+  }
+});
+
 // ── 盈亏率 / 文案 / 金额格式化：三入口共享出口回归 ───────────────────
 
 void test("deriveTodayProfitRate - 分母是昨收市值而非持仓本金（长期持仓不被放大）", () => {
@@ -462,7 +502,7 @@ void test("scheduler - Alt+P 取快照触发在线汇率刷新且 TTL 节流", a
   let calls = 0;
   const fakeRates = { usdToCny: 6.6677, hkdToCny: 0.850029326, fetchedAt: Date.now() };
   const scheduler = new RefreshScheduler({
-    marketManager: { clearInvalidCache() {}, pruneInvalidCaches() {}, pollAll: async () => [] } as any,
+    marketManager: { clearInvalidCache() {}, pruneInvalidCaches() {}, pollAll: async () => ({ quotes: [], failedTencentSections: [], failedCryptoSections: [] }) } as any,
     treeProvider: { setAlerts() {}, buildTree() {}, applyQuotes() {}, isEmpty: () => false } as any,
     statusBar: { setQuotes() {}, show() {}, hide() {}, isBossKeyActive: () => false } as any,
     treeView: { visible: false } as any,

@@ -2,47 +2,47 @@
 import assert from "node:assert";
 import test from "node:test";
 import { createRequire } from "node:module";
-import http from "node:http";
 import os from "node:os";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { isSameSymbol, normalizeSymbolKey, stripMarketPrefix, normalizeUSCode, inferAShareExchange, normalizeAShareCode, resolveItemAssetType, resolveItemDisplayName, getWatchlistFingerprint, reorderWatchlist, batchReorderWatchlist, pruneQuoteCache, extractTargetsFromWatchlist, extractStatusBarQuotes, computeStatusBarEnabled, resolveTrendColors, chunkArray, decodeGbk, escapeHtml, escapeMarkdownInline, toMarkdownCodeSpan, ASSET_TYPE_TO_SECTION_MAP, NORMALIZE_SYMBOL_KEY_CLIENT_SCRIPT, isItemMarketClosed, isGroupMarketClosed, buildGroupNodeId, sanitizeWatchlist, sanitizeAlerts, applyAlertRuleDelta } from "../src/utils/symbolHelper.ts";
-import { getSettingsWebviewHtml } from "../src/ui/settingsHtml.ts";
+import { resolveItemAssetType, ASSET_TYPE_TO_SECTION_MAP } from "../src/utils/sectionResolve.ts";
+import { resolveItemDisplayName } from "../src/utils/displayName.ts";
+import { reorderWatchlist, batchReorderWatchlist } from "../src/utils/reorder.ts";
+import { pruneQuoteCache } from "../src/utils/quoteCache.ts";
+import { extractTargetsFromWatchlist } from "../src/utils/targetExtract.ts";
+import { extractStatusBarQuotes } from "../src/utils/statusBarQuotes.ts";
+import { computeStatusBarEnabled } from "../src/utils/config.ts";
+import { chunkArray } from "../src/utils/array.ts";
+import { decodeGbk } from "../src/utils/encoding.ts";
+import { isItemMarketClosed, isGroupMarketClosed } from "../src/utils/marketClosed.ts";
+import { buildGroupNodeId } from "../src/utils/treeNode.ts";
+import { isSameSymbol, normalizeSymbolKey, stripMarketPrefix, normalizeUSCode, inferAShareExchange, normalizeAShareCode, NORMALIZE_SYMBOL_KEY_CLIENT_SCRIPT } from "../src/utils/symbolIdentity.ts";
+import { getWatchlistFingerprint, sanitizeWatchlist } from "../src/utils/configSanitize.ts";
+import { resolveTrendColors, escapeHtml, escapeMarkdownInline, toMarkdownCodeSpan } from "../src/utils/format.ts";
 import type { MarketItem, WatchlistConfig, WatchConfigItem, PriceAlertItem } from "../src/types/index.ts";
 import { GLOBAL_STATE_QUOTE_CACHE_KEY } from "../src/types/index.ts";
 import { describeForLog, describeListForLog, scrubForLog, describeErrorForLog, describeErrorNameForLog, formatDetailForLog, logger } from "../src/utils/logger.ts";
 import { validateAndParseInput, isContractAddress, extractContractAddressFromUrl } from "../src/utils/inputValidator.ts";
 import { isAShareMarketOpen, isHKMarketOpen, isUSMarketOpen, isAShareHoliday, isHKHoliday, isUSHoliday, evaluateAdaptiveThrottle, getZonedTimeParts, beijingFormatter, newYorkFormatter, beijingDateFormatter, newYorkDateFormatter, shouldSkipMarketPolling, MAX_COVERED_HOLIDAY_YEAR, FORECAST_HOLIDAY_YEARS, checkHolidayCoverage, US_HOLIDAYS, HK_HOLIDAYS, A_SHARE_HOLIDAYS } from "../src/utils/marketHours.ts";
-import { validateAndNormalizeProxyUrl, parseProxy, resetProxyCache, getSystemProxyUrl, smartNetworkGet, getCachedWorkingPort, testLocalPort, DEFAULT_PROXY_PORT, DEFAULT_PROXY_URL, COMMON_PROXY_PORTS, DEFAULT_REQUEST_TIMEOUT_MS, SYSTEM_PROXY_FALLBACK_TIMEOUT_MS, QUICK_PROXY_PROBE_TIMEOUT_MS, PORT_PROBE_TIMEOUT_MS, setCustomHttpExecutor, getProxyStatus, getIsGatewayProxyActive, testGatewayTransparentProxy } from "../src/services/network.ts";
+import { validateAndNormalizeProxyUrl, parseProxy, resetProxyCache, DEFAULT_REQUEST_TIMEOUT_MS, SYSTEM_PROXY_FALLBACK_TIMEOUT_MS, QUICK_PROXY_PROBE_TIMEOUT_MS, PORT_PROBE_TIMEOUT_MS, setCustomHttpExecutor } from "../src/services/network.ts";
+import { getSystemProxyUrl, ProxyUrlValidationError } from "../src/utils/proxyUrl.ts";
 import { isDisplayMasked, shouldAutoExitBossKey, canEmitUserFeedback, resolveMaskToggle, shouldBlockNodeCommand, MASKED_TOOLTIP_TEXT, resolveStockTooltip } from "../src/utils/maskState.ts";
 import { AlertManager, DEFAULT_ALERT_COOLDOWN_MINUTES } from "../src/services/alertManager.ts";
-import { DexScreenerService } from "../src/services/dexScreenerService.ts";
-import { BinanceService } from "../src/services/binanceService.ts";
 import { SafeTradeService } from "../src/services/safeTradeService.ts";
 import { AShareService } from "../src/services/aShareService.ts";
 import { HKStockService } from "../src/services/hkStockService.ts";
 import { USStockService } from "../src/services/usStockService.ts";
 import { generateBackupData, validateBackupData } from "../src/utils/backupHelper.ts";
 import {
-  migrateLegacyBinanceGroup,
-  MIGRATION_BINANCE_GROUP_KEY,
-  migrateLegacyColorScheme,
-  MIGRATION_COLOR_SCHEME_KEY,
   SECTION_DEFAULT_GROUP_NAMES,
 } from "../src/utils/config.ts";
 import {
-  parseHkIpoHtml,
-  isWithinIpoWindow,
   resetIpoCache,
   setCachedIpoForTesting,
-  checkAndTriggerIpoReminder,
-  showIpoDetailQuickPick,
-  fetchAShareIpos,
-  GLOBAL_STATE_LAST_IPO_REMIND_KEY,
 } from "../src/services/ipoService.ts";
-import { formatPrice, StockItem } from "../src/ui/watchlistProvider.ts";
+import { formatPrice } from "../src/ui/watchlistProvider.ts";
 import { toDisplayPrice } from "../src/ui/statusBar.ts";
 import { setFxRateFetcherForTesting } from "../src/services/fxRateService.ts";
 
@@ -88,7 +88,7 @@ void test("nls - package.json 占位符与语言包契约一致性", () => {
   const orphans = Object.keys(en).filter((k) => !placeholders.has(k));
   assert.deepStrictEqual(orphans, [], `语言包中存在未被 package.json 引用的死键：${orphans.join(", ")}`);
 
-  // 5. 全部配置描述与枚举项说明必须走占位符，不得残留中文字面量（P2-3）
+  // 5. 全部配置描述与枚举项说明必须走占位符，不得残留中文字面量（R2026-12-P2-3）
   const configProps = pkg.contributes.configuration.properties as Record<
     string,
     { description: string; enumDescriptions?: string[] }
@@ -123,7 +123,7 @@ void test("nls - package.json 占位符与语言包契约一致性", () => {
   assert.strictEqual(pkg.description, "%description%", "顶层 description 必须使用 %description% 占位符");
 });
 
-void test("symbolHelper - 真实源码逻辑校验", () => {
+void test("symbolIdentity - 真实源码逻辑校验", () => {
   // A股
   assert.strictEqual(isSameSymbol("sh600030", "600030"), true);
   assert.strictEqual(isSameSymbol("sh000001", "sz000001"), false);
@@ -468,11 +468,11 @@ void test("shouldBlockNodeCommand - 命令面板入口（pinToTop / removeItem /
 });
 
 void test("proxyUrl - 代理地址规范化与协议纠偏", () => {
-  // 1. https 纠偏为 http（杜绝 EPROTO）
+  // 1. 本地 https 纠偏为 http（杜绝 EPROTO；本地明文无害，保留容错）
   assert.strictEqual(validateAndNormalizeProxyUrl("https://127.0.0.1:7890"), "http://127.0.0.1:7890");
   assert.strictEqual(validateAndNormalizeProxyUrl("https://localhost:10808"), "http://localhost:10808");
 
-  // 2. socks5 / socks 剥离协议并规整为可用 http 代理形式（杜绝静默降级为 10808）
+  // 2. 本地 socks5 / socks 剥离协议并规整为可用 http 代理形式（杜绝静默降级为 10808）
   assert.strictEqual(validateAndNormalizeProxyUrl("socks5://127.0.0.1:7890"), "http://127.0.0.1:7890");
   assert.strictEqual(validateAndNormalizeProxyUrl("socks://127.0.0.1:2080"), "http://127.0.0.1:2080");
 
@@ -480,11 +480,28 @@ void test("proxyUrl - 代理地址规范化与协议纠偏", () => {
   assert.strictEqual(validateAndNormalizeProxyUrl("127.0.0.1:7890"), "http://127.0.0.1:7890");
   assert.strictEqual(validateAndNormalizeProxyUrl("http://127.0.0.1:7890"), "http://127.0.0.1:7890");
 
-  // 4. 企业/隧道代理账密认证信息保留（杜绝 407）
-  assert.strictEqual(validateAndNormalizeProxyUrl("http://user:pass@proxy.corp.com:8080"), "http://user:pass@proxy.corp.com:8080");
+  // 4. 远程带认证的 HTTP 代理必须明确拒绝（凭据将明文传输，S-3）
+  assert.throws(
+    () => validateAndNormalizeProxyUrl("http://user:pass@proxy.corp.com:8080"),
+    ProxyUrlValidationError
+  );
 
-  // 5. 远程代理不带端口时采用工业标准 8080
+  // 5. 远程不带端口时采用工业标准 8080（无认证，允许）
   assert.strictEqual(validateAndNormalizeProxyUrl("http://proxy.corp.com"), "http://proxy.corp.com:8080");
+
+  // 5b. 远程不安全协议（https / socks）必须明确拒绝，绝不静默降级（P-1）
+  assert.throws(
+    () => validateAndNormalizeProxyUrl("https://proxy.corp.com:8080"),
+    ProxyUrlValidationError
+  );
+  assert.throws(
+    () => validateAndNormalizeProxyUrl("socks5://proxy.corp.com:1080"),
+    ProxyUrlValidationError
+  );
+  assert.throws(
+    () => validateAndNormalizeProxyUrl("socks://proxy.corp.com:2080"),
+    ProxyUrlValidationError
+  );
 
   // 6. 用户显式指定的各类代理端口必须严格忠实保留（杜绝历史 10808 哨兵篡改）
   const parsed10808 = parseProxy("http://127.0.0.1:10808");
@@ -1353,244 +1370,6 @@ void test("computeStatusBarEnabled - 状态栏总控与分板块开关聚合判�
   assert.strictEqual(computeStatusBarEnabled(undefined, false), false, "未显式配置但无活跃板块时，状态栏默认关闭");
 });
 
-void test("AlertManager - 价格上限突破预警 (above > threshold)", () => {
-  const manager = new AlertManager();
-  const config: any = {
-    alerts: {
-      sh600519: { symbol: "sh600519", name: "贵州茅台", above: 1800, enabled: true },
-    },
-    alertNotificationMode: "notification",
-    alertCooldownMinutes: 15,
-  };
-
-  const quotes: any[] = [
-    { id: "sh600519", symbol: "sh600519", name: "贵州茅台", price: 1850, changePercent: 2.5 },
-    { id: "sz000001", symbol: "sz000001", name: "平安银行", price: 12, changePercent: 0.5 },
-  ];
-
-  const events = manager.checkQuotes(quotes, config);
-  assert.strictEqual(events.length, 1);
-  assert.strictEqual(events[0].symbolKey, "sh600519");
-  assert.strictEqual(events[0].type, "above");
-  assert.strictEqual(events[0].currentValue, 1850);
-  assert.strictEqual(events[0].thresholdValue, 1800);
-
-  // 未突破上限不触发
-  manager.resetCooldown();
-  const belowThresholdQuotes: any[] = [
-    { id: "sh600519", symbol: "sh600519", name: "贵州茅台", price: 1799, changePercent: -0.5 },
-  ];
-  const noEvents = manager.checkQuotes(belowThresholdQuotes, config);
-  assert.strictEqual(noEvents.length, 0);
-});
-
-void test("AlertManager - 价格下限跌破预警 (below < threshold)", () => {
-  const manager = new AlertManager();
-  const config: any = {
-    alerts: {
-      btcusdt: { symbol: "BTCUSDT", name: "比特币", below: 60000, enabled: true },
-    },
-    alertNotificationMode: "notification",
-    alertCooldownMinutes: 15,
-  };
-
-  const breachedQuotes: any[] = [
-    { id: "BTCUSDT", symbol: "BTCUSDT", name: "比特币", price: 59500, changePercent: -3.2 },
-  ];
-  const events = manager.checkQuotes(breachedQuotes, config);
-  assert.strictEqual(events.length, 1);
-  assert.strictEqual(events[0].type, "below");
-  assert.strictEqual(events[0].currentValue, 59500);
-  assert.strictEqual(events[0].thresholdValue, 60000);
-
-  // 未跌破下限不触发
-  manager.resetCooldown();
-  const safeQuotes: any[] = [
-    { id: "BTCUSDT", symbol: "BTCUSDT", name: "比特币", price: 60001, changePercent: 0.1 },
-  ];
-  const noEvents = manager.checkQuotes(safeQuotes, config);
-  assert.strictEqual(noEvents.length, 0);
-});
-
-void test("AlertManager - 单日剧烈涨跌幅绝对值预警 (|%| >= threshold)", () => {
-  const manager = new AlertManager();
-  const config: any = {
-    alerts: {
-      aapl: { symbol: "AAPL", name: "Apple", changePercent: 5.0, enabled: true },
-    },
-    alertNotificationMode: "notification",
-    alertCooldownMinutes: 15,
-  };
-
-  // 剧烈上涨
-  const rallyQuotes: any[] = [
-    { id: "AAPL", symbol: "AAPL", name: "Apple", price: 200, changePercent: 6.2 },
-  ];
-  const rallyEvents = manager.checkQuotes(rallyQuotes, config);
-  assert.strictEqual(rallyEvents.length, 1);
-  assert.strictEqual(rallyEvents[0].type, "changePercent");
-  assert.strictEqual(rallyEvents[0].currentValue, 6.2);
-
-  // 剧烈暴跌 (| -7.5% | >= 5.0%)
-  manager.resetCooldown();
-  const crashQuotes: any[] = [
-    { id: "AAPL", symbol: "AAPL", name: "Apple", price: 170, changePercent: -7.5 },
-  ];
-  const crashEvents = manager.checkQuotes(crashQuotes, config);
-  assert.strictEqual(crashEvents.length, 1);
-  assert.strictEqual(crashEvents[0].type, "changePercent");
-  assert.strictEqual(crashEvents[0].currentValue, -7.5);
-
-  // 正常波动不触发
-  manager.resetCooldown();
-  const normalQuotes: any[] = [
-    { id: "AAPL", symbol: "AAPL", name: "Apple", price: 185, changePercent: 3.1 },
-  ];
-  const normalEvents = manager.checkQuotes(normalQuotes, config);
-  assert.strictEqual(normalEvents.length, 0);
-});
-
-void test("AlertManager - 冷却防轰炸机制与静音拦截", () => {
-  const manager = new AlertManager();
-  const config: any = {
-    alerts: {
-      sh600519: { symbol: "sh600519", name: "贵州茅台", above: 1800, enabled: true },
-    },
-    alertNotificationMode: "notification",
-    alertCooldownMinutes: 15,
-  };
-
-  const quotes: any[] = [
-    { id: "sh600519", symbol: "sh600519", name: "贵州茅台", price: 1850, changePercent: 2.5 },
-  ];
-
-  // 第一次触发
-  const first = manager.checkQuotes(quotes, config);
-  assert.strictEqual(first.length, 1);
-
-  // 15分钟冷静期内再次检测同一标的：被内存冷却拦截，返回 0 条
-  const second = manager.checkQuotes(quotes, config);
-  assert.strictEqual(second.length, 0, "冷却期内应彻底静音拦截");
-
-  // 手动重置冷却后，恢复触发
-  manager.resetCooldown();
-  const third = manager.checkQuotes(quotes, config);
-  assert.strictEqual(third.length, 1, "重置冷却后恢复触发");
-
-  // 手动设置静音
-  manager.mute("sh600519", 15);
-  const muted = manager.checkQuotes(quotes, config);
-  assert.strictEqual(muted.length, 0, "手动静音后不触发");
-});
-
-void test("AlertManager - 老板键激活状态一票否决与静音守卫", () => {
-  let isBossActive = true;
-  const mockStatusBar: any = {
-    isBossKeyActive: () => isBossActive,
-    flashAlert: () => {},
-  };
-  const manager = new AlertManager(mockStatusBar);
-  const config: any = {
-    alerts: {
-      sh600519: { symbol: "sh600519", name: "贵州茅台", above: 1800, enabled: true },
-    },
-    alertNotificationMode: "both",
-    alertCooldownMinutes: 15,
-  };
-
-  const quotes: any[] = [
-    { id: "sh600519", symbol: "sh600519", name: "贵州茅台", price: 1900, changePercent: 5.0 },
-  ];
-
-  // 老板键激活时：一票否决，绝对静音
-  const suppressed = manager.checkQuotes(quotes, config);
-  assert.strictEqual(suppressed.length, 0, "老板键状态下必须完全禁止触发预警");
-
-  // 老板键退出后：恢复正常监测
-  isBossActive = false;
-  const resumed = manager.checkQuotes(quotes, config);
-  assert.strictEqual(resumed.length, 1, "老板键退出后正常响应");
-});
-
-void test("AlertManager - 状态栏与通知通道联动分发", () => {
-  let flashedText = "";
-  const mockStatusBar: any = {
-    isBossKeyActive: () => false,
-    flashAlert: (text: string) => { flashedText = text; },
-  };
-  const manager = new AlertManager(mockStatusBar);
-
-  // 1. 仅通知通道 (notification)：不闪烁状态栏
-  const configNotification: any = {
-    alerts: {
-      sh600519: { symbol: "sh600519", name: "贵州茅台", above: 1800, enabled: true },
-    },
-    alertNotificationMode: "notification",
-    alertCooldownMinutes: 15,
-  };
-  manager.checkQuotes([{ id: "sh600519", symbol: "sh600519", name: "贵州茅台", type: "A_SHARE", price: 1850, changePercent: 1.0 }], configNotification);
-  assert.strictEqual(flashedText, "", "notification 模式下不应触发状态栏闪烁");
-
-  // 2. 状态栏通道 (statusBarOnly)：触发状态栏闪烁
-  manager.resetCooldown();
-  const configStatusBarOnly: any = {
-    ...configNotification,
-    alertNotificationMode: "statusBarOnly",
-  };
-  manager.checkQuotes([{ id: "sh600519", symbol: "sh600519", name: "贵州茅台", type: "A_SHARE", price: 1850, changePercent: 1.0 }], configStatusBarOnly);
-  assert.ok(flashedText.includes("突破预警") && flashedText.includes("贵州茅台"), "statusBarOnly 模式下必须调用 flashAlert");
-
-  // 3. 简洁展示模式 (maskMode)：状态栏闪光必须被静默拦截，避免顶掉伪装文本
-  manager.resetCooldown();
-  flashedText = "";
-  const configMasked: any = {
-    ...configNotification,
-    alertNotificationMode: "both",
-    maskMode: true,
-  };
-  manager.checkQuotes([{ id: "sh600519", symbol: "sh600519", name: "贵州茅台", type: "A_SHARE", price: 1850, changePercent: 1.0 }], configMasked);
-  assert.strictEqual(flashedText, "", "简洁展示模式下状态栏闪光必须完全静默，避免顶掉伪装文本");
-});
-
-void test("AlertManager - 禁用开关与空配置容错保护", () => {
-  const manager = new AlertManager();
-
-  // 规则被禁用 enabled: false
-  const configDisabled: any = {
-    alerts: {
-      sh600519: { symbol: "sh600519", name: "贵州茅台", above: 1800, enabled: false },
-    },
-    alertNotificationMode: "notification",
-    alertCooldownMinutes: 15,
-  };
-  const disabledEvents = manager.checkQuotes([{ id: "sh600519", symbol: "sh600519", name: "贵州茅台", type: "A_SHARE", price: 1900, changePercent: 2.0 }], configDisabled);
-  assert.strictEqual(disabledEvents.length, 0, "enabled: false 规则不应被触发");
-
-  // 空预警字典或空行情
-  assert.strictEqual(manager.checkQuotes([], configDisabled).length, 0);
-  assert.strictEqual(manager.checkQuotes([{ symbol: "sh600519" } as any], { alerts: {} } as any).length, 0);
-});
-
-void test("AlertManager - 币对斜杠 (SOL/USDT vs SOLUSDT) 跨格式匹配预警", () => {
-  const manager = new AlertManager();
-  const config: any = {
-    alerts: {
-      solusdt: { symbol: "SOL/USDT", name: "SOL", below: 110, enabled: true },
-    },
-    alertNotificationMode: "notification",
-    alertCooldownMinutes: 15,
-  };
-
-  const quotes: any[] = [
-    { id: "SOLUSDT", symbol: "SOLUSDT", name: "SOL", price: 100, changePercent: -3.63 },
-  ];
-
-  const events = manager.checkQuotes(quotes, config);
-  assert.strictEqual(events.length, 1);
-  assert.strictEqual(events[0].type, "below");
-  assert.strictEqual(events[0].currentValue, 100);
-});
-
 void test("resolveItemDisplayName - 侧边栏与设置面板标的名称一致性与优先级解析", () => {
   // 1. 用户显式配置自定义名称（如 usNET 配置为 Cloudflare），即便腾讯接口返回机器译名“科赋锐”，仍应锁定展示 Cloudflare
   const cfName = resolveItemDisplayName("Cloudflare", "usNET", { name: "科赋锐", symbol: "NET" });
@@ -1955,260 +1734,6 @@ void test("validateAndParseInput - ETF/债券代码端到端前缀正确（P0 �
   }
 });
 
-void test("DexScreenerService - Alpha 无效/已下架合约地址抑制黑名单机制", async () => {
-  const service = new DexScreenerService();
-  const deadAddr = "0x000000000000000000000000000000000000dead";
-
-  // 1. 初始状态未被抑制
-  assert.strictEqual(service.isAddressSuppressed(deadAddr), false);
-
-  // 2. 标记失效后进入抑制状态（大小写不敏感）
-  (service as any).markAddressInvalid(deadAddr);
-  assert.strictEqual(service.isAddressSuppressed(deadAddr), true);
-  assert.strictEqual(service.isAddressSuppressed(deadAddr.toUpperCase()), true);
-
-  // 3. 处于抑制期内，fetchQuotes 自动短路跳过，不发起任何网络请求，直接返回空数组
-  const res = await service.fetchQuotes([deadAddr]);
-  assert.deepStrictEqual(res, []);
-
-  // 4. 清理缓存后抑制解除
-  service.clearInvalidCache();
-  assert.strictEqual(service.isAddressSuppressed(deadAddr), false);
-
-  // 5. 模拟两轮连续返回空（无流动性池）触发自动抑制机制
-  let networkCalls = 0;
-  (service as any).fetchBatch = async () => {
-    networkCalls++;
-    return { items: [], networkError: false };
-  };
-
-  // 第 1 轮：batch (1) + fallback (1) = 2 calls
-  await service.fetchQuotes([deadAddr]);
-  assert.strictEqual(service.isAddressSuppressed(deadAddr), false, "第 1 轮失败尚不进入黑名单");
-
-  // 第 2 轮：batch (1) + fallback (1) = 2 calls -> 达到阈值自动进入黑名单
-  await service.fetchQuotes([deadAddr]);
-  assert.strictEqual(service.isAddressSuppressed(deadAddr), true, "连续 2 轮确认无流动性池后自动进入抑制黑名单");
-
-  // 第 3 轮：被黑名单拦截，networkCalls 计数不再增加
-  const callsBefore = networkCalls;
-  await service.fetchQuotes([deadAddr]);
-  assert.strictEqual(networkCalls, callsBefore, "处于抑制期内的坏地址完全不再打网");
-});
-
-void test("Tencent行情解析 - A股/港股/美股 Golden Sample 契约测试与三角数学自洽自愈", () => {
-  // ── 1. A 股 Golden Sample 契约解析测试 ──────────────────────────────
-  const aService = new AShareService();
-  // 模拟标准 50 字段腾讯 A 股报文（以茅台为例）
-  const aShareRaw =
-    'v_sh600519="1~贵州茅台~600519~1800.00~1780.00~1790.00~25000~13000~12000~1799.00~10~1798.00~20~1797.00~30~1796.00~40~1795.00~50~1801.00~15~1802.00~25~1803.00~35~1804.00~45~1805.00~55~15:00:00/1800.00/25000/S/45000000/1234|~20260915150000~20.00~1.12~1815.00~1785.00~1800.00/25000/45000000~25000~45000~0.85~32.50~~1815.00~1785.00~1.69~22610.00~22610.00~11.50~1958.00~1602.00~0.55";';
-  const aItems = aService.parseResponse(aShareRaw);
-  assert.strictEqual(aItems.length, 1);
-  const a0 = aItems[0];
-  assert.strictEqual(a0.id, "sh600519");
-  assert.strictEqual(a0.name, "贵州茅台");
-  assert.strictEqual(a0.symbol, "600519");
-  assert.strictEqual(a0.type, "A_SHARE");
-  assert.strictEqual(a0.price, 1800.00);
-  assert.strictEqual(a0.prevClose, 1780.00);
-  assert.strictEqual(a0.open, 1790.00);
-  assert.strictEqual(a0.high, 1815.00);
-  assert.strictEqual(a0.low, 1785.00);
-  assert.strictEqual(a0.change, 20.00);
-  assert.strictEqual(a0.changePercent, 1.12);
-  assert.strictEqual(a0.volume, 2500000); // 25000 手 × 100
-  assert.strictEqual(a0.turnover, 450000000); // 45000 万元 × 10000
-  assert.strictEqual(a0.currency, "CNY");
-  // 深度量价指标断言
-  assert.strictEqual(a0.turnoverRate, 0.85);
-  assert.strictEqual(a0.peTtm, 32.50);
-  assert.strictEqual(a0.amplitude, 1.69);
-  assert.strictEqual(a0.circulationMarketValue, 2261000000000);
-  assert.strictEqual(a0.totalMarketValue, 2261000000000);
-  assert.strictEqual(a0.pb, 11.50);
-  assert.strictEqual(a0.limitUp, 1958.00);
-  assert.strictEqual(a0.limitDown, 1602.00);
-  assert.strictEqual(a0.volumeRatio, 0.55);
-  assert.strictEqual(a0.avgPrice, undefined);
-
-  // 模拟含均价及大盘指数 edge case（涨跌停为 -1，PB 为 0.00，均价正常）
-  const indexRaw =
-    'v_sh000001="1~上证指数~000001~3836.53~3830.45~3839.25~12326636~0~0~0.00~0~0.00~0~0.00~0~0.00~0~0.00~0~0.00~0~0.00~0~0.00~0~0.00~0~0.00~0~~20260930093018~6.08~0.16~3839.97~3836.48~3836.53/12326636/17742917639~12326636~1774292~0.02~16.75~~3839.97~3836.48~0.09~601531.73~682529.57~0.00~-1~-1~6.54~0~3837.41";';
-  const indexItems = aService.parseResponse(indexRaw);
-  assert.strictEqual(indexItems.length, 1);
-  const idx0 = indexItems[0];
-  assert.strictEqual(idx0.symbol, "000001");
-  assert.strictEqual(idx0.turnoverRate, 0.02);
-  assert.strictEqual(idx0.peTtm, 16.75);
-  assert.strictEqual(idx0.amplitude, 0.09);
-  assert.strictEqual(idx0.circulationMarketValue, 601531.73 * 1e8);
-  assert.strictEqual(idx0.totalMarketValue, 682529.57 * 1e8);
-  // 指数的 -1 与 0.00 必须被过滤为 undefined，均价 3837.41 正常解析
-  assert.strictEqual(idx0.pb, undefined);
-  assert.strictEqual(idx0.limitUp, undefined);
-  assert.strictEqual(idx0.limitDown, undefined);
-  assert.strictEqual(idx0.volumeRatio, 6.54);
-  assert.strictEqual(idx0.avgPrice, 3837.41);
-
-  // 模拟 A 股字段位移（F.CHANGE_AMT 变为 99999.00 离奇错值），验证三角数学自愈机制
-  const aShareShifted =
-    'v_sh600519="1~贵州茅台~600519~1800.00~1780.00~1790.00~25000~13000~12000~1799.00~10~1798.00~20~1797.00~30~1796.00~40~1795.00~50~1801.00~15~1802.00~25~1803.00~35~1804.00~45~1805.00~55~15:00:00/1800.00/25000/S/45000000/1234|~20260915150000~99999.00~888.88~1815.00~1785.00~1800.00/25000/45000000~25000~45000~0.85~32.50~~1815.00~1785.00~1.69~22610.00~22610.00~11.50~1958.00~1602.00~0.55";';
-  const aHealedItems = aService.parseResponse(aShareShifted);
-  assert.strictEqual(aHealedItems.length, 1);
-  // 必须自愈为正确的 1800 - 1780 = 20.00 与 1.12%
-  assert.strictEqual(aHealedItems[0].change, 20.00);
-  assert.strictEqual(aHealedItems[0].changePercent, 1.12);
-
-  // ── 2. 港股 Golden Sample 契约解析测试 ──────────────────────────────
-  const hkService = new HKStockService();
-  const hkF = new Array(50).fill("0");
-  hkF[0] = "100";
-  hkF[1] = "腾讯控股";
-  hkF[2] = "00700";
-  hkF[3] = "380.20";
-  hkF[4] = "375.00";
-  hkF[5] = "376.00";
-  hkF[6] = "15200000";
-  hkF[30] = "2026/09/15 16:08:24";
-  hkF[31] = "5.20";
-  hkF[32] = "1.39";
-  hkF[33] = "382.00";
-  hkF[34] = "375.20";
-  hkF[37] = "5779040000";
-  const hkRaw = `v_hk00700="${hkF.join("~")}";`;
-  const hkItems = hkService.parseResponse(hkRaw);
-  assert.strictEqual(hkItems.length, 1);
-  const hk0 = hkItems[0];
-  assert.strictEqual(hk0.id, "hk00700");
-  assert.strictEqual(hk0.name, "腾讯控股");
-  assert.strictEqual(hk0.symbol, "00700");
-  assert.strictEqual(hk0.type, "HK_STOCK");
-  assert.strictEqual(hk0.price, 380.20);
-  assert.strictEqual(hk0.prevClose, 375.00);
-  assert.strictEqual(hk0.change, 5.20);
-  assert.strictEqual(hk0.changePercent, 1.39);
-  assert.strictEqual(hk0.high, 382.00);
-  assert.strictEqual(hk0.low, 375.20);
-  assert.strictEqual(hk0.turnover, 5779040000);
-  assert.strictEqual(hk0.currency, "HKD");
-
-  // 港股字段缺失空值容错
-  hkF[31] = "";
-  hkF[32] = "0";
-  const hkEmptyChange = `v_hk00700="${hkF.join("~")}";`;
-  const hkHealed = hkService.parseResponse(hkEmptyChange);
-  assert.strictEqual(hkHealed[0].change, 5.20);
-  assert.strictEqual(hkHealed[0].changePercent, 1.39);
-
-  // 港股恒生指数规范化与解析契约测试
-  assert.strictEqual(hkService.normalizeCode("hkHSI"), "hkHSI");
-  assert.strictEqual(hkService.normalizeCode("hsi"), "hkHSI");
-  assert.strictEqual(hkService.normalizeCode("hkhsi"), "hkHSI");
-  assert.strictEqual(hkService.normalizeCode("hkHSTECH"), "hkHSTECH");
-  assert.strictEqual(normalizeSymbolKey("hkHSI"), "hkhsi");
-  assert.strictEqual(normalizeSymbolKey("HSI"), "hkhsi");
-
-  const hsiRaw = 'v_hkHSI="100~恒生指数~HSI~24345.22~24271.20~24172.09~18756593~0~0~24345.22~0~0~0~0~0~0~0~0~0~24345.22~0~0~0~0~0~0~0~0~0~0.0~2026/10/13 18:31:26~74.02~0.30~24345.22~23987.77~24345.22~18756593~18756593~0~0~~0~0~1.47~0~0~Hang Seng Index~0~28056.10~22518.00~1.22~-36.45~0~0~0~0~0~0.00~0.00~0.00~0~-5.01~0.27~ZS~~~-1.21~-2.30~-3.17~0.00~0.00~0.00~0.000~~-8.35~HKD~1~";';
-  const hsiItems = hkService.parseResponse(hsiRaw);
-  assert.strictEqual(hsiItems.length, 1);
-  assert.strictEqual(hsiItems[0].name, "恒生指数");
-  assert.strictEqual(hsiItems[0].price, 24345.22);
-  assert.strictEqual(hsiItems[0].change, 74.02);
-  assert.strictEqual(hsiItems[0].changePercent, 0.30);
-
-  // ── 3. 美股 Golden Sample 契约解析测试 ──────────────────────────────
-  const usService = new USStockService();
-  const usF = new Array(50).fill("0");
-  usF[0] = "200";
-  usF[1] = "Apple Inc";
-  usF[2] = "AAPL.OQ";
-  usF[3] = "230.50";
-  usF[4] = "225.00";
-  usF[5] = "226.00";
-  usF[6] = "45000000";
-  usF[30] = "2026-09-15 16:00:01";
-  usF[31] = "5.50";
-  usF[32] = "2.44";
-  usF[33] = "232.00";
-  usF[34] = "225.50";
-  usF[37] = "10372500000";
-  const usRaw = `v_usAAPL="${usF.join("~")}";`;
-  const usItems = usService.parseResponse(usRaw);
-  assert.strictEqual(usItems.length, 1);
-  const us0 = usItems[0];
-  assert.strictEqual(us0.id, "usAAPL");
-  assert.strictEqual(us0.name, "Apple Inc");
-  assert.strictEqual(us0.symbol, "AAPL"); // 必须成功剥离后缀 .OQ
-  assert.strictEqual(us0.type, "US_STOCK");
-  assert.strictEqual(us0.price, 230.50);
-  assert.strictEqual(us0.prevClose, 225.00);
-  assert.strictEqual(us0.change, 5.50);
-  assert.strictEqual(us0.changePercent, 2.44);
-  assert.strictEqual(us0.high, 232.00);
-  assert.strictEqual(us0.low, 225.50);
-  assert.strictEqual(us0.turnover, 10372500000);
-  assert.strictEqual(us0.currency, "USD");
-
-  // 美股字段错位自愈测试
-  usF[31] = "-999.00";
-  usF[32] = "-50.00";
-  const usShifted = `v_usAAPL="${usF.join("~")}";`;
-  const usHealed = usService.parseResponse(usShifted);
-  assert.strictEqual(usHealed[0].change, 5.50);
-  assert.strictEqual(usHealed[0].changePercent, 2.44);
-});
-
-void test("P2-9 回归 - 腾讯短报文（35~37 字段）成交额保持 undefined，禁止被 || 0 伪装成 0", () => {
-  // 三个腾讯服务的字段不足守卫都是 `if (f.length < 35)`，而 `F.TURNOVER` 是**下标 37**，
-  // 落在守卫覆盖范围之外：报文长度 35~37 时 `f[37]` 取到的是 `undefined`。
-  // §5.5 口径要求「上游未供数」如实保持 `undefined`（卡片渲染为 `--`），
-  // 不得用 `parseFloat(...) || 0` 把它伪装成「成交额为 0」——不抛错、不告警，是最难发现的一类静默失真。
-  // `noUncheckedIndexedAccess` 未开启（AGENTS.md §4），typecheck 不会提醒这类越界，故由本用例守住。
-  const build = (code: string, overrides: Record<number, string>, length: number): string => {
-    const fields = new Array<string>(length).fill("0");
-    for (const [index, value] of Object.entries(overrides)) fields[Number(index)] = value;
-    return `v_${code}="${fields.join("~")}";`;
-  };
-
-  const aShareBase: Record<number, string> = {
-    0: "1", 1: "贵州茅台", 2: "600519", 3: "1800.00", 4: "1780.00", 5: "1790.00", 6: "25000",
-    31: "20.00", 32: "1.12", 33: "1815.00", 34: "1785.00",
-  };
-  const hkBase: Record<number, string> = {
-    0: "100", 1: "腾讯控股", 2: "00700", 3: "378.20", 4: "376.00", 5: "377.00", 6: "12000000",
-    31: "2.20", 32: "0.58", 33: "380.00", 34: "375.00",
-  };
-  const usBase: Record<number, string> = {
-    0: "200", 1: "苹果", 2: "AAPL.OQ", 3: "185.92", 4: "185.00", 5: "186.00", 6: "52000000",
-    31: "0.92", 32: "0.50", 33: "187.00", 34: "184.50",
-  };
-
-  const cases = [
-    // A 股成交额单位为「万元」，解析层要 ×10000 归一到「元」；港美股已是元/美元，直通
-    { label: "A股", service: new AShareService(), code: "sh600519", base: aShareBase, raw: "45000", expect: 450000000, expectPrice: 1800, expectVolume: 2500000 },
-    { label: "港股", service: new HKStockService(), code: "hk00700", base: hkBase, raw: "5779040000", expect: 5779040000, expectPrice: 378.2, expectVolume: 12000000 },
-    { label: "美股", service: new USStockService(), code: "usAAPL", base: usBase, raw: "10372500000", expect: 10372500000, expectPrice: 185.92, expectVolume: 52000000 },
-  ];
-
-  for (const c of cases) {
-    // ① 短报文（恰好通过 `length < 35` 守卫、但读不到下标 37）→ 必须 undefined，不是 0
-    const shortItems = c.service.parseResponse(build(c.code, c.base, 35));
-    assert.strictEqual(shortItems.length, 1, `${c.label} 35 字段报文应通过守卫并产出 1 条`);
-    assert.strictEqual(shortItems[0].turnover, undefined, `${c.label} 守卫外下标越界时成交额必须保持 undefined`);
-    // 越界只允许影响「守卫外的位」，守卫内的价格与成交量不得被波及
-    assert.strictEqual(shortItems[0].price, c.expectPrice, `${c.label} 短报文价格仍应正常解析`);
-    assert.strictEqual(shortItems[0].volume, c.expectVolume, `${c.label} 短报文成交量仍应正常解析`);
-
-    // ② 报文补齐下标 37 → 正常按单位换算出数值
-    const fullItems = c.service.parseResponse(build(c.code, { ...c.base, 37: c.raw }, 38));
-    assert.strictEqual(fullItems[0].turnover, c.expect, `${c.label} 有供数时成交额应按单位换算解析`);
-
-    // ③ "-1" 是腾讯的「无数据」占位，同样必须落 undefined，而不是 -1 或 0
-    const dashItems = c.service.parseResponse(build(c.code, { ...c.base, 37: "-1" }, 38));
-    assert.strictEqual(dashItems[0].turnover, undefined, `${c.label} "-1" 占位不得当成数值输出`);
-  }
-});
-
 void test("escapeHtml - Webview 预警矩阵与 HTML 转义防御校验 (CWE-79)", () => {
   // 基础特殊字符转义
   assert.strictEqual(escapeHtml('<script>alert("xss")</script>'), "&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;");
@@ -2229,59 +1754,6 @@ void test("escapeHtml - Webview 预警矩阵与 HTML 转义防御校验 (CWE-79)
   assert.strictEqual(escapedImg.includes("<"), false);
   assert.strictEqual(escapedImg.includes(">"), false);
   assert.strictEqual(escapedImg, "&lt;img src=&quot;https://attacker.com/x&quot; onerror=&quot;alert(1)&quot;&gt;");
-});
-
-void test("BinanceService - 币安代码归一化、展示名格式化、报文解析与失效抑制黑名单", () => {
-  const service = new BinanceService();
-
-  // 1. 代码归一化与前缀处理
-  assert.strictEqual(service.normalizeSymbol("btc/usdt"), "BTCUSDT");
-  assert.strictEqual(service.normalizeSymbol("eth_usdt"), "ETHUSDT");
-  assert.strictEqual(service.normalizeSymbol("sol-usdc"), "SOLUSDC");
-  assert.strictEqual(service.normalizeSymbol("DOGEUSDT"), "DOGEUSDT");
-
-  // 2. 展示名称格式化
-  assert.strictEqual(service.formatDisplayName("BTCUSDT"), "BTC/USDT");
-  assert.strictEqual(service.formatDisplayName("ETHUSDC"), "ETH/USDC");
-  assert.strictEqual(service.formatDisplayName("SOLFDUSD"), "SOL/FDUSD");
-  assert.strictEqual(service.formatDisplayName("DOGE"), "DOGE");
-
-  // 3. 报文解析 (Golden Sample)
-  const goldenSample = {
-    symbol: "BTCUSDT",
-    priceChange: "1250.50",
-    priceChangePercent: "1.95",
-    lastPrice: "65432.10",
-    openPrice: "64181.60",
-    highPrice: "66000.00",
-    lowPrice: "64000.00",
-    prevClosePrice: "64181.60",
-    volume: "12345.678",
-    quoteVolume: "807800000.50",
-  };
-
-  const parsed = service.parseTickerItem(goldenSample);
-  assert.strictEqual(parsed.id, "BTCUSDT");
-  assert.strictEqual(parsed.symbol, "BTCUSDT");
-  assert.strictEqual(parsed.name, "BTC/USDT");
-  assert.strictEqual(parsed.type, "CRYPTO");
-  assert.strictEqual(parsed.price, 65432.10);
-  assert.strictEqual(parsed.changePercent, 1.95);
-  assert.strictEqual(parsed.open, 64181.60);
-  assert.strictEqual(parsed.prevClose, 64181.60);
-  assert.strictEqual(parsed.high, 66000.00);
-  assert.strictEqual(parsed.low, 64000.00);
-  assert.strictEqual(parsed.change, 1250.50);
-  assert.strictEqual(parsed.volume, 12345.678);
-  assert.strictEqual(parsed.turnover, 807800000.50);
-  assert.strictEqual(parsed.currency, "USDT");
-
-  // 4. 失效抑制黑名单与复位
-  assert.strictEqual(service.isSymbolSuppressed("INVALIDCOIN"), false);
-  service.markSymbolInvalidForTest("INVALIDCOIN");
-  assert.strictEqual(service.isSymbolSuppressed("INVALIDCOIN"), true);
-  service.clearInvalidCache();
-  assert.strictEqual(service.isSymbolSuppressed("INVALIDCOIN"), false);
 });
 
 void test("shouldSkipMarketPolling - 闭市跳过轮询 5 维决策矩阵边界测试", () => {
@@ -3005,6 +2477,12 @@ void test("backupHelper - 配置导出与导入校验契约", () => {
   assert.strictEqual(validateBackupData({ watchlist: { "A股": "not an array" } }).valid, false);
   assert.strictEqual(validateBackupData({ alerts: "not an object" }).valid, false);
 
+  // 4.0 schemaVersion 显式校验：仅接受数字 1；未来版本或非数字类型一律拒绝，不得按 v1 静默误读
+  assert.strictEqual(validateBackupData({ schemaVersion: 1, settings: { watchlist: {} } }).valid, true);
+  assert.strictEqual(validateBackupData({ schemaVersion: 2, settings: { watchlist: {} } }).valid, false);
+  assert.strictEqual(validateBackupData({ schemaVersion: "1", settings: { watchlist: {} } }).valid, false);
+  assert.strictEqual(validateBackupData({ schemaVersion: null, settings: { watchlist: {} } }).valid, false);
+
   // 5. 平铺结构缺失 watchlist/alerts 时不回填空对象（避免导入时清空现有自选和预警）
   const noWatchlist = validateBackupData({ autoRefresh: false });
   assert.strictEqual(noWatchlist.valid, true);
@@ -3126,391 +2604,12 @@ void test("batchReorderWatchlist - 脏元素（含 null/空对象）防御与同
   assert.deepStrictEqual(symbols, ["sz000001", "sh600519"]);
 });
 
-void test("network 常量与本地端口探活接口基础契约", async () => {
-  assert.strictEqual(DEFAULT_PROXY_PORT, 10808);
-  assert.strictEqual(DEFAULT_PROXY_URL, "http://127.0.0.1:10808");
-  assert.strictEqual(COMMON_PROXY_PORTS.includes(10808), true);
-  // testLocalPort 探测未开放的端口应安全返回 false 而不崩溃
-  const deadRes = await testLocalPort(65534);
-  assert.strictEqual(deadRes, false);
-});
-
-void test("smartNetworkGet - 核心网络调度、直连模式、代理回退与熔断守卫", async () => {
-  resetProxyCache();
-  const originalEnv = { ...process.env };
-  const cleanProxyEnv = () => {
-    delete process.env.HTTPS_PROXY;
-    delete process.env.https_proxy;
-    delete process.env.HTTP_PROXY;
-    delete process.env.http_proxy;
-    delete process.env.ALL_PROXY;
-    delete process.env.all_proxy;
-  };
-
-  try {
-    cleanProxyEnv();
-    // 1. 直连模式：显式声明 proxy: false
-    let interceptedConfig: any = null;
-    let interceptedIsDirect: boolean = false;
-    setCustomHttpExecutor(async (opts) => {
-      interceptedConfig = opts.config;
-      interceptedIsDirect = opts.isDirect;
-      return { data: { status: "ok" }, status: 200, statusText: "OK", headers: {}, config: opts.config };
-    });
-
-    const resDirect = await smartNetworkGet<Record<string, string>>("http://example.com/api", { mode: "direct" });
-    assert.strictEqual(resDirect.data.status, "ok");
-    assert.strictEqual(interceptedIsDirect, true, "直连模式必须显式走直连");
-    assert.strictEqual(interceptedConfig.proxy, false, "直连模式必须显式设置 proxy: false");
-
-    // 2. 代理模式：目标代理请求成功并更新 cachedWorkingPort
-    setCustomHttpExecutor(async (opts) => {
-      interceptedConfig = opts.config;
-      return { data: { price: "50000" }, status: 200, statusText: "OK", headers: {}, config: opts.config };
-    });
-
-    const resProxy = await smartNetworkGet<Record<string, string>>("http://example.com/quote", {
-      mode: "proxy",
-      proxyUrl: "http://127.0.0.1:7890",
-    });
-    assert.strictEqual(resProxy.data.price, "50000");
-    assert.strictEqual(interceptedConfig.proxy.port, 7890);
-    assert.strictEqual(getCachedWorkingPort(), 7890, "请求成功后必须缓存工作端口");
-
-    // 3. 远端服务器返回原生 HTTP 响应（如 400 Bad Request）时必须保留异常且不进入探测
-    setCustomHttpExecutor(async () => {
-      const err: any = new Error("Request failed with status code 400");
-      err.response = { status: 400, data: { msg: "Invalid symbol" } };
-      throw err;
-    });
-
-    await assert.rejects(
-      async () => {
-        await smartNetworkGet("http://example.com/bad", { mode: "proxy", proxyUrl: "http://127.0.0.1:7890" });
-      },
-      (err: any) => {
-        return err.response?.status === 400;
-      },
-      "业务 HTTP 响应异常必须直接抛出保留 response"
-    );
-
-    // 4. 目标端口不可达，但系统环境变量代理可达时的自适应降级
-    resetProxyCache();
-    cleanProxyEnv();
-    process.env.HTTP_PROXY = "http://127.0.0.1:7897";
-
-    setCustomHttpExecutor(async (opts) => {
-      if (opts.config.proxy && typeof opts.config.proxy === "object" && opts.config.proxy.port === 10808) {
-        throw new Error("connect ECONNREFUSED 127.0.0.1:10808");
-      }
-      if (opts.config.proxy && typeof opts.config.proxy === "object" && opts.config.proxy.port === 7897) {
-        return { data: { fallback: "sys-proxy" }, status: 200, statusText: "OK", headers: {}, config: opts.config };
-      }
-      throw new Error("unexpected port");
-    });
-
-    const resSys = await smartNetworkGet<Record<string, string>>("http://example.com/test", {
-      mode: "proxy",
-      proxyUrl: "http://127.0.0.1:10808",
-    });
-    assert.strictEqual(resSys.data.fallback, "sys-proxy");
-    assert.strictEqual(getCachedWorkingPort(), 7897, "自适应切换后必须更新工作端口为系统代理端口");
-
-    // 清理环境变量
-    cleanProxyEnv();
-
-    // 5. 所有端口不可达时触发熔断冷却并阻止重试
-    resetProxyCache();
-    setCustomHttpExecutor(async () => {
-      throw new Error("connect ECONNREFUSED");
-    });
-
-    await assert.rejects(
-      async () => {
-        await smartNetworkGet("http://example.com/dead", {
-          mode: "proxy",
-          proxyUrl: "http://127.0.0.1:9999",
-        });
-      },
-      /\[MarketLens\] 代理连接失败。已阻止直连。/,
-      "所有端口失败必须阻止直连"
-    );
-
-    // 冷却期内再次请求必须立即拦截
-    await assert.rejects(
-      async () => {
-        await smartNetworkGet("http://example.com/dead2", {
-          mode: "proxy",
-          proxyUrl: "http://127.0.0.1:9999",
-        });
-      },
-      /端口探测处于冷却中/,
-      "熔断冷却期内必须拒绝重试"
-    );
-
-    // 6. Gzip 压缩响应与重定向能力回归
-    setCustomHttpExecutor(async (opts) => {
-      return {
-        data: { gzipSuccess: true },
-        status: 200,
-        statusText: "OK",
-        headers: { "content-encoding": "gzip" },
-        config: opts.config,
-      };
-    });
-    const resGzip = await smartNetworkGet<{ gzipSuccess: boolean }>("http://example.com/gzip", { mode: "direct" });
-    assert.strictEqual(resGzip.data.gzipSuccess, true, "Gzip 响应解析成功");
-
-    // 重置后解除冷却
-    resetProxyCache();
-    assert.strictEqual(getCachedWorkingPort(), undefined);
-  } finally {
-    setCustomHttpExecutor(undefined);
-    resetProxyCache();
-    for (const key of Object.keys(process.env)) {
-      if (!(key in originalEnv)) {
-        delete process.env[key];
-      }
-    }
-    Object.assign(process.env, originalEnv);
-  }
-});
-
-void test("smartNetworkGet - 软路由网关透明代理自适应识别、直连出海与环境切换熔断", async () => {
-  resetProxyCache();
-  const originalEnv = { ...process.env };
-  const cleanProxyEnv = () => {
-    delete process.env.HTTPS_PROXY;
-    delete process.env.https_proxy;
-    delete process.env.HTTP_PROXY;
-    delete process.env.http_proxy;
-    delete process.env.ALL_PROXY;
-    delete process.env.all_proxy;
-  };
-
-  try {
-    cleanProxyEnv();
-
-    // 1. 本地无代理端口，软路由网关探活成功时自适应直连
-    let probeHitCount = 0;
-    let directHitCount = 0;
-    let proxyAttemptCount = 0;
-    setCustomHttpExecutor(async (opts) => {
-      // 模拟所有本地代理端口连接拒绝
-      if (opts.config.proxy && typeof opts.config.proxy === "object") {
-        proxyAttemptCount++;
-        throw new Error("connect ECONNREFUSED 127.0.0.1:" + opts.config.proxy.port);
-      }
-      // 模拟软路由网关对 cp.cloudflare.com 的透明代理放行
-      if (opts.url.includes("cp.cloudflare.com/generate_204")) {
-        probeHitCount++;
-        return { data: "", status: 204, statusText: "No Content", headers: {}, config: opts.config };
-      }
-      // 业务请求直连成功
-      if (opts.isDirect) {
-        directHitCount++;
-        return { data: { symbol: "BTCUSDT", price: "90000" }, status: 200, statusText: "OK", headers: {}, config: opts.config };
-      }
-      throw new Error("unexpected request: " + opts.url);
-    });
-
-    const resGateway = await smartNetworkGet<Record<string, string>>("https://data-api.binance.vision/api/v3/ticker/24hr", {
-      mode: "proxy",
-      proxyUrl: "http://127.0.0.1:10808",
-    });
-
-    assert.strictEqual(resGateway.data.symbol, "BTCUSDT");
-    assert.strictEqual(getIsGatewayProxyActive(), true, "识别成功后必须标记网关代理激活");
-    assert.strictEqual(getProxyStatus().isGatewayProxy, true, "ProxyStatus 必须暴露 isGatewayProxy 为 true");
-    assert.strictEqual(getCachedWorkingPort(), undefined, "网关代理下不应占用本地端口缓存");
-    assert.strictEqual(probeHitCount, 1, "应发起一次网关探活");
-    assert.strictEqual(directHitCount, 1, "应发起一次直连业务请求");
-    const initialProxyAttempts = proxyAttemptCount;
-    assert.ok(initialProxyAttempts > 0, "首轮应尝试过代理端口");
-    assert.strictEqual(await testGatewayTransparentProxy(), true, "独立网关探活接口必须返回 true");
-
-    // 2. 状态保持：在网关激活状态下，下一次轮询直接走直连，0 开销复用（绝不应再尝试任何本地代理端口）
-    const resGateway2 = await smartNetworkGet<Record<string, string>>("https://data-api.binance.vision/api/v3/ticker/24hr", {
-      mode: "proxy",
-      proxyUrl: "http://127.0.0.1:10808",
-    });
-    assert.strictEqual(resGateway2.data.symbol, "BTCUSDT");
-    assert.strictEqual(directHitCount, 2, "第二次请求应直接复用直连");
-    assert.strictEqual(probeHitCount, 1, "状态保持期间无需重复探活");
-    assert.strictEqual(proxyAttemptCount, initialProxyAttempts, "状态保持期间应直接命中直连通道，绝不应再次产生代理连接拒绝重试");
-
-    // 3. 环境切换：离开软路由环境（直连网络中断，网关探活亦失败）
-    // 模拟离开软路由：直连报错且网关探活也失败（此处不用参数，故使用 _opts）
-    setCustomHttpExecutor(async (_opts) => {
-      throw new Error("connect ETIMEDOUT (network switch)");
-    });
-
-    await assert.rejects(
-      async () => {
-        await smartNetworkGet("https://data-api.binance.vision/api/v3/ticker/24hr", {
-          mode: "proxy",
-          proxyUrl: "http://127.0.0.1:10808",
-        });
-      },
-      /\[MarketLens\] 代理连接失败。已阻止直连。/,
-      "离开软路由且无本地代理时必须立刻熔断阻断直连以保护隐私"
-    );
-
-    assert.strictEqual(getIsGatewayProxyActive(), false, "断开后网关激活态必须重置为 false");
-    assert.strictEqual(getProxyStatus().inCooldown, true, "断开后必须进入熔断冷却状态");
-
-    // 4. 用户重新开启本地代理客户端（如开启了 Clash Verge 7890 端口）
-    resetProxyCache(); // 模拟用户手动刷新或等待冷却后恢复
-    setCustomHttpExecutor(async (opts) => {
-      if (opts.config.proxy && typeof opts.config.proxy === "object" && opts.config.proxy.port === 7890) {
-        return { data: { symbol: "BTCUSDT", price: "91000" }, status: 200, statusText: "OK", headers: {}, config: opts.config };
-      }
-      throw new Error("connect ECONNREFUSED");
-    });
-
-    const resLocalProxy = await smartNetworkGet<Record<string, string>>("https://data-api.binance.vision/api/v3/ticker/24hr", {
-      mode: "proxy",
-      proxyUrl: "http://127.0.0.1:7890",
-    });
-    assert.strictEqual(resLocalProxy.data.price, "91000");
-    assert.strictEqual(getProxyStatus().activePort, 7890, "本地代理恢复后必须优先走本地代理端口");
-    assert.strictEqual(getProxyStatus().isGatewayProxy, false, "走本地代理时 isGatewayProxy 必须为 false");
-
-  } finally {
-    setCustomHttpExecutor(undefined);
-    resetProxyCache();
-    for (const key of Object.keys(process.env)) {
-      if (!(key in originalEnv)) {
-        delete process.env[key];
-      }
-    }
-    Object.assign(process.env, originalEnv);
-  }
-});
-
-void test("BinanceService - fetchQuotes 批量拉取与代理/直连模式及异常隔离", async () => {
-  const service = new BinanceService();
-
-  try {
-    // 1. 空输入测试
-    const emptyRes = await service.fetchQuotes([]);
-    assert.deepStrictEqual(emptyRes, []);
-
-    // 2. 模拟 Binance 正常行情返回
-    setCustomHttpExecutor(async () => {
-      return {
-        status: 200,
-        statusText: "OK",
-        headers: {},
-        data: [
-          {
-            symbol: "BTCUSDT",
-            priceChange: "500",
-            priceChangePercent: "1.2",
-            lastPrice: "68000.00",
-            openPrice: "67500.00",
-            highPrice: "69000.00",
-            lowPrice: "67000.00",
-            prevClosePrice: "67500.00",
-            volume: "1000",
-            quoteVolume: "68000000",
-          },
-          {
-            symbol: "ETHUSDT",
-            priceChange: "-30",
-            priceChangePercent: "-0.8",
-            lastPrice: "3500.00",
-            openPrice: "3530.00",
-            highPrice: "3600.00",
-            lowPrice: "3480.00",
-            prevClosePrice: "3530.00",
-            volume: "5000",
-            quoteVolume: "17500000",
-          },
-        ],
-      };
-    });
-
-    const quotes = await service.fetchQuotes(["BTCUSDT", "ETHUSDT"], { mode: "direct" });
-    assert.strictEqual(quotes.length, 2);
-    assert.strictEqual(quotes[0].symbol, "BTCUSDT");
-    assert.strictEqual(quotes[0].price, 68000);
-    assert.strictEqual(quotes[1].symbol, "ETHUSDT");
-    assert.strictEqual(quotes[1].price, 3500);
-
-    // 3. 网络异常单批次失败容错，返回空数组并不崩溃
-    setCustomHttpExecutor(async () => {
-      throw new Error("Network timeout");
-    });
-
-    const failedQuotes = await service.fetchQuotes(["BTCUSDT"], { mode: "direct" });
-    assert.deepStrictEqual(failedQuotes, []);
-  } finally {
-    setCustomHttpExecutor(undefined);
-  }
-});
-
-void test("DexScreenerService - fetchQuotes 报文映射、多流动性池与无效地址 TTL 清理", async () => {
-  const service = new DexScreenerService();
-
-  try {
-    // 1. 空输入与非法格式校验
-    const emptyRes = await service.fetchQuotes([]);
-    assert.deepStrictEqual(emptyRes, []);
-
-    const invalidFormatRes = await service.fetchQuotes(["not-an-address"]);
-    assert.deepStrictEqual(invalidFormatRes, []);
-
-    // 2. 模拟 DexScreener 正常返回 pairs
-    const mockAddr = "0xbb4CdB9CBd36B01bD1cBaEBF2De08d9173bc095c";
-    setCustomHttpExecutor(async () => {
-      return {
-        status: 200,
-        statusText: "OK",
-        headers: {},
-        data: {
-          schemaVersion: "1.0.0",
-          pairs: [
-            {
-              chainId: "bsc",
-              dexId: "pancakeswap",
-              url: "https://dexscreener.com/bsc/0x123",
-              pairAddress: "0x1234567890abcdef1234567890abcdef12345678",
-              baseToken: { address: mockAddr, name: "Wrapped BNB", symbol: "WBNB" },
-              priceUsd: "580.5",
-              priceChange: { h24: 3.5 },
-              volume: { h24: 1000000 },
-              liquidity: { usd: 50000000 },
-            },
-          ],
-        },
-      };
-    });
-
-    const quotes = await service.fetchQuotes([mockAddr], { mode: "direct" });
-    assert.strictEqual(quotes.length, 1);
-    assert.strictEqual(quotes[0].id, mockAddr);
-    assert.strictEqual(quotes[0].symbol, "WBNB");
-    assert.strictEqual(quotes[0].name, "Wrapped BNB");
-    assert.strictEqual(quotes[0].price, 580.5);
-    assert.strictEqual(quotes[0].changePercent, 3.5);
-    assert.strictEqual(quotes[0].currency, "USDT");
-    assert.strictEqual(quotes[0].type, "ALPHA_TOKEN");
-
-    // 3. 测试清理无效地址缓存
-    service.clearInvalidCache();
-    assert.strictEqual(service.isAddressSuppressed(mockAddr), false);
-  } finally {
-    setCustomHttpExecutor(undefined);
-  }
-});
-
 void test("scheduler - 网络持续故障退避计数与自动复位守卫", async () => {
   const { RefreshScheduler } = await import("../src/scheduler.ts");
   const mockMarketManager: any = {
     clearInvalidCache: () => {},
     pruneInvalidCaches: () => {},
-    pollAll: async () => [],
+    pollAll: async () => ({ quotes: [], failedTencentSections: [], failedCryptoSections: [] }),
   };
   const mockTreeProvider: any = {
     setAlerts: () => {},
@@ -3550,14 +2649,18 @@ void test("scheduler - 网络持续故障退避计数与自动复位守卫", asy
     assert.strictEqual(scheduler.getConsecutiveNetworkFailures(), 2);
 
     // 2. 模拟拉取成功：quotes > 0 时立即自动复位为 0
-    mockMarketManager.pollAll = async () => [
-      { id: "sh600519", symbol: "sh600519", name: "茅台", type: "A_SHARE", price: 1800, changePercent: 1.5 }
-    ];
+    mockMarketManager.pollAll = async () => ({
+      quotes: [
+        { id: "sh600519", symbol: "sh600519", name: "茅台", type: "A_SHARE", price: 1800, changePercent: 1.5 }
+      ],
+      failedTencentSections: [],
+      failedCryptoSections: [],
+    });
     await scheduler.refresh(true);
     assert.strictEqual(scheduler.getConsecutiveNetworkFailures(), 0, "成功抓取后失败计数必须立即复位为 0");
 
     // 3. stop 也会清零
-    mockMarketManager.pollAll = async () => [];
+    mockMarketManager.pollAll = async () => ({ quotes: [], failedTencentSections: [], failedCryptoSections: [] });
     await scheduler.refresh(true);
     assert.strictEqual(scheduler.getConsecutiveNetworkFailures(), 1);
     scheduler.stop();
@@ -3592,7 +2695,7 @@ void test("scheduler - refreshInterval 为 0 或负数时安全兜底 >= 1000ms 
       if (targets.aShares?.includes("sh600519") && targets.usStocks?.length === 0) {
         groupPolled++;
       }
-      return [];
+      return { quotes: [], failedTencentSections: [], failedCryptoSections: [] };
     },
   };
   const mockTreeProvider: any = {
@@ -3662,38 +2765,6 @@ void test("scheduler - refreshInterval 为 0 或负数时安全兜底 >= 1000ms 
   }
 });
 
-void test("BinanceService & DexScreenerService - 失效黑名单 10 分钟 TTL 到期后自动解封恢复", () => {
-  const binance = new BinanceService();
-  const dex = new DexScreenerService();
-
-  const originalNow = Date.now;
-  let fakeNow = 1_700_000_000_000;
-  Date.now = () => fakeNow;
-
-  try {
-    const deadCoin = "DEADCOINUSDT";
-    const deadAddr = "0x000000000000000000000000000000000000dead";
-
-    // 1. 标记失效后立即处于抑制期
-    binance.markSymbolInvalidForTest(deadCoin);
-    (dex as any).markAddressInvalid(deadAddr);
-    assert.strictEqual(binance.isSymbolSuppressed(deadCoin), true);
-    assert.strictEqual(dex.isAddressSuppressed(deadAddr), true);
-
-    // 2. 推进 5 分钟（尚未满 10 分钟 TTL）：依然处于抑制期
-    fakeNow += 5 * 60 * 1000;
-    assert.strictEqual(binance.isSymbolSuppressed(deadCoin), true, "5分钟未满 TTL 仍应保持抑制");
-    assert.strictEqual(dex.isAddressSuppressed(deadAddr), true, "5分钟未满 TTL 仍应保持抑制");
-
-    // 3. 推进超过 10 分钟 TTL（+6 分钟，累计 11 分钟）：自动解封恢复并清理过期键
-    fakeNow += 6 * 60 * 1000;
-    assert.strictEqual(binance.isSymbolSuppressed(deadCoin), false, "超过 10 分钟 TTL 后币安失效缓存应自动解封");
-    assert.strictEqual(dex.isAddressSuppressed(deadAddr), false, "超过 10 分钟 TTL 后链上合约失效缓存应自动解封");
-  } finally {
-    Date.now = originalNow;
-  }
-});
-
 void test("StatusBar & Extension - 网络退避 Tooltip 呈现与老板键期间 Webview 修改 maskMode 联动退出专注模式", async () => {
   const { StatusBar } = await import("../src/ui/statusBar.ts");
   const { activate, deactivate } = await import("../src/extension.ts");
@@ -3757,7 +2828,7 @@ void test("StatusBar & Extension - 网络退避 Tooltip 呈现与老板键期间
   }
 });
 
-void test("P1-6 时区口径回归 - 节假日覆盖护栏的年份必须与查表时区同源", () => {
+void test("R2026-12-P1-6 时区口径回归 - 节假日覆盖护栏的年份必须与查表时区同源", () => {
   // 同一瞬间 2027-12-31T20:00Z：纽约侧仍是 2027-12-31（覆盖内），北京侧已跨入 2028-01-01（超限）
   const instant = new Date("2027-12-31T20:00:00Z");
   assert.strictEqual(
@@ -4234,7 +3305,7 @@ void test("Portfolio HUD - 总账浮窗句柄与脱敏状态联动（回归：sh
 });
 
 void test("P-12 ~ P-15: 状态栏持仓总控/板块过滤、Tooltip安全基线、order去冲突与边界钳制防线", async () => {
-  const { extractHoldingQuotes } = await import("../src/utils/symbolHelper.ts");
+  const { extractHoldingQuotes } = await import("../src/utils/holdingQuotes.ts");
   const { StatusBar } = await import("../src/ui/statusBar.ts");
   const fs = await import("node:fs");
 
@@ -4327,7 +3398,7 @@ void test("P-12 ~ P-15: 状态栏持仓总控/板块过滤、Tooltip安全基线
 });
 
 void test("计价货币单一出口 - 加密与链上标的按 U 本位（USDT）计价", async () => {
-  const { resolveQuoteCurrency } = await import("../src/utils/symbolHelper.ts");
+  const { resolveQuoteCurrency } = await import("../src/utils/format.ts");
   const { StatusBar } = await import("../src/ui/statusBar.ts");
 
   // 1. 类型兜底：三类虚拟资产一律 USDT，且不得被美股 USD 兜底截胡
@@ -4408,7 +3479,7 @@ void test("§5.1 键位文档化契约 - 每个已注册键位都必须在双语
   assert.deepStrictEqual(missing, [], `以下已注册键位未在文档中露出（AGENTS.md §5.1）：\n${missing.join("\n")}`);
 });
 
-// ── AGENTS.md §5.4 脱敏红线 / §5.6 异步与生命周期 回归补口（体检报告 P1-2、P2-1、P2-2、P2-3、P2-5）──
+// ── AGENTS.md §5.4 脱敏红线 / §5.6 异步与生命周期 回归补口（体检报告 R2026-12-P1-2、R2026-12-P2-1、R2026-12-P2-2、R2026-12-P2-3、R2026-12-P2-5）──
 
 /**
  * 捕获 logger sink 落到宿主 console 的行。
@@ -4446,7 +3517,7 @@ async function assertNoUnhandledRejection(run: () => void | Promise<void>): Prom
   assert.deepStrictEqual(seen, [], "存在未被接住的 Promise 拒绝（AGENTS.md §5.6）");
 }
 
-void test("P1-2 回归 - 日志红线：标识只落不可逆标签，外部文本进 sink 前统一清洗", async () => {
+void test("R2026-12-P1-2 回归 - 日志红线：标识只落不可逆标签，外部文本进 sink 前统一清洗", async () => {
   // 1. describeForLog：定长十六进制标签、跨调用可复现，且不保留原文可辨识片段
   const tag = describeForLog("sh600519");
   assert.match(tag, /^#[0-9a-f]{6}$/, "标签必须是 sha1 前 6 位十六进制");
@@ -4503,7 +3574,7 @@ void test("P1-2 回归 - 日志红线：标识只落不可逆标签，外部文�
   assert.match(joined, /失效标的已抑制 #?[0-9a-f]{6}/, "标签形态必须是 #xxxxxx");
 });
 
-void test("P2-2 回归 - Tooltip 富文本消毒：报文不得拼出 Markdown 链接或顶破表格行", async () => {
+void test("R2026-12-P2-2 回归 - Tooltip 富文本消毒：报文不得拼出 Markdown 链接或顶破表格行", async () => {
   const { StockItem } = await import("../src/ui/watchlistProvider.ts");
   // 1. 行内消毒：方括号被反斜杠顶住，`[文案](url)` 与 `command:` 链接语法失效
   const linkPayload = escapeMarkdownInline("[取关](command:marketlens.clearWatchlist)");
@@ -4566,7 +3637,7 @@ void test("P2-2 回归 - Tooltip 富文本消毒：报文不得拼出 Markdown �
   assert.ok(alphaTip.includes("`0xdeadbeef[x](command:evil)`"), "整段报文必须被完整关进一个代码段");
 });
 
-void test("P2-3 回归 - 脱敏态下预警铃铛与价格同等对待", async () => {
+void test("R2026-12-P2-3 回归 - 脱敏态下预警铃铛与价格同等对待", async () => {
   const { StockItem } = await import("../src/ui/watchlistProvider.ts");
   const item: MarketItem = {
     id: "sh600519",
@@ -4590,7 +3661,59 @@ void test("P2-3 回归 - 脱敏态下预警铃铛与价格同等对待", async (
   assert.ok(!String(masked.tooltip ?? "").includes("贵州茅台"), "脱敏 Tooltip 必须走占位文本");
 });
 
-void test("P2-1 回归 - 状态栏脱敏判定收口到 maskState 共享谓词", async () => {
+void test("P0-1 回归 - 脱敏态下 StockItem.label 不得回显真实标的名称", async () => {
+  const { StockItem } = await import("../src/ui/watchlistProvider.ts");
+  const item: MarketItem = {
+    id: "sh600519",
+    symbol: "sh600519",
+    name: "贵州茅台",
+    type: "A_SHARE",
+    price: 1800,
+    changePercent: 1.5,
+    currency: "CNY",
+  };
+
+  // 树视图每一行都以 label 为主体，只遮 description 等于把持仓清单原样摆在屏幕上。
+  const masked = new StockItem(item, "A股", "sh600519", true, false, undefined, "贵州茅台", "greenUpRedDown");
+  assert.strictEqual(String(masked.label), "****", "脱敏态 label 必须收敛为占位符");
+  assert.ok(!String(masked.label).includes("茅台"), "label 不得含真实标的名称");
+  assert.ok(!String(masked.label).includes("600519"), "label 不得含真实标的代码");
+
+  // 行情接口回填的官方名称同样属于真实标的信息，无配置名时也不得漏出
+  const noConfName = new StockItem(item, "A股", "sh600519", true, false, undefined, undefined, "greenUpRedDown");
+  assert.strictEqual(String(noConfName.label), "****", "缺少配置名时也不得回退到接口名称");
+
+  // 用户自设别名本就是为摸鱼防窥而生的伪装名，脱敏态应保留（否则别名功能失效）
+  const withAlias = new StockItem(item, "A股", "sh600519", true, false, undefined, "贵州茅台", "greenUpRedDown", undefined, undefined, undefined, "模块架构");
+  assert.strictEqual(String(withAlias.label), "模块架构", "脱敏态应保留用户自设别名");
+
+  // 常态必须完全不受影响
+  const visible = new StockItem(item, "A股", "sh600519", false, false, undefined, "贵州茅台", "greenUpRedDown");
+  assert.strictEqual(String(visible.label), "贵州茅台", "常态 label 应保持真实名称");
+});
+
+void test("R2026-12-P1-3 回归 - 脱敏态下图标不得透露涨跌方向", async () => {
+  const { StockItem } = await import("../src/ui/watchlistProvider.ts");
+  const up: MarketItem = {
+    id: "sh600519", symbol: "sh600519", name: "贵州茅台", type: "A_SHARE",
+    price: 1800, changePercent: 1.5, currency: "CNY",
+  };
+  const down: MarketItem = { ...up, changePercent: -1.5 };
+
+  const maskedUp = new StockItem(up, "A股", "sh600519", true, false, undefined, "贵州茅台", "greenUpRedDown");
+  const maskedDown = new StockItem(down, "A股", "sh600519", true, false, undefined, "贵州茅台", "greenUpRedDown");
+  const idOf = (node: any) => String(node.iconPath?.id ?? "");
+  assert.strictEqual(idOf(maskedUp), idOf(maskedDown), "脱敏态上涨与下跌必须使用同一图标，否则方向仍会泄漏");
+  assert.ok(!idOf(maskedUp).includes("arrow"), `脱敏态图标不得是箭头: ${idOf(maskedUp)}`);
+
+  // 常态仍应保留方向箭头
+  const visibleUp = new StockItem(up, "A股", "sh600519", false, false, undefined, "贵州茅台", "greenUpRedDown");
+  const visibleDown = new StockItem(down, "A股", "sh600519", false, false, undefined, "贵州茅台", "greenUpRedDown");
+  assert.strictEqual(idOf(visibleUp), "arrow-up");
+  assert.strictEqual(idOf(visibleDown), "arrow-down");
+});
+
+void test("R2026-12-P2-1 回归 - 状态栏脱敏判定收口到 maskState 共享谓词", async () => {
   const { StatusBar } = await import("../src/ui/statusBar.ts");
   const holdings: any[] = [
     { name: "贵州茅台", symbol: "sh600519", currency: "CNY", cost: 1600, shares: 100, price: 1800, changePercent: 1.25, change: 22.5 },
@@ -4634,14 +3757,16 @@ void test("P2-1 回归 - 状态栏脱敏判定收口到 maskState 共享谓词",
   assert.ok(/private get displayMasked\(\): boolean \{\s*return isDisplayMasked\(/.test(source), "displayMasked 必须直接返回共享谓词");
 });
 
-void test("P1-3 回归 - 备份校验把代理地址收敛到共享规范化出口", () => {
+void test("R2026-12-P1-3 回归 - 备份校验把代理地址收敛到共享规范化出口", () => {
   // 1. 全局代理：异形输入不得原样写回公开契约键
   const socks = validateBackupData({ settings: { proxyUrl: "socks5://127.0.0.1:10808" } });
   assert.strictEqual(socks.valid, true);
   assert.strictEqual(socks.data?.settings.proxyUrl, "http://127.0.0.1:10808", "socks5:// 必须转成 Node 侧 http 代理形态");
 
-  const https = validateBackupData({ proxyUrl: "https://proxy.corp.example:3128/" });
-  assert.strictEqual(https.data?.settings.proxyUrl, "http://proxy.corp.example:3128", "https:// 与尾斜杠必须被纠偏");
+  // 远程 https 代理必须整体拒绝（S-3 / P-1），不得静默降级为明文 http
+  const remoteHttps = validateBackupData({ proxyUrl: "https://proxy.corp.example:3128/" });
+  assert.strictEqual(remoteHttps.valid, false, "远程 https 代理应被拒绝");
+  assert.ok(remoteHttps.error, "拒绝时必须给出原因");
 
   const barePort = validateBackupData({ proxyUrl: "7890" });
   assert.strictEqual(barePort.data?.settings.proxyUrl, "http://127.0.0.1:7890", "纯端口输入必须补齐 host");
@@ -4660,7 +3785,7 @@ void test("P1-3 回归 - 备份校验把代理地址收敛到共享规范化出�
   assert.strictEqual(validateBackupData({ colorScheme: "rainbow" }).data?.settings.colorScheme, undefined);
 });
 
-void test("P2-5 回归 - 预警浮窗 reject 与分组排序回调 reject 一律收敛为日志", async () => {
+void test("R2026-12-P2-5 回归 - 预警浮窗 reject 与分组排序回调 reject 一律收敛为日志", async () => {
   const vscode = await import("vscode");
   const originalInfo = vscode.window.showInformationMessage;
   const originalWarn = vscode.window.showWarningMessage;
@@ -4723,7 +3848,7 @@ void test("P2-5 回归 - 预警浮窗 reject 与分组排序回调 reject 一律
   assert.strictEqual((provider as any).groupSortModes.get("A股"), "changeDesc", "回调失败不影响内存排序态");
 });
 
-void test("P1-2 回归 - 拖拽报文解析失败只落错误名，不回显整幅自选清单", async () => {
+void test("R2026-12-P1-2 回归 - 拖拽报文解析失败只落错误名，不回显整幅自选清单", async () => {
   const { WatchlistProvider } = await import("../src/ui/watchlistProvider.ts");
   const provider = new WatchlistProvider(false, false, "greenUpRedDown");
   const leaked = '[{"groupName":"A股","confSymbol":"sh600519","name":"贵州茅台"},';
@@ -4744,7 +3869,7 @@ void test("P1-2 回归 - 拖拽报文解析失败只落错误名，不回显整�
   assert.ok(!joined.includes("贵州茅台"), `日志不得回显被拖拽的标的名: ${joined}`);
 });
 
-void test("P2-3 回归 - 简洁展示模式下预警阈值遮值且禁用，且不得连带删除规则", async () => {
+void test("R2026-12-P2-3 回归 - 简洁展示模式下预警阈值遮值且禁用，且不得连带删除规则", async () => {
   const { getSettingsWebviewHtml } = await import("../src/ui/settingsHtml.ts");
   const html = getSettingsWebviewHtml("nonce-mask", "1.3.2", "vscode-resource://", {
     watchlist: { "A股": [{ symbol: "sh600519", name: "贵州茅台", type: "A_SHARE" }] },
@@ -4865,7 +3990,7 @@ void test("RefreshScheduler - 代理板块连续失败自动挂起、轮询跳�
   const mockMarketManager: any = {
     clearInvalidCache: () => {},
     pruneInvalidCaches: () => {},
-    pollAll: async () => [],
+    pollAll: async () => ({ quotes: [], failedTencentSections: [], failedCryptoSections: [] }),
   };
 
   let lastRebuildSuspended: Set<string> | undefined;
@@ -4927,9 +4052,13 @@ void test("RefreshScheduler - 代理板块连续失败自动挂起、轮询跳�
     assert.strictEqual(scheduler.isProxySuspended("binance"), true, "重试若仍失败必须继续保持挂起");
 
     // 5. 模拟用户启动代理客户端后点击 🔄 按钮重试 -> 成功拉取到行情 -> 恢复正常！
-    mockMarketManager.pollAll = async () => [
-      { id: "BTCUSDT", symbol: "BTCUSDT", name: "BTC", type: "CRYPTO", price: 68000, changePercent: 2.1 }
-    ];
+    mockMarketManager.pollAll = async () => ({
+      quotes: [
+        { id: "BTCUSDT", symbol: "BTCUSDT", name: "BTC", type: "CRYPTO", price: 68000, changePercent: 2.1 }
+      ],
+      failedTencentSections: [],
+      failedCryptoSections: [],
+    });
     await scheduler.refreshGroup(binanceGroupItem);
     assert.strictEqual(scheduler.isProxySuspended("binance"), false, "成功拉取后必须解除挂起状态");
 
@@ -4938,7 +4067,7 @@ void test("RefreshScheduler - 代理板块连续失败自动挂起、轮询跳�
     assert.deepStrictEqual(resumedTargets.cryptos, ["BTCUSDT"], "解除挂起后正常恢复 cryptos 轮询");
 
     // 6. 老板键激活状态下 refreshGroup 失败必须完全静默（AGENTS.md §5.4 守卫）
-    mockMarketManager.pollAll = async () => [];
+    mockMarketManager.pollAll = async () => ({ quotes: [], failedTencentSections: [], failedCryptoSections: [] });
     let warningText = "";
     const origShowWarning = (vscode.window as any).showWarningMessage;
     (vscode.window as any).showWarningMessage = (msg: string) => {
@@ -4978,219 +4107,6 @@ void test("RefreshScheduler - 代理板块连续失败自动挂起、轮询跳�
   }
 });
 
-// ── 今日新股与可转债申购提醒服务契约测试 ──
-
-void test("ipoService - 港股 HTML 表格解析与有效申购期判定", () => {
-  const sampleHtml = `
-  <table class="table table_striped center ">
-    <thead><tr><td>序号</td><td>股票代码</td><td>股票名称</td><td>招股价</td><td>招股数(股)</td><td>募集资金(港元)</td><td>招股日期</td><td>上市日期</td></tr></thead>
-    <tbody>
-      <tr>
-        <td><span>1</span></td>
-        <td><a target="_blank" href="http://quote.eastmoney.com/hk/02384.html">02384</a></td>
-        <td><a target="_blank" href="http://quote.eastmoney.com/hk/02384.html">东山精密</a></td>
-        <td><span>93.8</span></td>
-        <td><span>11378.32万</span></td>
-        <td><span>98.76亿</span></td>
-        <td><span>2026-10-20</span></td>
-        <td><span>2026-10-28</span></td>
-      </tr>
-      <tr>
-        <td><span>2</span></td>
-        <td><a target="_blank" href="http://quote.eastmoney.com/hk/09999.html">09999</a></td>
-        <td><a target="_blank" href="http://quote.eastmoney.com/hk/09999.html">测试科技</a></td>
-        <td><span>12.5-15.0</span></td>
-        <td><span>5000万</span></td>
-        <td><span>7.5亿</span></td>
-        <td><span>2026-11-01～2026-11-05</span></td>
-        <td><span>2026-11-10</span></td>
-      </tr>
-      <tr>
-        <td><span>3</span></td>
-        <td><a target="_blank" href="http://quote.eastmoney.com/hk/08888.html">08888</a></td>
-        <td><a target="_blank" href="http://quote.eastmoney.com/hk/08888.html">过期股份</a></td>
-        <td><span>5.0</span></td>
-        <td><span>1000万</span></td>
-        <td><span>5000万</span></td>
-        <td><span>2026-09-01</span></td>
-        <td><span>2026-09-10</span></td>
-      </tr>
-    </tbody>
-  </table>
-  `;
-
-  // 1. 测试在 2026-11-02 处于区间 2026-11-01～2026-11-05 内的标的能被精准命中
-  const res1 = parseHkIpoHtml(sampleHtml, "2026-11-02");
-  assert.strictEqual(res1.length, 1, "只应命中处于招股区间内的测试科技");
-  assert.strictEqual(res1[0]?.code, "09999");
-  assert.strictEqual(res1[0]?.name, "测试科技");
-  assert.strictEqual(res1[0]?.type, "HK_STOCK");
-  assert.strictEqual(res1[0]?.price, "12.5-15.0港元");
-  assert.strictEqual(res1[0]?.limitOrLots, undefined, "港股全盘招股数不应被伪装为申购上限 (IPO-4)");
-  assert.match(res1[0]?.detail || "", /发行量: 5000万股/, "发行量应收敛至 detail");
-
-  // 2. 测试在 2026-10-20 招股起始日能够命中
-  const res2 = parseHkIpoHtml(sampleHtml, "2026-10-20");
-  assert.strictEqual(res2.length, 1);
-  assert.strictEqual(res2[0]?.code, "02384");
-
-  // 2.1 P2-3 回归：招股结束后及 2026-10-28 上市日绝不得误判为「正在申购」 (IPO-3)
-  const resClosed1 = parseHkIpoHtml(sampleHtml, "2026-10-25");
-  assert.strictEqual(resClosed1.length, 0, "招股已结束日期不应命中");
-  const resClosed2 = parseHkIpoHtml(sampleHtml, "2026-10-28");
-  assert.strictEqual(resClosed2.length, 0, "上市日已过申购期，不应被判为申购中 (IPO-3)");
-
-  // 3. 测试不在任何有效招股区间的日期返回空列表
-  const res3 = parseHkIpoHtml(sampleHtml, "2026-12-01");
-  assert.strictEqual(res3.length, 0, "过期日期不应命中任何标的");
-});
-
-void test("ipoService - 申购时间窗口与交易日判定守卫", () => {
-  // 1. 周六、周日严格拒绝
-  const sunday = new Date("2026-11-01T10:00:00+08:00");
-  assert.strictEqual(isWithinIpoWindow(sunday), false, "周日闭市必须拒绝");
-
-  const saturday = new Date("2026-10-31T10:00:00+08:00");
-  assert.strictEqual(isWithinIpoWindow(saturday), false, "周六闭市必须拒绝");
-
-  // 2. 交易日开盘前 09:14 拒绝，09:15 开启
-  const weekday914 = new Date("2026-11-02T09:14:00+08:00");
-  assert.strictEqual(isWithinIpoWindow(weekday914), false, "09:14 尚未进入申购窗口");
-
-  const weekday915 = new Date("2026-11-02T09:15:00+08:00");
-  assert.strictEqual(isWithinIpoWindow(weekday915), true, "09:15 正式进入申购窗口");
-
-  // 3. 交易日下午 14:59 允许，15:01 闭市拒绝
-  const weekday1459 = new Date("2026-11-02T14:59:00+08:00");
-  assert.strictEqual(isWithinIpoWindow(weekday1459), true, "14:59 处于申购窗口内");
-
-  const weekday1501 = new Date("2026-11-02T15:01:00+08:00");
-  assert.strictEqual(isWithinIpoWindow(weekday1501), false, "15:01 已过申购截止时间");
-});
-
-void test("ipoService - 提醒调度、防重复轰炸与老板键一票否决守卫", async () => {
-  const vscode = await import("vscode");
-  resetIpoCache();
-  const mockState: Record<string, any> = {};
-  const globalState: any = {
-    get: (k: string) => mockState[k],
-    update: async (k: string, v: any) => {
-      mockState[k] = v;
-    },
-  };
-
-  let infoMessageCalled = false;
-  let lastMessageText = "";
-  const origShowInfo = (vscode.window as any).showInformationMessage;
-  (vscode.window as any).showInformationMessage = (msg: string, ...actions: string[]) => {
-    infoMessageCalled = true;
-    lastMessageText = msg;
-    return Promise.resolve(actions[0]);
-  };
-
-  const mockTradingTime = new Date("2026-11-02T10:00:00+08:00");
-
-  try {
-    // 注入有效标的，避免因无数据而提前 return
-    setCachedIpoForTesting([
-      { type: "A_SHARE", code: "600000", name: "浦发银行", applyCode: "730000", price: 10, applyDate: "2026-11-02" }
-    ], "2026-11-02");
-
-    // 1. 老板键激活时：一票否决，绝对不弹窗，且不落盘时间戳（等待退出老板键后能再次检测）(IPO-1 / IPO-14)
-    let isBossKey = true;
-    await checkAndTriggerIpoReminder(globalState, () => isBossKey, false, mockTradingTime);
-    assert.strictEqual(infoMessageCalled, false, "老板键激活期间绝对不得弹窗");
-    assert.strictEqual(globalState.get(GLOBAL_STATE_LAST_IPO_REMIND_KEY), undefined, "老板键激活期间不消耗今日提醒配额");
-
-    // 2. 正常营业时段未提醒过：成功弹窗，且标记当日已提醒 (Happy Path)
-    isBossKey = false;
-    await checkAndTriggerIpoReminder(globalState, () => isBossKey, false, mockTradingTime);
-    assert.strictEqual(infoMessageCalled, true, "正常营业窗口期应触发主动通知");
-    assert.match(lastMessageText, /1 只 A股新股/, "弹窗文案应准确汇报新股数量");
-    assert.strictEqual(globalState.get(GLOBAL_STATE_LAST_IPO_REMIND_KEY), "2026-11-02", "成功提醒后写入配额");
-
-    // 3. 模拟当天已经提醒过：即使解除老板键也必须静默（防重复轰炸）
-    infoMessageCalled = false;
-    await checkAndTriggerIpoReminder(globalState, () => false, false, mockTradingTime);
-    assert.strictEqual(infoMessageCalled, false, "当天已提醒过时绝不重复弹窗");
-
-    // 4. 并发调用互斥测试：同时触发两次调用，只应弹窗一次 (IPO-13)
-    resetIpoCache();
-    delete mockState[GLOBAL_STATE_LAST_IPO_REMIND_KEY];
-    setCachedIpoForTesting([
-      { type: "A_SHARE", code: "600000", name: "浦发银行", applyCode: "730000", price: 10, applyDate: "2026-11-02" }
-    ], "2026-11-02");
-    let callCount = 0;
-    (vscode.window as any).showInformationMessage = (msg: string, ...actions: string[]) => {
-      callCount++;
-      return Promise.resolve(actions[0]);
-    };
-    await Promise.all([
-      checkAndTriggerIpoReminder(globalState, () => false, false, mockTradingTime),
-      checkAndTriggerIpoReminder(globalState, () => false, false, mockTradingTime),
-    ]);
-    assert.strictEqual(callCount, 1, "并发调用必须被在途中单例锁互斥合并，只能弹窗一次 (IPO-13)");
-  } finally {
-    (vscode.window as any).showInformationMessage = origShowInfo;
-    resetIpoCache();
-  }
-});
-
-void test("ipoService - QuickPick 详情展示与剪贴板复制及脱敏守卫", async () => {
-  const vscode = await import("vscode");
-  let lastInfoMsg = "";
-  const origShowInfo = (vscode.window as any).showInformationMessage;
-  (vscode.window as any).showInformationMessage = (msg: string) => {
-    lastInfoMsg = msg;
-    return Promise.resolve(undefined);
-  };
-
-  let quickPickShown = false;
-  let clipboardText = "";
-  let lastQuickPickOptions: any = undefined;
-  const origShowQuickPick = vscode.window.showQuickPick;
-  const origWriteClipboard = vscode.env.clipboard.writeText;
-
-  (vscode.window as any).showQuickPick = (items: any[], options?: any) => {
-    quickPickShown = true;
-    lastQuickPickOptions = options;
-    return Promise.resolve(items[0]);
-  };
-  (vscode.env.clipboard as any).writeText = (text: string) => {
-    clipboardText = text;
-    return Promise.resolve();
-  };
-
-  try {
-    // 1. 老板键激活时：一票否决，直接退出，不显示 QuickPick (IPO-1)
-    await showIpoDetailQuickPick(
-      [{ type: "A_SHARE", code: "600000", name: "浦发银行", applyCode: "730000", price: 10 }],
-      () => true
-    );
-    assert.strictEqual(quickPickShown, false, "老板键激活时不得打开 QuickPick");
-
-    // 2. 正常状态：展示 QuickPick，用户选择标的后复制申购信息至剪贴板，价格格式正常 (IPO-8)
-    await showIpoDetailQuickPick(
-      [{ type: "A_SHARE", code: "600000", name: "浦发银行", applyCode: "730000", price: 10, limitOrLots: "10万股" }],
-      () => false
-    );
-    assert.strictEqual(quickPickShown, true, "正常状态下应展示 QuickPick");
-    assert.strictEqual(lastQuickPickOptions?.ignoreFocusOut, true, "QuickPick 必须设置 ignoreFocusOut 以防失去焦点被自动关闭");
-    assert.strictEqual(clipboardText, "浦发银行 (600000) 申购代码: 730000 发行价: 10元", "剪贴板内容应格式化正确且不出现 undefined");
-    assert.match(lastInfoMsg, /已复制申购信息至剪贴板/, "应弹出复制成功提示");
-
-    // 3. 空列表友好提示
-    quickPickShown = false;
-    await showIpoDetailQuickPick([], () => false);
-    assert.strictEqual(quickPickShown, false, "空列表不应展示 QuickPick");
-    assert.strictEqual(lastInfoMsg, "今日暂无可申购的新股或可转债。");
-  } finally {
-    (vscode.window as any).showInformationMessage = origShowInfo;
-    (vscode.window as any).showQuickPick = origShowQuickPick;
-    (vscode.env.clipboard as any).writeText = origWriteClipboard;
-  }
-});
-
 void test("T1-1 ~ T1-5: 第一梯队能力回归 - 预警风暴合并、别名优先级、精简模式、独立展示开关与数据新鲜度", async () => {
   const vscode = await import("vscode");
   const { StatusBar } = await import("../src/ui/statusBar.ts");
@@ -5208,7 +4124,7 @@ void test("T1-1 ~ T1-5: 第一梯队能力回归 - 预警风暴合并、别名�
   assert.strictEqual(regularName, "自定义名称", "无 alias 时应正常使用 confName");
 
   // ==========================================
-  // 2. T1-4: 股票池 ≠ 展示池 (showInStatusBar)
+  // 2. 组内全部标的均参与底部轮播（逐标的 showInStatusBar 不再过滤）
   // ==========================================
   const customWatchlist: WatchlistConfig = {
     "自选组": [
@@ -5228,10 +4144,13 @@ void test("T1-1 ~ T1-5: 第一梯队能力回归 - 预警风暴合并、别名�
     aShare: { enabled: true, statusBar: true },
     hkStock: { enabled: true, statusBar: true },
   });
-  assert.strictEqual(statusQuotes.length, 2, "showInStatusBar=false 的标的必须被排除在状态栏轮播之外");
+  assert.strictEqual(statusQuotes.length, 3, "组内全部标的都必须参与状态栏轮播，逐标的开关不再过滤");
   assert.ok(statusQuotes.some((q) => q.symbol === "sh600519"), "showInStatusBar=true 应保留");
   assert.ok(statusQuotes.some((q) => q.symbol === "hk00700"), "未显式指定 showInStatusBar 时默认保留");
-  assert.ok(!statusQuotes.some((q) => q.symbol === "sz000001"), "sz000001 (showInStatusBar=false) 必须被排除");
+  assert.ok(
+    statusQuotes.some((q) => q.symbol === "sz000001"),
+    "sz000001 即使 showInStatusBar=false 也必须参与轮播（开关仅保留以兼容旧配置）"
+  );
 
   // sanitizeWatchlist 必须完整保留 showInStatusBar 与 alias 字段
   const sanitized = sanitizeWatchlist({
@@ -5287,7 +4206,11 @@ void test("T1-1 ~ T1-5: 第一梯队能力回归 - 预警风暴合并、别名�
   assert.match(tooltipVal, /🕒 行情更新:/, "StockItem tooltip 应展示行情更新时间戳");
   assert.doesNotMatch(tooltipVal, /_更新时间:/, "旧的冗余更新时间必须彻底清理，杜绝双重时间戳");
   assert.match(tooltipVal, /3秒前|4秒前/, "StockItem tooltip 应展示人类可读的秒级新鲜度");
-  assert.match(tooltipVal, /状态栏轮播展示：已停用/, "showInStatusBar=false 时 tooltip 需给出清晰提示");
+  assert.doesNotMatch(
+    tooltipVal,
+    /状态栏轮播展示：已停用/,
+    "逐标的开关已不再影响底部轮播，tooltip 不得再出现「已停用」这种与实际行为矛盾的提示"
+  );
 
   // 状态栏自身 tooltip 新鲜度
   const freshBar = new StatusBar({ maskMode: false, colorNeutral: false });
@@ -5599,25 +4522,30 @@ void test("RefreshScheduler - fetchAndCacheSymbols 单标的即时定向拉取�
   let polledCodes: string[] = [];
   const mockMarketManager = {
     clearInvalidCache: () => {},
+    clearInvalidForSymbols: () => {},
     pollAll: async (targets: any) => {
       polledCodes = targets.aShares || [];
-      return [
-        {
-          id: "sz002385",
-          symbol: "002385",
-          name: "大北农",
-          price: 2.97,
-          changePercent: 1.37,
-          type: "A_SHARE" as const,
-          open: 2.92,
-          prevClose: 2.93,
-          high: 3.00,
-          low: 2.92,
-          change: 0.04,
-          volume: 43471000,
-          currency: "CNY" as const,
-        },
-      ];
+      return {
+        quotes: [
+          {
+            id: "sz002385",
+            symbol: "002385",
+            name: "大北农",
+            price: 2.97,
+            changePercent: 1.37,
+            type: "A_SHARE" as const,
+            open: 2.92,
+            prevClose: 2.93,
+            high: 3.00,
+            low: 2.92,
+            change: 0.04,
+            volume: 43471000,
+            currency: "CNY" as const,
+          },
+        ],
+        failedTencentSections: [],
+        failedCryptoSections: [],
+      };
     },
   };
 
@@ -5742,6 +4670,54 @@ void test("RefreshScheduler - 离线行情缓存持久化与冷启动秒开恢�
   assert.strictEqual(scheduler.isDisposed(), true);
 });
 
+void test("RefreshScheduler - persist 防抖窗口到点强制落盘，避免 7×24 下快照只靠 dispose 兜底（R2026-12-P3-1）", async () => {
+  const { RefreshScheduler } = await import("../src/scheduler.ts");
+  const { WatchlistProvider } = await import("../src/ui/watchlistProvider.ts");
+  const { StatusBar } = await import("../src/ui/statusBar.ts");
+
+  const mockState: Record<string, unknown> = {};
+  const mockGlobalState = {
+    get: <T>(key: string, def?: T) => (mockState[key] !== undefined ? (mockState[key] as T) : def),
+    update: async (key: string, value: unknown) => {
+      mockState[key] = value;
+    },
+  };
+
+  const scheduler = new RefreshScheduler({
+    marketManager: {} as any,
+    treeProvider: new WatchlistProvider(false, false),
+    statusBar: new StatusBar({ maskMode: false, colorNeutral: false }),
+    treeView: { visible: true } as any,
+    globalState: mockGlobalState as any,
+  });
+
+  scheduler.saveToQuoteCache({
+    id: "sz000001",
+    name: "平安银行",
+    symbol: "000001",
+    type: "A_SHARE",
+    price: 11.5,
+    changePercent: 0.8,
+  });
+
+  // 首次进入防抖窗口：锁定截止时刻，3s 去抖未到期不得提前落盘
+  scheduler.schedulePersistQuoteCache();
+  assert.strictEqual(mockState[GLOBAL_STATE_QUOTE_CACHE_KEY], undefined, "去抖未到期不得提前落盘");
+
+  // 模拟持续报价反复重置 debounce 直至窗口耗尽：把截止时刻拨到过去
+  (scheduler as any).persistDeadline = Date.now() - 1;
+  scheduler.schedulePersistQuoteCache();
+
+  // 强制落盘为异步 void，等一拍让 globalState.update 完成
+  await new Promise((resolve) => setTimeout(resolve, 5));
+
+  const saved = mockState[GLOBAL_STATE_QUOTE_CACHE_KEY] as Record<string, MarketItem> | undefined;
+  assert.ok(saved, "窗口耗尽后必须强制落盘，而非继续重置 3s 去抖");
+  assert.strictEqual(saved?.["sz000001"]?.price, 11.5);
+
+  scheduler.dispose();
+});
+
 void test("方案 A - formatPrice 与 toDisplayPrice 微小单价格式化与去尾零", () => {
   // 1. 微小单价（如 DONKEY 等 Alpha Meme 代币）：展开为定点小数，绝不显示为科学计数法
   assert.strictEqual(formatPrice(0.00009045), "$0.00009045");
@@ -5783,168 +4759,6 @@ void test("方案 A - formatPrice 与 toDisplayPrice 微小单价格式化与去
   assert.strictEqual(formatPrice(0.00009045, "USDT"), "$0.00009045");
 });
 
-void test("港股服务 (HKStockService) 深度量价与估值指标解析（PE/PB/市值/换手/振幅/均价）", () => {
-  const service = new HKStockService();
-
-  // 1. 实测腾讯黄金样本：腾讯控股 00700
-  const sampleTencent =
-    'v_r_hk00700="100~腾讯控股~00700~354.000~372.800~361.800~18406891.0~0~0~354.000~0~0~0~0~0~0~0~0~0~354.000~0~0~0~0~0~0~0~0~0~18406891.0~2026/11/19 09:58:56~-18.800~-5.04~365.000~351.800~354.000~18406891.0~6587445573.800~0~12.93~~0~0~3.54~32187.9627~32187.9627~TENCENT~1.50~633.700~351.800~8.39~52.77~0~0~0~0~0~11.71~2.28~0.20~100~-40.37~-11.23~GP~19.38~10.24~-17.75~-7.43~-19.91~9092644829.00~9092644829.00~11.66~5.315~357.879~-30.95~HKD~1~30";';
-
-  const items = service.parseResponse(sampleTencent);
-  assert.strictEqual(items.length, 1);
-  const q = items[0]!;
-
-  assert.strictEqual(q.name, "腾讯控股");
-  assert.strictEqual(q.symbol, "00700");
-  assert.strictEqual(q.price, 354);
-  assert.strictEqual(q.turnover, 6587445573.8);
-  assert.strictEqual(q.peTtm, 12.93);
-  assert.strictEqual(q.pb, 2.28);
-  assert.strictEqual(q.amplitude, 3.54);
-  assert.strictEqual(q.totalMarketValue, 32187.9627 * 1e8);
-  assert.strictEqual(q.circulationMarketValue, 32187.9627 * 1e8);
-  assert.strictEqual(q.turnoverRate, 0.2);
-  assert.strictEqual(q.avgPrice, 357.879);
-  assert.strictEqual(q.currency, "HKD");
-
-  // 2. 字段不足守卫与缺失字段防伪装为 0
-  const sampleShort = 'v_r_hk00700="100~腾讯控股~00700~354.000~372.800~361.800~18406891.0~0~0~354.000~0~0~0~0~0~0~0~0~0~354.000~0~0~0~0~0~0~0~0~0~18406891.0~2026/11/19 09:58:56~-18.800~-5.04~365.000~351.800";';
-  const shortItems = service.parseResponse(sampleShort);
-  assert.strictEqual(shortItems.length, 1);
-  const shortQ = shortItems[0]!;
-  assert.strictEqual(shortQ.peTtm, undefined, "守卫外缺失字段必须为 undefined，禁止伪装为 0");
-  assert.strictEqual(shortQ.pb, undefined);
-  assert.strictEqual(shortQ.totalMarketValue, undefined);
-  assert.strictEqual(shortQ.circulationMarketValue, undefined);
-  assert.strictEqual(shortQ.turnoverRate, undefined);
-});
-
-void test("美股服务 (USStockService) 深度量价与估值指标解析（PE/PB/市值/换手/振幅/均价）", () => {
-  const service = new USStockService();
-
-  // 1. 实测腾讯黄金样本：苹果 AAPL
-  const sampleAAPL =
-    'v_usAAPL="200~苹果~AAPL.OQ~352.45~351.91~351.94~34209928~0~0~354.64~80~0~0~0~0~0~0~0~0~355.00~5640~0~0~0~0~0~0~0~0~~2026-11-18 16:00:01~0.54~0.15~356.42~351.47~USD~34209928~12083450236~0.24~39.25~~39.25~~1.41~51186.70429~51218.67546~Apple Inc.~8.98~360.83~242.57~-5560~45.69~0.30~51218.67546~30.10~-0.81~GP~142.26~34.61~0.92~2.54~13.82~14532182000~14523110878~0.88~39.25~1.07~353.21~~~~~";';
-
-  const items = service.parseResponse(sampleAAPL);
-  assert.strictEqual(items.length, 1);
-  const q = items[0]!;
-
-  assert.strictEqual(q.name, "苹果");
-  assert.strictEqual(q.symbol, "AAPL");
-  assert.strictEqual(q.price, 352.45);
-  assert.strictEqual(q.turnover, 12083450236);
-  assert.strictEqual(q.peTtm, 39.25);
-  assert.strictEqual(q.pb, 34.61);
-  assert.strictEqual(q.amplitude, 1.41);
-  assert.strictEqual(q.totalMarketValue, 51218.67546 * 1e8);
-  assert.strictEqual(q.circulationMarketValue, 51186.70429 * 1e8);
-  assert.strictEqual(q.turnoverRate, 0.24);
-  assert.strictEqual(q.avgPrice, 353.21);
-  assert.strictEqual(q.currency, "USD");
-
-  // 2. 字段不足守卫
-  const sampleShort = 'v_usAAPL="200~苹果~AAPL.OQ~352.45~351.91~351.94~34209928~0~0~354.64~80~0~0~0~0~0~0~0~0~355.00~5640~0~0~0~0~0~0~0~0~~2026-11-18 16:00:01~0.54~0.15~356.42~351.47";';
-  const shortItems = service.parseResponse(sampleShort);
-  assert.strictEqual(shortItems.length, 1);
-  const shortQ = shortItems[0]!;
-  assert.strictEqual(shortQ.peTtm, undefined);
-  assert.strictEqual(shortQ.pb, undefined);
-  assert.strictEqual(shortQ.totalMarketValue, undefined);
-});
-
-void test("Alpha 链上多周期涨跌幅 (DexScreener) 解析与 Tooltip 呈现契约", () => {
-  const itemAlpha: MarketItem = {
-    id: "0x73b84f7e3901f39fc29f3704a03126d317ab4444",
-    name: "DONKEY",
-    symbol: "DONKEY",
-    type: "ALPHA_TOKEN",
-    price: 0.00009045,
-    changePercent: -13.44,
-    chain: "BSC",
-    dex: "PancakeSwap",
-    liquidity: 500000,
-    turnover: 1200000,
-    currency: "USDT",
-    priceChangeMulti: {
-      m5: 0.85,
-      h1: -2.34,
-      h6: 5.67,
-      h24: -13.44,
-    },
-  };
-
-  // Alpha 专属节点测试
-  const node = new StockItem(
-    itemAlpha,
-    "Alpha",
-    itemAlpha.id,
-    false,
-    false,
-    undefined,
-    undefined,
-    "greenUpRedDown"
-  );
-
-  const tooltip = (node.tooltip as any)?.value || String(node.tooltip || "");
-  assert.ok(tooltip.includes("多周期涨跌"), "Alpha 卡片必须包含多周期涨跌行");
-  assert.ok(tooltip.includes("5m: **+0.85%**"), "必须展示 5m 涨跌幅");
-  assert.ok(tooltip.includes("1h: **-2.34%**"), "必须展示 1h 涨跌幅");
-  assert.ok(tooltip.includes("6h: **+5.67%**"), "必须展示 6h 涨跌幅");
-  assert.ok(tooltip.includes("$0.00009045"), "必须展示方案 A 展开格式价格");
-});
-
-void test("港股与美股卡片 Tooltip 深度指标（PE/PB/市值/换手率）渲染验证", () => {
-  // 1. 港股腾讯卡片
-  const itemHK: MarketItem = {
-    id: "hk00700",
-    name: "腾讯控股",
-    symbol: "00700",
-    type: "HK_STOCK",
-    price: 354,
-    changePercent: -5.04,
-    currency: "HKD",
-    peTtm: 12.93,
-    pb: 2.28,
-    amplitude: 3.54,
-    totalMarketValue: 32187.9627 * 1e8,
-    circulationMarketValue: 32187.9627 * 1e8,
-    turnoverRate: 0.20,
-    avgPrice: 357.879,
-  };
-  const nodeHK = new StockItem(itemHK, "港股", itemHK.id, false, false, undefined, undefined, "greenUpRedDown");
-  const tooltipHK = (nodeHK.tooltip as any)?.value || String(nodeHK.tooltip || "");
-  assert.ok(tooltipHK.includes("市盈 / 市净"), "港股卡片必须包含市盈/市净指标");
-  assert.ok(tooltipHK.includes("12.93 / 2.28"), "必须展示正确的 PE 与 PB");
-  assert.ok(tooltipHK.includes("流通 / 总市值"), "港股卡片必须包含流通与总市值");
-  assert.ok(tooltipHK.includes("换手 / 量比"), "港股卡片必须包含换手率指标");
-  assert.ok(tooltipHK.includes("0.20%"), "必须展示正确的换手率");
-
-  // 2. 美股苹果卡片
-  const itemUS: MarketItem = {
-    id: "usAAPL",
-    name: "苹果",
-    symbol: "AAPL",
-    type: "US_STOCK",
-    price: 352.45,
-    changePercent: 0.15,
-    currency: "USD",
-    peTtm: 39.25,
-    pb: 34.61,
-    amplitude: 1.41,
-    totalMarketValue: 51218.67546 * 1e8,
-    circulationMarketValue: 51186.70429 * 1e8,
-    turnoverRate: 0.24,
-    avgPrice: 353.21,
-  };
-  const nodeUS = new StockItem(itemUS, "美股", itemUS.id, false, false, undefined, undefined, "greenUpRedDown");
-  const tooltipUS = (nodeUS.tooltip as any)?.value || String(nodeUS.tooltip || "");
-  assert.ok(tooltipUS.includes("市盈 / 市净"), "美股卡片必须包含市盈/市净指标");
-  assert.ok(tooltipUS.includes("39.25 / 34.61"), "必须展示正确的 PE 与 PB");
-  assert.ok(tooltipUS.includes("流通 / 总市值"), "美股卡片必须包含流通与总市值");
-  assert.ok(tooltipUS.includes("0.24%"), "必须展示美股换手率");
-});
-
 void test("B-1 回归 - scheduler 源码契约：schedulePersistQuoteCache 不得连续双重调用", () => {
   const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
   const schedulerCode = fs.readFileSync(path.join(repoRoot, "src", "scheduler.ts"), "utf-8");
@@ -5958,878 +4772,12 @@ void test("B-1 回归 - scheduler 源码契约：schedulePersistQuoteCache 不�
   );
 });
 
-void test("Squarified Treemap 矩形树图算法 - 几何切分与非法权重守卫", async () => {
-  const { computeSquarifiedTreemap } = await import("../src/utils/treemap.ts");
-
-  // 1. 空输入保护
-  assert.deepStrictEqual(computeSquarifiedTreemap([], 600, 400), []);
-  assert.deepStrictEqual(computeSquarifiedTreemap([{ name: "A", value: 10, change: 1 }], 0, 400), []);
-  assert.deepStrictEqual(computeSquarifiedTreemap([{ name: "A", value: 10, change: 1 }], 600, -10), []);
-
-  // 2. 负值与 NaN 权重过滤
-  const dirtyItems = [
-    { name: "正常A", value: 100, change: 2 },
-    { name: "脏数据负数", value: -50, change: -1 },
-    { name: "脏数据零", value: 0, change: 0 },
-    { name: "脏数据NaN", value: NaN, change: 0 },
-    { name: "正常B", value: 300, change: -3 },
-  ];
-  const rects = computeSquarifiedTreemap(dirtyItems, 400, 200);
-  assert.strictEqual(rects.length, 2, "非法权重必须被安全过滤");
-  assert.strictEqual(rects[0]!.name, "正常B", "必须按权重降序排列");
-  assert.strictEqual(rects[1]!.name, "正常A");
-
-  // 3. 几何面积守卫：各子矩形面积之和应等于总面积 W * H
-  const totalArea = 400 * 200;
-  const computedArea = rects.reduce((sum, r) => sum + r.w * r.h, 0);
-  assert.ok(Math.abs(computedArea - totalArea) < 1, "子矩形总面积应等于画布面积");
-  for (const r of rects) {
-    assert.ok(r.w > 0 && r.h > 0, "矩形宽高必须严格为正");
-    assert.ok(r.x >= 0 && r.y >= 0, "坐标不能为负");
-    assert.ok(r.x + r.w <= 400.01 && r.y + r.h <= 200.01, "矩形不能超出画布边界");
-  }
-});
-
-void test("行情中心纯原生 SVG 渲染器 - 直方图与恐慌贪婪仪表盘契约", async () => {
-  const { renderDistributionSvg, renderFearGreedGaugeSvg, getFearGreedMeta } = await import("../src/utils/panoramaSvg.ts");
-
-  // 1. 恐慌贪婪分级区间与文本映射
-  assert.strictEqual(getFearGreedMeta(10).labelZh, "极度恐慌");
-  assert.strictEqual(getFearGreedMeta(10).labelEn, "Extreme Fear");
-  assert.strictEqual(getFearGreedMeta(35).labelZh, "恐慌");
-  assert.strictEqual(getFearGreedMeta(50).labelZh, "中立");
-  assert.strictEqual(getFearGreedMeta(68).labelZh, "贪婪");
-  assert.strictEqual(getFearGreedMeta(85).labelZh, "极度贪婪");
-
-  // 2. 恐慌贪婪半圆仪表盘 SVG 输出结构
-  const gaugeSvg = renderFearGreedGaugeSvg({ score: 18, classification: "Extreme Fear" }, 240, 150);
-  assert.ok(gaugeSvg.includes("<svg"), "必须输出合法的 SVG");
-  assert.ok(gaugeSvg.includes("18"), "必须包含当前分数");
-  assert.ok(gaugeSvg.includes("极度恐慌 (Extreme Fear)"), "必须包含中文与英文评级");
-  assert.ok(gaugeSvg.includes("gaugeGrad"), "必须包含渐变刻度弧");
-
-  // 3. A 股涨跌梯队直方图与比例条 SVG 输出结构
-  const distSvg = renderDistributionSvg({
-    upLimit: 27,
-    upHigh: 36,
-    upMid: 268,
-    upLow: 311,
-    flat: 59,
-    downLow: 694,
-    downMid: 3335,
-    downHigh: 432,
-    downLimit: 55,
-    upTotal: 642,
-    downTotal: 4516,
-    turnover: "1.06万亿",
-  });
-  assert.ok(distSvg.includes("<svg"), "直方图必须为合法 SVG");
-  assert.ok(distSvg.includes("上涨 642 只"), "必须正确渲染上涨总数");
-  assert.ok(distSvg.includes("4516 只 下跌"), "必须正确渲染下跌总数");
-  assert.ok(distSvg.includes("3335"), "必须正确渲染峰值区间数值");
-  assert.ok(distSvg.includes("涨停"), "必须包含涨停梯队标签");
-  assert.ok(distSvg.includes("跌停"), "必须包含跌停梯队标签");
-
-  // 4. 全景面板 HTML 渲染器使用相对百分比铺满容器，并同步 colorScheme 配色
-  const { getPanoramaHtml } = await import("../src/ui/panoramaHtml.ts");
-  const panoramaHtml = getPanoramaHtml({ nonce: "n1", cspSource: "vscode-resource:" });
-  assert.ok(panoramaHtml.includes("left:${leftPct}%; top:${topPct}%; width:${wPct}%; height:${hPct}%;"), "renderTreemap 必须使用百分比坐标铺满容器");
-  assert.ok(panoramaHtml.includes('id="ashareIndexGrid"'), "A股页签必须包含核心宽基指数网格");
-  assert.ok(panoramaHtml.includes('id="ashareRankGrid"'), "A股页签必须包含领涨行业榜");
-  assert.ok(panoramaHtml.includes('id="globalFxGrid"'), "全球页签必须包含主要外汇汇率网格");
-  assert.ok(panoramaHtml.includes('id="globalStatusGrid"'), "全球页签必须包含市场开闭市状态网格");
-  assert.ok(panoramaHtml.includes('id="hkRankGrid"'), "港股页签必须包含成交额活跃榜");
-  assert.ok(panoramaHtml.includes('id="usRankGrid"'), "美股页签必须包含市值榜");
-  assert.ok(panoramaHtml.includes('id="fundBenchmarkGrid"'), "基金页签必须包含核心 ETF 速览");
-  assert.ok(panoramaHtml.includes('id="fundRankGrid"'), "基金页签必须包含热门 ETF 成交额榜");
-  assert.ok(panoramaHtml.includes('data-color-scheme="redUpGreenDown"'), "默认应使用 redUpGreenDown 配色");
-
-  const panoramaGreenHtml = getPanoramaHtml({ nonce: "n2", cspSource: "vscode-resource:", colorScheme: "greenUpRedDown" });
-  assert.ok(panoramaGreenHtml.includes('data-color-scheme="greenUpRedDown"'), "传入 greenUpRedDown 时必须反映到 body 属性");
-  assert.ok(panoramaGreenHtml.includes("let currentColorScheme = 'greenUpRedDown';"), "传入 greenUpRedDown 时必须初始化脚本配色变量");
-
-  const distSvgGreen = renderDistributionSvg({
-    upLimit: 10, upHigh: 10, upMid: 10, upLow: 10, flat: 5,
-    downLow: 10, downMid: 10, downHigh: 10, downLimit: 10,
-    upTotal: 40, downTotal: 40,
-  }, 310, 160, "greenUpRedDown");
-  assert.ok(distSvgGreen.includes('fill="#2dd36f">上涨 40 只'), "greenUpRedDown 下上涨文案与柱色必须为绿色");
-  assert.ok(distSvgGreen.includes('fill="#eb445a">40 只 下跌'), "greenUpRedDown 下下跌文案与柱色必须为红色");
-});
-
-void test("行情中心 Phase 2 - 全球/港股/美股/ETF 数据聚合与契约保护", async () => {
-  const panorama = await import("../src/services/panoramaService.ts");
-
-  // 1. 验证导出契约存在
-  assert.strictEqual(typeof panorama.fetchGlobalPanorama, "function");
-  assert.strictEqual(typeof panorama.fetchHkPanorama, "function");
-  assert.strictEqual(typeof panorama.fetchUsPanorama, "function");
-  assert.strictEqual(typeof panorama.fetchFundPanorama, "function");
-
-  // 2. 模拟拉取或空回退防御（确保网络异常时不抛出未捕获异常）
-  const [globalData, hkData, usData, fundData] = await Promise.all([
-    panorama.fetchGlobalPanorama(),
-    panorama.fetchHkPanorama(),
-    panorama.fetchUsPanorama(),
-    panorama.fetchFundPanorama(),
-  ]);
-
-  assert.ok(Array.isArray(globalData.indices), "全球指数应为数组");
-  assert.ok(Array.isArray(globalData.commodities), "大宗商品应为数组");
-  assert.ok(Array.isArray(globalData.fxRates), "主要外汇汇率应为数组");
-  assert.ok(Array.isArray(globalData.marketStatuses), "全球市场状态应为数组");
-  assert.strictEqual(globalData.marketStatuses.length, 6, "全球市场状态应包含 6 个板块");
-  assert.ok(Array.isArray(hkData.indices), "港股指数应为数组");
-  assert.ok(Array.isArray(hkData.leaders), "港股龙头资产应为数组");
-  assert.ok(Array.isArray(usData.indices), "美股指数应为数组");
-  assert.ok(Array.isArray(usData.mag7), "美股七巨头应为数组");
-  assert.ok(Array.isArray(fundData.popularEtfs), "热门 ETF 应为数组");
-
-  // 3. 模拟国际股指（英/德/法/日/韩/台）与白银/美元指数解析契约
-  setCustomHttpExecutor(async (req) => {
-    if (req.url.includes("qt.gtimg.cn")) {
-      return {
-        status: 200,
-        statusText: "OK",
-        headers: {},
-        data: Buffer.from('v_s_usDJI="200~道琼斯~.DJI~49975.88~-42.82~-0.09~0~0~";', "utf8"),
-      };
-    }
-    const sinaBody = [
-      'var hq_str_b_UKX="英国富时100,10433.66,-33.41,-0.32";',
-      'var hq_str_b_DAX="德国DAX,24735.92,-281.89,-1.13";',
-      'var hq_str_b_CAC="法国CAC40,8000.43,-40.06,-0.50";',
-      'var hq_str_b_NKY="日经225,57011.40,-1633.23,-2.78";',
-      'var hq_str_b_KOSPI="韩国KOSPI,4697.51,-308.52,-6.16";',
-      'var hq_str_b_TWSE="台湾加权,25580.32,-443.53,-1.70";',
-      'var hq_str_hf_GC="3548.07,,,,,,,3591.10";',
-      'var hq_str_hf_SI="39.874,,,,,,,41.252";',
-      'var hq_str_hf_CL="83.54,,,,,,,82.05";',
-      'var hq_str_hf_OIL="86.12,,,,,,,85.00";',
-      'var hq_str_fx_susdcnh="01:45:00,6.67,,,6.67,,,6.668,6.67";',
-      'var hq_str_DINIW="01:45:08,103.6295,103.6295,103.8250,5314,103.8333,104.1019,103.5705,103.6295,美元指数,2026-11-26";',
-      'var hq_str_fx_seurusd="01:45:00,1.0523,,,1.0510,,,1.0520,1.0523";',
-      'var hq_str_fx_sgbpusd="01:45:00,1.2680,,,1.2650,,,1.2675,1.2680";',
-      'var hq_str_fx_susdjpy="01:45:00,150.25,,,150.80,,,150.20,150.25";',
-      'var hq_str_fx_saudusd="01:45:00,0.6512,,,0.6500,,,0.6510,0.6512";',
-      'var hq_str_fx_seurcnh="01:45:00,7.0180,,,7.0100,,,7.0170,7.0180";',
-      'var hq_str_fx_shkdcnh="01:45:00,0.8565,,,0.8560,,,0.8564,0.8565";',
-    ].join("\n");
-    return {
-      status: 200,
-      statusText: "OK",
-      headers: {},
-      data: Buffer.from(sinaBody, "utf8"),
-    };
-  });
-  try {
-    const mocked = await panorama.fetchGlobalPanorama();
-    assert.strictEqual(mocked.indices.length, 7, "应聚合腾讯与英/德/法/日/韩/台 6 大国际股指");
-    assert.ok(mocked.indices.some((i) => i.symbol === "UKX" && i.name === "英国富时100"));
-    assert.ok(mocked.indices.some((i) => i.symbol === "NKY" && i.name === "日经225"));
-    assert.ok(mocked.indices.some((i) => i.symbol === "KOSPI" && i.name === "韩国KOSPI"));
-    assert.ok(mocked.indices.some((i) => i.symbol === "TWSE" && i.name === "台湾加权"));
-    assert.strictEqual(mocked.commodities.length, 6, "应包含黄金、白银、WTI原油、布伦特原油、离岸人民币、美元指数 6 项");
-    assert.ok(mocked.commodities.some((c) => c.symbol === "SI" && c.price === 39.874));
-    assert.ok(mocked.commodities.some((c) => c.symbol === "OIL" && c.price === 86.12));
-    assert.ok(mocked.commodities.some((c) => c.symbol === "DXY" && c.price === 103.6295));
-    assert.strictEqual(mocked.fxRates.length, 6, "应包含 6 组主要外汇汇率");
-    assert.ok(mocked.fxRates.some((f) => f.symbol === "EURUSD" && f.price === 1.0523));
-    assert.ok(mocked.fxRates.some((f) => f.symbol === "USDJPY" && f.price === 150.25));
-    assert.strictEqual(mocked.marketStatuses.length, 6, "应包含 6 个全球市场开闭市状态");
-
-    // 4. 港股扩容指数（HSCCI/VHSI）与龙头标的解析契约
-    setCustomHttpExecutor(async () => ({
-      status: 200,
-      statusText: "OK",
-      headers: {},
-      data: Buffer.from(
-        [
-          'v_s_hkHSI="100~恒生指数~HSI~21966.01~-253.64~-1.14~0~0~~0";',
-          'v_s_hkHSCCI="100~红筹指数~HSCCI~3673.56~-31.18~-0.84~0~0~~0";',
-          'v_s_hkVHSI="100~恒指波幅指数~VHSI~24.13~0.61~2.59~0~0~~0";',
-          'v_s_hk09618="100~JD-SW~09618~100.30~3.25~3.35~17115264~1737944109~~2699";',
-          'v_s_hk01211="100~BYD~01211~57.95~-2.35~-3.90~34577312~2050253194~~5283";',
-        ].join("\n"),
-        "utf8"
-      ),
-    }));
-    const hkMocked = await panorama.fetchHkPanorama();
-    assert.strictEqual(hkMocked.indices.length, 3);
-    assert.ok(hkMocked.indices.some((i) => i.symbol === "HSCCI"));
-    assert.ok(hkMocked.indices.some((i) => i.symbol === "VHSI"));
-    assert.strictEqual(hkMocked.leaders.length, 2);
-    assert.ok(hkMocked.leaders.some((l) => l.id === "09618"));
-    assert.ok(hkMocked.leaders.some((l) => l.id === "01211"));
-    assert.strictEqual(hkMocked.topTurnover.length, 2);
-    assert.strictEqual(hkMocked.topTurnover[0]?.symbol, "01211");
-
-    // 5. 美股扩容指数（.NDX/.VIX）与核心权重龙头、基金 ETF 扩容解析契约
-    setCustomHttpExecutor(async () => ({
-      status: 200,
-      statusText: "OK",
-      headers: {},
-      data: Buffer.from(
-        [
-          'v_s_usNDX="200~NDX100~.NDX~25745.87~-468.30~-1.79~0~0~~";',
-          'v_s_usVIX="200~VIX~.VIX~21.67~0.00~0.00~0~0~~";',
-          'v_s_usAVGO="200~Broadcom~AVGO.OQ~290.30~-10.78~-3.58~16460963~4711462129~13857.85~";',
-        ].join("\n"),
-        "utf8"
-      ),
-    }));
-    const usMocked = await panorama.fetchUsPanorama();
-    assert.ok(usMocked.indices.some((i) => i.symbol === ".NDX"));
-    assert.ok(usMocked.indices.some((i) => i.symbol === ".VIX"));
-    assert.ok(usMocked.mag7.some((m) => m.id === "AVGO"));
-
-    setCustomHttpExecutor(async () => ({
-      status: 200,
-      statusText: "OK",
-      headers: {},
-      data: Buffer.from(
-        [
-          'v_s_sh510500="1~ZZ500ETF~510500~5.922~-0.204~-3.33~15825124~951088~~809.52~ETF~";',
-          'v_s_sh513050="1~KWEBETF~513050~0.846~-0.003~-0.35~30483469~262377~~331.09~ETF~";',
-        ].join("\n"),
-        "utf8"
-      ),
-    }));
-    const fundMocked = await panorama.fetchFundPanorama();
-    assert.ok(fundMocked.popularEtfs.some((e) => e.id === "510500"));
-    assert.ok(fundMocked.popularEtfs.some((e) => e.id === "513050"));
-  } finally {
-    setCustomHttpExecutor(undefined);
-  }
-});
-
-void test("行情中心脱敏与老板键联动契约测试", async () => {
-  const { MarketPanoramaWebviewPanel } = await import("../src/ui/panoramaWebview.ts");
-  // 静态 closeIfVisible 方法安全存在且空调用不抛异常
-  assert.strictEqual(typeof MarketPanoramaWebviewPanel.closeIfVisible, "function");
-  assert.doesNotThrow(() => {
-    MarketPanoramaWebviewPanel.closeIfVisible();
-  });
-
-  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-  const statusBarCode = fs.readFileSync(path.join(repoRoot, "src", "ui", "statusBar.ts"), "utf-8");
-
-  assert.ok(
-    statusBarCode.includes("MarketPanoramaWebviewPanel.closeIfVisible()"),
-    "statusBar.toggleBossKey 必须在激活专注模式时联动关闭行情中心面板"
-  );
-});
-
-void test("行情中心加密货币 24h 领涨/领跌榜契约测试", async () => {
-  const panorama = await import("../src/services/panoramaService.ts");
-  const cryptoData = await panorama.fetchCryptoPanorama();
-
-  assert.ok(Array.isArray(cryptoData.topGainers), "topGainers 必须为数组");
-  assert.ok(Array.isArray(cryptoData.topLosers), "topLosers 必须为数组");
-  assert.ok(Array.isArray(cryptoData.topVolume), "topVolume 必须为数组");
-  assert.ok(cryptoData.topGainers.length <= 5, "领涨榜最多展示前 5 名");
-  assert.ok(cryptoData.topLosers.length <= 5, "领跌榜最多展示前 5 名");
-  assert.ok(cryptoData.topVolume.length <= 8, "成交额榜最多展示前 8 名");
-
-  for (const item of cryptoData.topGainers) {
-    assert.strictEqual(typeof item.name, "string");
-    assert.strictEqual(typeof item.price, "number");
-    assert.strictEqual(typeof item.change, "number");
-    assert.strictEqual(typeof item.volume, "number");
-  }
-});
-
-void test("AlertManager 异动提醒 - 封板、炸板与滑动窗口短时急拉/跳水契约测试", async () => {
-  const { AlertManager } = await import("../src/services/alertManager.ts");
-  const am = new AlertManager();
-
-  const mockConfig = {
-    alerts: {
-      "sh600519": { symbol: "sh600519", enabled: true, above: 2000 },
-      "sz000001": { symbol: "sz000001", enabled: true, rapidMove: 2.5 },
-    },
-    alertNotificationMode: "notification" as const,
-    alertCooldownMinutes: 15,
-  };
-
-  // 1. 测试 A 股封板异动提醒 (limitUp)
-  const quoteLimitUp = {
-    id: "sh600519",
-    name: "贵州茅台",
-    symbol: "sh600519",
-    type: "A_SHARE" as const,
-    price: 1980.0,
-    limitUp: 1980.0,
-    changePercent: 10.0,
-  };
-
-  const events1 = am.checkQuotes([quoteLimitUp], mockConfig);
-  const limitUpEvt = events1.find((e) => e.type === "limitUp");
-  assert.ok(limitUpEvt, "首次达到涨停价必须触发 limitUp 封板提醒");
-  assert.strictEqual(limitUpEvt.symbolKey, "sh600519");
-
-  // 2. 再次同一价格刷新处于封板态，受冷却期保护不应重复触发
-  const events2 = am.checkQuotes([quoteLimitUp], mockConfig);
-  assert.strictEqual(events2.filter((e) => e.type === "limitUp").length, 0, "冷却期内不得重复触发封板提醒");
-
-  // 3. 测试 A 股炸板（涨停打开）提醒 (limitUpBroken)
-  const quoteLimitBroken = {
-    ...quoteLimitUp,
-    price: 1975.0, // 回落低于涨停价
-  };
-  const events3 = am.checkQuotes([quoteLimitBroken], mockConfig);
-  const brokenEvt = events3.find((e) => e.type === "limitUpBroken");
-  assert.ok(brokenEvt, "涨停打开回落时必须触发 limitUpBroken 炸板提醒");
-
-  // 4. 测试 DEX 链上代币 5m 突变异动
-  const quoteDex = {
-    id: "0x123",
-    name: "DEX_MEME",
-    symbol: "0x123",
-    type: "BSC_TOKEN" as const,
-    price: 1.5,
-    changePercent: 35.0,
-    priceChangeMulti: {
-      m5: 12.5, // 5 分钟暴涨 12.5%
-    },
-  };
-  const mockConfigDex = {
-    alerts: {
-      "0x123": { symbol: "0x123", enabled: true },
-    },
-    alertNotificationMode: "notification" as const,
-    alertCooldownMinutes: 15,
-  };
-  const eventsDex = am.checkQuotes([quoteDex], mockConfigDex);
-  const dexRapid = eventsDex.find((e) => e.type === "rapidMove");
-  assert.ok(dexRapid, "链上 5m 突变超过 10% 必须触发 rapidMove 异动提醒");
-  assert.strictEqual(dexRapid.currentValue, 12.5);
-});
-
-void test("P1/P2 回归 - sanitizeAlerts 与 applyAlertRuleDelta 支持 rapidMove 字段并过滤非法值", () => {
-  const dirty = {
-    validBoth: { symbol: "sh600519", above: 2000, rapidMove: 5.5, enabled: true },
-    validRapidOnly: { symbol: "sz000001", rapidMove: 4.0, enabled: true },
-    invalidRapidNegative: { symbol: "hk00700", rapidMove: -3.0 },
-    invalidRapidZero: { symbol: "usAAPL", rapidMove: 0 },
-    invalidRapidInfinity: { symbol: "btcusdt", rapidMove: Number.POSITIVE_INFINITY },
-  };
-  const sanitized = sanitizeAlerts(dirty);
-  assert.ok(sanitized["validBoth"], "包含 above 与 rapidMove 的规则必须保留");
-  assert.strictEqual(sanitized["validBoth"]?.above, 2000);
-  assert.strictEqual(sanitized["validBoth"]?.rapidMove, 5.5);
-
-  assert.ok(sanitized["validRapidOnly"], "仅设置 rapidMove 异动阈值的规则必须被正确保留");
-  assert.strictEqual(sanitized["validRapidOnly"]?.rapidMove, 4.0);
-
-  assert.strictEqual(sanitized["invalidRapidNegative"], undefined, "负数 rapidMove 必须剔除");
-  assert.strictEqual(sanitized["invalidRapidZero"], undefined, "0 阈值 rapidMove 必须剔除");
-  assert.strictEqual(sanitized["invalidRapidInfinity"], undefined, "Infinity 阈值 rapidMove 必须剔除");
-
-  // 增量合并契约
-  const merged = applyAlertRuleDelta(
-    sanitized,
-    "sz000001",
-    { symbol: "sz000001", rapidMove: 6.8, enabled: true }
-  );
-  assert.ok(merged);
-  assert.strictEqual(merged!["sz000001"]?.rapidMove, 6.8, "增量回写必须更新 rapidMove 阈值");
-});
-
-void test("P2 回归 - SettingsHtml 预警矩阵包含短时异动列与 alert-rapid 输入框", () => {
-  const html = getSettingsWebviewHtml("nonce123", "1.3.9", "vscode-resource:", {
-    alerts: {
-      "sh600519": { symbol: "sh600519", rapidMove: 4.5, enabled: true },
-    },
-    watchlist: {
-      "A股": [{ symbol: "sh600519", name: "贵州茅台" }],
-    },
-  } as any);
-
-  assert.ok(html.includes("短时异动 |%|"), "表头必须包含短时异动列");
-  assert.ok(html.includes("alert-rapid"), "必须渲染 alert-rapid 输入控件");
-  assert.ok(html.includes("默认3.0%"), "必须具有默认3.0%占位符");
-  assert.ok(html.includes("colspan=\"8\""), "必须使用 8 列跨列");
-});
-
-void test("SafeTrade - symbol 标准化、解析与失效抑制契约", () => {
-  const service = new SafeTradeService();
-
-  // 1. 标准化测试
-  assert.strictEqual(service.normalizeSymbol("safetrade:prlusdt"), "prlusdt");
-  assert.strictEqual(service.normalizeSymbol("safetrade:PRL-USDT"), "prlusdt");
-  assert.strictEqual(service.normalizeSymbol("  safetrade:pearl_usdt  "), "pearlusdt");
-  assert.strictEqual(service.formatDisplayName("prlusdt"), "PRL/USDT");
-  assert.strictEqual(service.formatDisplayName("pearlbtc"), "PEARL/BTC");
-
-  // 2. Ticker 报文解析
-  const mockResp = {
-    at: 1711234567,
-    ticker: {
-      buy: "0.0012",
-      sell: "0.0013",
-      low: "0.0010",
-      high: "0.0015",
-      last: "0.00125",
-      vol: "123456.78",
-      price_change_percent: "+5.50%",
-    },
-  };
-  const parsed = service.parseTicker("safetrade:prlusdt", "prlusdt", mockResp);
-  assert.ok(parsed, "必须成功解析行情对象");
-  assert.strictEqual(parsed.symbol, "safetrade:prlusdt");
-  assert.strictEqual(parsed.id, "safetrade:prlusdt");
-  assert.strictEqual(parsed.name, "PRL/USDT");
-  assert.strictEqual(parsed.type, "CRYPTO");
-  assert.strictEqual(parsed.price, 0.00125);
-  assert.strictEqual(parsed.changePercent, 5.5);
-  assert.strictEqual(parsed.high, 0.0015);
-  assert.strictEqual(parsed.low, 0.0010);
-  assert.strictEqual(parsed.volume, 123456.78);
-  assert.strictEqual(parsed.currency, "USDT");
-  assert.strictEqual(parsed.dataSource, "SafeTrade");
-  assert.strictEqual(parsed.updateTime, 1711234567000);
-  assert.ok(parsed.change !== undefined && parsed.change > 0, "涨跌额必须正确反推");
-
-  // 3. BTC 计价对
-  const btcItem = service.parseTicker("safetrade:prlbtc", "prlbtc", {
-    at: 1711234567,
-    ticker: { last: "0.0000001", price_change_percent: "-2.0%" },
-  });
-  assert.ok(btcItem);
-  assert.strictEqual(btcItem.currency, "BTC");
-  assert.strictEqual(btcItem.name, "PRL/BTC");
-
-  // 3.5 扁平结构兼容（SafeTrade /api/v2/trade/public/tickers/:market 实际报文）
-  const flatItem = service.parseTicker("safetrade:prlusdt", "prlusdt", {
-    id: "prlusdt",
-    name: "PRL/USDT",
-    high: "2.04",
-    last: "1.99",
-    low: "1.79",
-    open: "1.81",
-    price_change_percent: "+9.94%",
-    volume: "5098701.24656797",
-    amount: "2667112.13290001",
-  });
-  assert.ok(flatItem, "必须兼容无 ticker 包裹层的扁平报文");
-  assert.strictEqual(flatItem.name, "PRL/USDT");
-  assert.strictEqual(flatItem.price, 1.99);
-  assert.strictEqual(flatItem.open, 1.81);
-  assert.strictEqual(flatItem.high, 2.04);
-  assert.strictEqual(flatItem.low, 1.79);
-  assert.strictEqual(flatItem.changePercent, 9.94);
-  assert.strictEqual(flatItem.volume, 5098701.24656797);
-  assert.strictEqual(flatItem.turnover, 2667112.13290001);
-  assert.strictEqual(flatItem.dataSource, "SafeTrade");
-
-  // 4. 失效修剪与缓存清理
-  service.pruneInactiveSymbols(["safetrade:prlusdt"]);
-  service.clearInvalidCache();
-});
-
-void test("SafeTrade - inputValidator 与 symbolHelper 路由及契约", () => {
-  // 1. inputValidator
-  const input1 = validateAndParseInput("safetrade:prlusdt");
-  assert.ok(!input1.error);
-  assert.strictEqual(input1.parsed?.symbol, "safetrade:prlusdt");
-  assert.strictEqual(input1.parsed?.type, "CRYPTO");
-
-  const input2 = validateAndParseInput("safetrade:PRL-USDT");
-  assert.strictEqual(input2.parsed?.symbol, "safetrade:prlusdt");
-
-  const inputUrl = validateAndParseInput("https://safetrade.com/exchange/PRL-USDT");
-  assert.strictEqual(inputUrl.parsed?.symbol, "safetrade:prlusdt");
-  assert.strictEqual(inputUrl.parsed?.type, "CRYPTO");
-
-  // 2. symbolHelper
-  assert.strictEqual(resolveItemAssetType({ symbol: "safetrade:prlusdt" }), "CRYPTO");
-  assert.strictEqual(normalizeSymbolKey("safetrade:PRL-USDT"), "safetrade:prlusdt");
-  assert.strictEqual(isSameSymbol("safetrade:prlusdt", "safetrade:PRL-USDT"), true);
-  assert.strictEqual(isSameSymbol("safetrade:prlusdt", "BTCUSDT"), false);
-});
-
-void test("migrateLegacyBinanceGroup - 老用户 Binance 分组平滑迁移至加密货币契约", async () => {
-  assert.strictEqual(SECTION_DEFAULT_GROUP_NAMES.binance, "加密货币", "默认板块分组名必须为 加密货币");
-  const vscode = await import("vscode");
-  const cfg = vscode.workspace.getConfiguration("marketlens");
-  const origWatchlist = cfg.get("watchlist");
-
-  const storage = new Map<string, any>();
-  const mockContext: any = {
-    globalState: {
-      get: (k: string) => storage.get(k),
-      update: async (k: string, v: any) => { storage.set(k, v); },
-    },
-  };
-
-  try {
-    // 1. 老用户含有 Binance 分组 -> 自动重命名为 加密货币
-    await cfg.update("watchlist", {
-      "A股": [{ symbol: "sh600519", name: "茅台" }],
-      "Binance": [
-        { symbol: "BTCUSDT", name: "BTC" },
-        { symbol: "safetrade:prlusdt", name: "PRL" },
-      ],
-      "Alpha": [{ symbol: "0x123", name: "Token" }],
-    }, vscode.ConfigurationTarget.Global);
-
-    const migrated = await migrateLegacyBinanceGroup(mockContext);
-    assert.strictEqual(migrated, true, "存在 Binance 且不存在 加密货币 时必须执行迁移");
-    assert.strictEqual(storage.get(MIGRATION_BINANCE_GROUP_KEY), true, "迁移后必须锁定 globalState 标记");
-
-    const updated = cfg.get("watchlist") as any;
-    assert.ok(updated["加密货币"], "必须生成 加密货币 分组");
-    assert.strictEqual(updated["Binance"], undefined, "旧的 Binance 分组必须被安全替换");
-    assert.strictEqual(updated["加密货币"].length, 2);
-    assert.strictEqual(updated["加密货币"][0].symbol, "BTCUSDT");
-    assert.strictEqual(updated["加密货币"][1].symbol, "safetrade:prlusdt");
-    assert.strictEqual(updated["A股"].length, 1);
-    assert.strictEqual(updated["Alpha"].length, 1);
-
-    // 2. 幂等性：后续再次激活绝不重复执行
-    const secondRun = await migrateLegacyBinanceGroup(mockContext);
-    assert.strictEqual(secondRun, false, "标记存在时必须直接短路跳过");
-
-    // 3. 用户未来主动改回 Binance 或自定义名称，迁移标记已锁死，绝不覆盖用户自主选择
-    await cfg.update("watchlist", {
-      "Binance": [{ symbol: "BTCUSDT" }],
-    }, vscode.ConfigurationTarget.Global);
-    const thirdRun = await migrateLegacyBinanceGroup(mockContext);
-    assert.strictEqual(thirdRun, false);
-    const thirdCheck = cfg.get("watchlist") as any;
-    assert.ok(thirdCheck["Binance"], "未来用户自主改回 Binance 绝不受干预");
-
-    // 4. 回归测试：即使 VS Code cfg.get("watchlist") 深度合并了 package.json 默认的 "加密货币"，
-    //    只要 inspect().globalValue 中只有 "Binance"，仍必须执行迁移（v2 key）
-    const origGetConfig = vscode.workspace.getConfiguration;
-    const fakeGlobal: Record<string, any> = {
-      "Binance": [{ symbol: "BTCUSDT", name: "BTC" }],
-      "美股": [{ symbol: "usAAPL", name: "苹果" }],
-    };
-    let updatedPayload: Record<string, any> | undefined;
-    (vscode.workspace as any).getConfiguration = () => ({
-      get: (k: string) => (k === "watchlist" ? { ...fakeGlobal, "加密货币": [{ symbol: "ETHUSDT" }] } : undefined),
-      inspect: (k: string) => (k === "watchlist" ? { key: "marketlens.watchlist", globalValue: fakeGlobal } : undefined),
-      update: async (_k: string, val: any) => { updatedPayload = val; },
-    });
-    try {
-      const freshStorage = new Map<string, any>();
-      const freshContext: any = {
-        globalState: {
-          get: (k: string) => freshStorage.get(k),
-          update: async (k: string, v: any) => { freshStorage.set(k, v); },
-        },
-      };
-      const mergedMigrated = await migrateLegacyBinanceGroup(freshContext);
-      assert.strictEqual(mergedMigrated, true, "cfg.get 合并默认值时仍必须以 inspect().globalValue 为准完成迁移");
-      assert.ok(updatedPayload && updatedPayload["加密货币"], "迁移写入必须包含 加密货币");
-      assert.strictEqual(updatedPayload?.["Binance"], undefined, "迁移写入必须移除旧 Binance 键");
-    } finally {
-      (vscode.workspace as any).getConfiguration = origGetConfig;
-    }
-  } finally {
-    await cfg.update("watchlist", origWatchlist, vscode.ConfigurationTarget.Global);
-  }
-});
-
-void test("migrateLegacyColorScheme - 老用户未显式配置时保留绿涨红跌，新用户默认红涨绿跌", async () => {
-  const vscode = await import("vscode");
-  const origGetConfig = vscode.workspace.getConfiguration;
-
-  const makeMockContext = (initialState: Record<string, any> = {}) => {
-    const storage = new Map<string, any>(Object.entries(initialState));
-    return {
-      storage,
-      context: {
-        globalState: {
-          get: (k: string) => storage.get(k),
-          update: async (k: string, v: any) => { storage.set(k, v); },
-        },
-      } as any,
-    };
-  };
-
-  try {
-    // 1. 全新安装用户：无任何历史状态且未配置 colorScheme -> 不写盘，使用新默认 redUpGreenDown
-    let writtenColorScheme: string | undefined;
-    (vscode.workspace as any).getConfiguration = () => ({
-      inspect: () => ({ key: "marketlens.colorScheme", globalValue: undefined }),
-      update: async (k: string, v: any) => { if (k === "colorScheme") writtenColorScheme = v; },
-    });
-    const fresh = makeMockContext();
-    const freshMigrated = await migrateLegacyColorScheme(fresh.context);
-    assert.strictEqual(freshMigrated, false, "全新安装用户不应写入 greenUpRedDown");
-    assert.strictEqual(writtenColorScheme, undefined);
-    assert.strictEqual(fresh.storage.get(MIGRATION_COLOR_SCHEME_KEY), true, "迁移完成后必须写入一次性标记");
-
-    // 2. 老用户（有历史行情缓存）且从未显式设置 colorScheme -> 自动写入 greenUpRedDown 保留原习惯
-    writtenColorScheme = undefined;
-    const legacy = makeMockContext({ "marketlens.quoteCache.v1": { sh600519: {} } });
-    const legacyMigrated = await migrateLegacyColorScheme(legacy.context);
-    assert.strictEqual(legacyMigrated, true, "老用户未显式配置 colorScheme 时必须保留绿涨红跌");
-    assert.strictEqual(writtenColorScheme, "greenUpRedDown");
-    assert.strictEqual(legacy.storage.get(MIGRATION_COLOR_SCHEME_KEY), true);
-
-    // 3. 幂等性：已有迁移标记时再次调用直接跳过
-    writtenColorScheme = undefined;
-    const secondRun = await migrateLegacyColorScheme(legacy.context);
-    assert.strictEqual(secondRun, false);
-    assert.strictEqual(writtenColorScheme, undefined);
-
-    // 4. 老用户已显式配置 colorScheme（如 redUpGreenDown）-> 绝不覆盖
-    writtenColorScheme = undefined;
-    (vscode.workspace as any).getConfiguration = () => ({
-      inspect: (k: string) => (k === "colorScheme" ? { key: "marketlens.colorScheme", globalValue: "redUpGreenDown" } : undefined),
-      update: async (k: string, v: any) => { if (k === "colorScheme") writtenColorScheme = v; },
-    });
-    const explicitLegacy = makeMockContext({ "marketlens.quoteCache.v1": { sh600519: {} } });
-    const explicitMigrated = await migrateLegacyColorScheme(explicitLegacy.context);
-    assert.strictEqual(explicitMigrated, false, "已显式配置 colorScheme 的老用户绝不覆盖");
-    assert.strictEqual(writtenColorScheme, undefined);
-  } finally {
-    (vscode.workspace as any).getConfiguration = origGetConfig;
-  }
-});
-
-void test("ipoService - 北交所新股 MARKET 为 null 时根据代码前缀自动补齐「北交所」", async () => {
-  setCustomHttpExecutor(async () => ({
-    status: 200,
-    statusText: "OK",
-    headers: {},
-    data: {
-      result: {
-        data: [
-          {
-            SECURITY_CODE: "920319",
-            SECURITY_NAME: "天广实",
-            APPLY_CODE: "920319",
-            ISSUE_PRICE: 55.65,
-            APPLY_DATE: "2026-11-25 00:00:00",
-            ONLINE_APPLY_UPPER: 65800,
-            MARKET: null,
-          },
-          {
-            SECURITY_CODE: "688845",
-            SECURITY_NAME: "傲拓科技",
-            APPLY_CODE: "787845",
-            ISSUE_PRICE: 18.18,
-            APPLY_DATE: "2026-11-25 00:00:00",
-            ONLINE_APPLY_UPPER: 9000,
-            MARKET: "上交所科创板",
-          },
-        ],
-      },
-    },
-  }));
-  try {
-    const items = await fetchAShareIpos("2026-11-25", { mode: "direct" });
-    assert.strictEqual(items.length, 2);
-    assert.strictEqual(items[0].code, "920319");
-    assert.strictEqual(items[0].detail, "北交所");
-    assert.strictEqual(items[1].detail, "上交所科创板");
-  } finally {
-    setCustomHttpExecutor(undefined);
-  }
-});
-
-void test("SafeTradeService.parseTicker - 缺失或非正最新价时返回 null，防止构造 price=0 脏行情", () => {
-  const svc = new SafeTradeService();
-  assert.strictEqual(svc.parseTicker("safetrade:prlusdt", "prlusdt", { ticker: {} }), null);
-  assert.strictEqual(svc.parseTicker("safetrade:prlusdt", "prlusdt", { ticker: { last: "0" } }), null);
-  assert.strictEqual(svc.parseTicker("safetrade:prlusdt", "prlusdt", { ticker: { last: "NaN" } }), null);
-  const valid = svc.parseTicker("safetrade:prlusdt", "prlusdt", {
-    at: 1700000000,
-    ticker: { last: "0.015", high: "0.02", low: "0.01", vol: "1000", price_change_percent: "5.0%" },
-  });
-  assert.ok(valid);
-  assert.strictEqual(valid.price, 0.015);
-  assert.strictEqual(valid.changePercent, 5);
-});
-
-void test("SafeTradeService - 抑制 TTL 过期后必须清零连续失败计数，单次抖动不得立即再抑制", async () => {
-  const svc = new SafeTradeService();
-  let calls = 0;
-  setCustomHttpExecutor(async () => {
-    calls++;
-    throw new Error("ETIMEDOUT");
-  });
-  try {
-    // 连续 3 次非 400/404 失败触发临时抑制
-    await svc.fetchSingleQuote("safetrade:prlusdt", { mode: "direct" });
-    await svc.fetchSingleQuote("safetrade:prlusdt", { mode: "direct" });
-    await svc.fetchSingleQuote("safetrade:prlusdt", { mode: "direct" });
-    assert.strictEqual(svc.isSymbolSuppressed("safetrade:prlusdt"), true);
-    assert.strictEqual(calls, 3);
-
-    // 模拟 10 分钟 TTL 过期
-    const internals = svc as unknown as { invalidSymbols: Map<string, number> };
-    internals.invalidSymbols.set("prlusdt", Date.now() - 1);
-    assert.strictEqual(svc.isSymbolSuppressed("safetrade:prlusdt"), false);
-
-    // TTL 过期后第 1 次失败不得立即再次抑制
-    await svc.fetchSingleQuote("safetrade:prlusdt", { mode: "direct" });
-    assert.strictEqual(calls, 4);
-    assert.strictEqual(
-      svc.isSymbolSuppressed("safetrade:prlusdt"),
-      false,
-      "TTL 过期后单次失败不得立即再抑制，必须重新累计满 3 次"
-    );
-  } finally {
-    setCustomHttpExecutor(undefined);
-  }
-});
-
 void test("SafeTrade 标准化键前后端一致（含冒号后空白与分隔符）", () => {
   const getSymbolKey = new Function(`${NORMALIZE_SYMBOL_KEY_CLIENT_SCRIPT}; return getSymbolKey;`)() as (s: string) => string;
   for (const raw of ["safetrade:prlusdt", "SafeTrade:PRL-USDT", "safetrade: prl_usdt"]) {
     assert.strictEqual(normalizeSymbolKey(raw), "safetrade:prlusdt");
     assert.strictEqual(getSymbolKey(raw), "safetrade:prlusdt");
   }
-});
-
-void test("network - 响应体超过 maxResponseBytes 时立即中断并拒绝，防止内存溢出", async () => {
-  const server = http.createServer((_req, res) => {
-    res.writeHead(200, { "Content-Type": "text/plain" });
-    res.end("x".repeat(2048));
-  });
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
-  const addr = server.address();
-  const port = typeof addr === "object" && addr ? addr.port : 0;
-
-  try {
-    await assert.rejects(
-      () => smartNetworkGet(`http://127.0.0.1:${port}/big`, { mode: "direct" }, { maxResponseBytes: 512 }),
-      /Response body exceeded maximum allowed size/
-    );
-  } finally {
-    await new Promise<void>((resolve) => server.close(() => resolve()));
-  }
-});
-
-void test("network - 3xx 重定向至非 http/https 协议时必须拒绝", async () => {
-  const server = http.createServer((_req, res) => {
-    res.writeHead(302, { Location: "file:///etc/passwd" });
-    res.end();
-  });
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
-  const addr = server.address();
-  const port = typeof addr === "object" && addr ? addr.port : 0;
-
-  try {
-    await assert.rejects(
-      () => smartNetworkGet(`http://127.0.0.1:${port}/redir`, { mode: "direct" }),
-      /Unsupported redirect protocol/
-    );
-  } finally {
-    await new Promise<void>((resolve) => server.close(() => resolve()));
-  }
-});
-
-void test("TencentBaseService - fetchQuotesWithResult 单次重试恢复与连续失败上报", async () => {
-  const svc = new AShareService();
-  let calls = 0;
-  try {
-    // 1. 首次失败、重试成功 -> hadError=false 且正常返回报价
-    const sampleLine =
-      'v_sh600519="1~贵州茅台~600519~1800.00~1780.00~1785.00~10000~5000~5000~1800.00~1~1800.00~1~1800.00~1~1800.00~1~1800.00~1~1801.00~1~1801.00~1~1801.00~1~1801.00~1~1801.00~1~~20261126150000~20.00~1.12~1810.00~1775.00~";';
-    setCustomHttpExecutor(async () => {
-      calls++;
-      if (calls === 1) {
-        throw new Error("ECONNRESET");
-      }
-      return {
-        status: 200,
-        statusText: "OK",
-        headers: {},
-        data: Buffer.from(sampleLine, "utf-8"),
-      };
-    });
-    const okRes = await svc.fetchQuotesWithResult(["sh600519"], { mode: "direct" });
-    assert.strictEqual(calls, 2, "首次失败后必须自动重试一次");
-    assert.strictEqual(okRes.hadError, false, "重试成功后 hadError 必须为 false");
-    assert.strictEqual(okRes.quotes.length, 1);
-    assert.strictEqual(okRes.quotes[0]?.price, 1800);
-
-    // 2. 两次均失败 -> hadError=true 且 quotes 为空
-    calls = 0;
-    setCustomHttpExecutor(async () => {
-      calls++;
-      throw new Error("ETIMEDOUT");
-    });
-    const failRes = await svc.fetchQuotesWithResult(["sh600519"], { mode: "direct" });
-    assert.strictEqual(calls, 2, "失败时最多尝试 2 次（首试 + 1 次重试）");
-    assert.strictEqual(failRes.hadError, true, "重试仍失败时 hadError 必须为 true");
-    assert.strictEqual(failRes.quotes.length, 0);
-  } finally {
-    setCustomHttpExecutor(undefined);
-  }
-});
-
-void test("AlertManager - 开箱异动监控、DEX自定义<5%阈值生效及今日预警记录持久化", () => {
-  const storage = new Map<string, any>();
-  const mockState: any = {
-    get: (k: string) => storage.get(k),
-    update: async (k: string, v: any) => { storage.set(k, v); },
-  };
-  const mgr = new AlertManager(undefined, mockState);
-
-  // 1. 零规则开箱即盯：A 股涨停在 alerts 为空且 autoVolatilityAlert=true 时自动触发
-  const aShareLimitUp: any = {
-    id: "sh600519",
-    symbol: "sh600519",
-    name: "贵州茅台",
-    type: "A_SHARE",
-    price: 1980,
-    changePercent: 10.0,
-    limitUp: 1980,
-  };
-  const autoEvents = mgr.checkQuotes([aShareLimitUp], {
-    alerts: {},
-    autoVolatilityAlert: true,
-    alertNotificationMode: "statusBarOnly",
-  });
-  assert.strictEqual(autoEvents.length, 1);
-  assert.strictEqual(autoEvents[0]?.type, "limitUp");
-
-  // 2. autoVolatilityAlert=false 且无规则时不触发
-  const disabledAuto = mgr.checkQuotes(
-    [{ ...aShareLimitUp, id: "sz000001", symbol: "sz000001", name: "平安银行" }],
-    { alerts: {}, autoVolatilityAlert: false, alertNotificationMode: "statusBarOnly" }
-  );
-  assert.strictEqual(disabledAuto.length, 0);
-
-  // 3. DEX 5m 默认阈值为 10%，且显式配置 <5%（如 2%）真实生效不被吞噬
-  const dexDefaultLow: any = {
-    id: "0xabc",
-    symbol: "0xabc",
-    name: "TestDex",
-    type: "ALPHA_TOKEN",
-    price: 1.0,
-    changePercent: 6.0,
-    priceChangeMulti: { m5: 6.0 },
-  };
-  assert.strictEqual(
-    mgr.checkQuotes([dexDefaultLow], { alerts: {}, autoVolatilityAlert: true, alertNotificationMode: "statusBarOnly" }).length,
-    0,
-    "DEX 默认 5m 阈值为 10%，6% 不应触发"
-  );
-
-  const dexCustomEvents = mgr.checkQuotes([dexDefaultLow], {
-    alerts: { "0xabc": { symbol: "0xabc", rapidMove: 2.0, enabled: true } },
-    alertNotificationMode: "statusBarOnly",
-  });
-  assert.strictEqual(dexCustomEvents.length, 1, "DEX 显式设置 rapidMove=2.0 时，6% 必须真实触发");
-  assert.strictEqual(dexCustomEvents[0]?.thresholdValue, 2.0);
-
-  // 4. 今日预警记录按时间倒序返回并可从 globalState 恢复
-  const history = mgr.getTodayAlertHistory();
-  assert.strictEqual(history.length, 2);
-  assert.strictEqual(history[0]?.symbol, "0xabc");
-  assert.strictEqual(history[1]?.symbol, "sh600519");
-
-  const restoredMgr = new AlertManager(undefined, mockState);
-  assert.strictEqual(restoredMgr.getTodayAlertHistory().length, 2, "新实例应从 globalState 恢复今日预警记录");
 });
 
 void test("数据准确性与风控 - 美股半日市、日历到期状态、港美股延迟标注、ETF IOPV 与 DEX 低流动性警示", async () => {
@@ -6842,6 +4790,13 @@ void test("数据准确性与风控 - 美股半日市、日历到期状态、港
   assert.strictEqual(isUSMarketOpen(new Date("2026-11-27T19:00:00Z")), false, "美股半日市 14:00 ET 应已收盘");
   assert.strictEqual(isUSMarketOpen(new Date("2027-11-26T17:00:00Z")), true, "2027 感恩节次日 12:00 ET 应开盘");
   assert.strictEqual(isUSMarketOpen(new Date("2027-11-26T19:00:00Z")), false, "2027 感恩节次日 14:00 ET 应已收盘");
+
+  // 2025 半日市条目（曾缺失，导致 2025 感恩节次日/平安夜 13:00 ET 收盘被判成 16:00 收盘）
+  // 2025 为美东冬令时 UTC-5：13:00 ET = 18:00 UTC，16:00 ET = 21:00 UTC
+  assert.strictEqual(isUSMarketOpen(new Date("2025-11-28T18:00:00Z")), true, "2025 感恩节次日 13:00 ET 应开盘");
+  assert.strictEqual(isUSMarketOpen(new Date("2025-11-28T21:00:00Z")), false, "2025 感恩节次日 16:00 ET 应已收盘");
+  assert.strictEqual(isUSMarketOpen(new Date("2025-12-24T18:00:00Z")), true, "2025 平安夜 13:00 ET 应开盘");
+  assert.strictEqual(isUSMarketOpen(new Date("2025-12-24T21:00:00Z")), false, "2025 平安夜 16:00 ET 应已收盘");
 
   // 2. 日历覆盖健康状态
   assert.strictEqual(getHolidayCalendarStatus(new Date("2027-06-01T04:00:00Z")), "ok");
@@ -6877,10 +4832,12 @@ void test("数据准确性与风控 - 美股半日市、日历到期状态、港
   etfFields[78] = "1.7404";
   const aSvc = new AShareService();
   const etfParsed = aSvc.parseResponse(`v_sh513100="${etfFields.join("~")}";`);
-  assert.strictEqual(etfParsed[0]?.iopv, 1.7404);
-  assert.strictEqual(etfParsed[0]?.premiumRate, 19.11);
+  const etf0 = etfParsed[0]!;
+  assert.strictEqual(etf0.type, "A_SHARE");
+  assert.strictEqual(etf0.iopv, 1.7404);
+  assert.strictEqual(etf0.premiumRate, 19.11);
 
-  const etfNode = new StockItem(etfParsed[0]!, "基金", "sh513100", false, false, undefined, "纳指ETF", "redUpGreenDown");
+  const etfNode = new StockItem(etf0, "基金", "sh513100", false, false, undefined, "纳指ETF", "redUpGreenDown");
   const etfTip = (etfNode.tooltip as { value?: string })?.value || "";
   assert.ok(etfTip.includes("ETF 估值 / 溢价"), "ETF Tooltip 必须展示 IOPV 与溢价率");
   assert.ok(etfTip.includes("+19.11%"), "ETF Tooltip 必须展示正溢价率");
@@ -6944,7 +4901,7 @@ void test("巡检安全与稳定性修复 - colorScheme 白名单、备份导出
   assert.ok(injectedHtml.includes("let currentColorScheme = 'redUpGreenDown';"));
 
   // 2. 备份导出剥离代理凭据（保留主机端口与空串）
-  const { stripProxyCredentials } = await import("../src/services/network.ts");
+  const { stripProxyCredentials } = await import("../src/utils/proxyUrl.ts");
   assert.strictEqual(stripProxyCredentials("http://alice:s3cr3t@127.0.0.1:7890"), "http://127.0.0.1:7890");
   assert.strictEqual(stripProxyCredentials(""), "");
 
@@ -6990,159 +4947,58 @@ void test("巡检安全与稳定性修复 - colorScheme 白名单、备份导出
   }
 });
 
-void test("AlertHistoryProvider - 常驻今日预警侧边栏渲染、回调刷新与脱敏守卫", async () => {
-  const { AlertHistoryProvider } = await import("../src/ui/alertHistoryProvider.ts");
+void test("P3 回归 - 伪装态价格 NaN 不得渲染成 'NaN'，内联长名称统一截断", async () => {
+  const { StatusBar } = await import("../src/ui/statusBar.ts");
 
-  let masked = false;
-  const mgr = new AlertManager();
-  let callbackCount = 0;
-  const provider = new AlertHistoryProvider(
-    () => mgr.getTodayAlertHistory(),
-    () => masked
-  );
-  provider.onDidChangeTreeData(() => {
-    callbackCount++;
-  });
-  mgr.onHistoryChangeCallback = () => {
-    provider.refresh();
-  };
+  // 1. 伪装态下 NaN 价格必须兜底为 0.0，不能自曝 "NaN"
+  const camoBar = new StatusBar({ maskMode: true, colorNeutral: false, colorScheme: "redUpGreenDown" });
+  try {
+    camoBar.setQuotes([
+      { id: "bad1", symbol: "bad1", name: "异常标的", type: "CRYPTO", price: Number.NaN, changePercent: 0 },
+    ]);
+    const camoText = (camoBar as any).barItem.text as string;
+    assert.ok(!camoText.includes("NaN"), `伪装态不得渲染 "NaN": ${camoText}`);
+    assert.ok(camoText.includes("0.0"), `伪装态 NaN 价格应兜底为 0.0: ${camoText}`);
+  } finally {
+    camoBar.dispose();
+  }
 
-  // 1. 初始为空时展示占位提示条目
-  const emptyItems = provider.getChildren();
-  assert.strictEqual(emptyItems.length, 1);
-  assert.strictEqual(emptyItems[0]?.label, "今日暂无预警触发记录");
-
-  // 2. 触发预警后自动回调刷新，且侧边栏渲染正确（含非可信 Tooltip）
-  mgr.checkQuotes(
-    [
-      {
-        id: "sh600519",
-        symbol: "sh600519",
-        name: "贵州[茅台]<script>",
-        type: "A_SHARE",
-        price: 1980,
-        changePercent: 10.0,
-        limitUp: 1980,
-      },
-    ],
-    { alerts: {}, autoVolatilityAlert: true, alertNotificationMode: "statusBarOnly" }
-  );
-  assert.strictEqual(callbackCount, 1, "触发预警后必须自动通知侧边栏视图刷新");
-  const populated = provider.getChildren();
-  assert.strictEqual(populated.length, 1);
-  assert.ok(String(populated[0]?.label).includes("[涨停封板] 贵州[茅台]<script> (sh600519)"));
-  const tip = populated[0]?.tooltip as { isTrusted?: boolean; value?: string };
-  assert.strictEqual(tip?.isTrusted, false, "Tooltip 必须保持非可信配置");
-  assert.ok(tip?.value?.includes("贵州\\[茅台\\]&lt;script&gt;"), "Tooltip 中的外部标的名称必须经过 Markdown 转义");
-
-  // 3. 脱敏/老板键激活时必须清空全部预警历史条目
-  masked = true;
-  assert.strictEqual(provider.getChildren().length, 0, "脱敏状态下不得暴露任何今日预警记录");
-
-  provider.dispose();
+  // 2. 内联模式下长名称必须按显示宽度截断（非 ASCII 计 2 宽、超 14 单位加 …）
+  const inlineBar = new StatusBar({ maskMode: false, colorNeutral: false, colorScheme: "redUpGreenDown" });
+  try {
+    // "LongNameExceedingLimit" 前 14 个 ASCII 字符 = "LongNameExceed"，第 15 字符起超出
+    inlineBar.setQuotes([
+      { id: "x1", symbol: "x1", name: "LongNameExceedingLimit", type: "CRYPTO", price: 1.23, changePercent: 0 },
+    ]);
+    const inlineText = (inlineBar as any).barItem.text as string;
+    assert.ok(inlineText.includes("LongNameExceed…"), `内联长名称应截断为 "LongNameExceed…": ${inlineText}`);
+    assert.ok(!inlineText.includes("LongNameExceedingLimit"), `内联模式不得保留未截断的完整长名称: ${inlineText}`);
+  } finally {
+    inlineBar.dispose();
+  }
 });
 
-void test("TencentBaseService - 连续主源故障自动切换新浪备用源 Failover（A股/港股/美股）", async () => {
-  const { HKStockService } = await import("../src/services/hkStockService.ts");
-  const { USStockService } = await import("../src/services/usStockService.ts");
+void test("P3 回归 - 分布直方图窄画布下 gap 钳到非负，柱子不得回叠", async () => {
+  const { renderDistributionSvg } = await import("../src/utils/panoramaSvg.ts");
 
-  // 1. A股：第 1 次主源失败上报 hadError=true；第 2 次主源仍失败触发备用源并成功恢复
-  const aShareSvc = new AShareService();
-  const seenUrls: string[] = [];
-  let seenReferer: string | undefined;
-  try {
-    setCustomHttpExecutor(async (req) => {
-      seenUrls.push(req.url);
-      if (req.url.startsWith("https://hq.sinajs.cn/")) {
-        seenReferer = req.config.headers?.Referer;
-        const body = 'var hq_str_sh600519="KweichowMoutai,1785.000,1780.000,1800.000,1810.000,1775.000,1800.000,1801.000,100000,180000000.000";';
-        return { status: 200, statusText: "OK", headers: {}, data: Buffer.from(body, "utf-8") };
-      }
-      throw new Error("gtimg unreachable");
-    });
+  // 9 个 bin × 26 宽 = 234 > 200 - 20，旧逻辑 gap 为负导致柱子回叠
+  const svg = renderDistributionSvg({
+    upLimit: 1, upHigh: 1, upMid: 1, upLow: 1, flat: 1,
+    downLow: 1, downMid: 1, downHigh: 1, downLimit: 1,
+    upTotal: 4, downTotal: 4,
+  }, 200, 180);
 
-    const firstFail = await aShareSvc.fetchQuotesWithResult(["sh600519"], { mode: "direct" });
-    assert.strictEqual(firstFail.hadError, true, "单次故障尚未达到 Failover 阈值，应保持主源失败上报");
-    assert.strictEqual(seenUrls.length, 2, "首次故障应仅做主源首试 + 1 次重试");
-
-    const secondFailover = await aShareSvc.fetchQuotesWithResult(["sh600519"], { mode: "direct" });
-    assert.strictEqual(secondFailover.hadError, false, "连续第 2 次主源故障应切换新浪备用源并恢复成功");
-    assert.strictEqual(secondFailover.quotes.length, 1);
-    assert.strictEqual(secondFailover.quotes[0]?.price, 1800);
-    assert.strictEqual(secondFailover.quotes[0]?.changePercent, 1.12);
-    assert.strictEqual(secondFailover.quotes[0]?.dataSource, "新浪财经 (备用源)");
-    assert.strictEqual(seenReferer, "https://finance.sina.com.cn/", "新浪备用源请求必须携带 Referer");
-
-    // 第 3 次处于冷却窗口内，直接走备用源，不再打主源
-    const urlsBeforeThird = seenUrls.length;
-    const thirdCachedFailover = await aShareSvc.fetchQuotesWithResult(["sh600519"], { mode: "direct" });
-    assert.strictEqual(thirdCachedFailover.hadError, false);
-    assert.strictEqual(seenUrls.length - urlsBeforeThird, 1, "熔断窗口内应直接请求 1 次新浪备用源");
-    assert.ok(seenUrls[seenUrls.length - 1].startsWith("https://hq.sinajs.cn/"));
-  } finally {
-    setCustomHttpExecutor(undefined);
+  const xs: number[] = [];
+  const rectRe = /<rect x="([\d.]+)" y="[^"]*" width="26"/g;
+  let m: RegExpExecArray | null;
+  while ((m = rectRe.exec(svg)) !== null) {
+    xs.push(Number(m[1]));
   }
-
-  // 2. 港股与美股新浪备用源解析验证（验证代码映射与字段解析）
-  const hkSvc = new HKStockService();
-  const usSvc = new USStockService();
-  try {
-    setCustomHttpExecutor(async (req) => {
-      if (req.url.startsWith("https://hq.sinajs.cn/list=hk00700")) {
-        const body = 'var hq_str_hk00700="TENCENT,Tencent,377.000,376.000,380.000,375.000,378.200,2.200,0.585,378.000,378.200,123456789,326500";';
-        return { status: 200, statusText: "OK", headers: {}, data: Buffer.from(body, "utf-8") };
-      }
-      if (req.url.startsWith("https://hq.sinajs.cn/list=rt_hkHSI")) {
-        const body = 'var hq_str_rt_hkHSI="HSI,HangSeng,20100.000,20000.000,20200.000,19950.000,20150.000,150.000,0.750,0,0,987654321,100000";';
-        return { status: 200, statusText: "OK", headers: {}, data: Buffer.from(body, "utf-8") };
-      }
-      if (req.url.startsWith("https://hq.sinajs.cn/list=gb_aapl")) {
-        const body = 'var hq_str_gb_aapl="Apple,185.9200,0.50,2026-12-01,0.9200,186.0000,187.0000,184.5000,200.0000,120.0000,50000000";';
-        return { status: 200, statusText: "OK", headers: {}, data: Buffer.from(body, "utf-8") };
-      }
-      if (req.url.startsWith("https://hq.sinajs.cn/list=gb_brk.b")) {
-        const body = 'var hq_str_gb_brk.b="Berkshire,450.0000,1.00,2026-12-01,4.5000,446.0000,451.0000,445.0000,500.0000,300.0000,1000000";';
-        return { status: 200, statusText: "OK", headers: {}, data: Buffer.from(body, "utf-8") };
-      }
-      throw new Error("primary down");
-    });
-
-    await hkSvc.fetchQuotesWithResult(["00700"], { mode: "direct" });
-    const hkRes = await hkSvc.fetchQuotesWithResult(["00700"], { mode: "direct" });
-    assert.strictEqual(hkRes.hadError, false);
-    assert.strictEqual(hkRes.quotes[0]?.symbol, "00700");
-    assert.strictEqual(hkRes.quotes[0]?.price, 378.2);
-    assert.strictEqual(hkRes.quotes[0]?.dataSource, "新浪财经 (备用源)");
-
-    const hsiRes = await hkSvc.fetchQuotesWithResult(["hsi"], { mode: "direct" });
-    assert.strictEqual(hsiRes.hadError, false);
-    assert.strictEqual(hsiRes.quotes[0]?.symbol, "HSI");
-    assert.strictEqual(hsiRes.quotes[0]?.price, 20150);
-
-    await usSvc.fetchQuotesWithResult(["AAPL"], { mode: "direct" });
-    const usRes = await usSvc.fetchQuotesWithResult(["AAPL"], { mode: "direct" });
-    assert.strictEqual(usRes.hadError, false);
-    assert.strictEqual(usRes.quotes[0]?.symbol, "AAPL");
-    assert.strictEqual(usRes.quotes[0]?.price, 185.92);
-    assert.strictEqual(usRes.quotes[0]?.prevClose, 185);
-    assert.strictEqual(usRes.quotes[0]?.dataSource, "新浪财经 (备用源)");
-
-    // 带点号的美股代码（如 BRK.B）在备用源应保留完整类股后缀
-    const brkRes = await usSvc.fetchQuotesWithResult(["BRK-B"], { mode: "direct" });
-    assert.strictEqual(brkRes.hadError, false);
-    assert.strictEqual(brkRes.quotes[0]?.symbol, "BRK.B");
-    assert.strictEqual(brkRes.quotes[0]?.price, 450);
-
-    // 3. 备用源也全部失败时，必须上报 hadError=true 且 quotes 为空
-    setCustomHttpExecutor(async () => {
-      throw new Error("both primary and fallback down");
-    });
-    const bothFailRes = await usSvc.fetchQuotesWithResult(["AAPL"], { mode: "direct" });
-    assert.strictEqual(bothFailRes.hadError, true);
-    assert.strictEqual(bothFailRes.quotes.length, 0);
-  } finally {
-    setCustomHttpExecutor(undefined);
+  assert.strictEqual(xs.length, 9, "必须渲染 9 个分布柱");
+  for (let i = 1; i < xs.length; i++) {
+    assert.ok(xs[i]! >= xs[i - 1]!, `窄画布下柱子 x 坐标必须单调不减（第 ${i} 柱 ${xs[i]} < 前一柱 ${xs[i - 1]}，出现回叠）`);
   }
+  assert.ok(xs.every((x) => x >= 0), "柱子 x 坐标不得为负");
 });
 
 

@@ -21,22 +21,21 @@ export const MARKET_CLOSING_SECTIONS = ["fund", "aShare", "hkStock", "usStock"] 
 export type MarketClosingSection = (typeof MARKET_CLOSING_SECTIONS)[number];
 
 /**
- * 统一行情数据结构。
+ * 所有板块共有的身份与基础行情字段。
  *
  * 可选数值位一律显式允许 `undefined`：解析层（§5.5）对「上游未供数」的语义就是产出
  * `undefined`（如恒发 `"0"` 的换手率、指数的 `-1` 占位），而不是省略键。
  * 在 `exactOptionalPropertyTypes` 下，省略键与存 `undefined` 是两种类型，
  * 契约必须如实描述后者，否则各抓取服务只能靠类型断言绕过。
  */
-export interface MarketItem {
+export interface QuoteBase {
   id: string;
   name: string;
   symbol: string;
-  type: AssetType;
   price: number;
   changePercent: number;
 
-  // ── 扩展行情字段 ──
+  // ── 通用扩展行情字段 ──
   open?: number | undefined;       // 今日开盘价 / 24h 前参考价
   prevClose?: number | undefined;  // 昨日收盘价
   high?: number | undefined;       // 今日最高价
@@ -46,7 +45,15 @@ export interface MarketItem {
   turnover?: number | undefined;   // 成交额 (USD / CNY / HKD)
   currency?: "CNY" | "USD" | "HKD" | "USDT" | "BTC" | "ETH" | undefined; // 计价货币（稳定币计价对统一 U 本位；BTC/ETH 计价对如实标注计价资产，见 AGENTS.md §5.5）
 
-  // ── 深度量价与估值指标（A股等板块） ──
+  // ── 数据新鲜度与展示扩展 ──
+  updateTime?: number | undefined; // 行情最后拉取成功时间戳（毫秒）
+  alias?: string | undefined;      // 标的自定义展示简称 / 别名
+  dataSource?: string | undefined; // 行情数据来源，如 "SafeTrade" | "Binance" | "DexScreener" | "腾讯财经"
+}
+
+/** 沪深北股票与场内基金：唯一具备涨跌停价、IOPV 与溢价率的板块 */
+export interface AShareQuote extends QuoteBase {
+  type: "A_SHARE";
   turnoverRate?: number | undefined;           // 换手率 %
   peTtm?: number | undefined;                  // 市盈率 (TTM)
   pb?: number | undefined;                     // 市净率
@@ -59,8 +66,40 @@ export interface MarketItem {
   avgPrice?: number | undefined;               // 日内成交均价
   iopv?: number | undefined;                   // 场内 ETF 实时参考净值 (IOPV)
   premiumRate?: number | undefined;            // 场内 ETF 溢价率 %
+}
 
-  // ── Alpha 链上代币专属字段 ──
+/** 港股：无涨跌停价、无 IOPV/溢价率 */
+export interface HKStockQuote extends QuoteBase {
+  type: "HK_STOCK";
+  turnoverRate?: number | undefined;
+  peTtm?: number | undefined;
+  pb?: number | undefined;
+  amplitude?: number | undefined;
+  circulationMarketValue?: number | undefined;
+  totalMarketValue?: number | undefined;
+  avgPrice?: number | undefined;
+}
+
+/** 美股：字段集与港股一致 */
+export interface USStockQuote extends QuoteBase {
+  type: "US_STOCK";
+  turnoverRate?: number | undefined;
+  peTtm?: number | undefined;
+  pb?: number | undefined;
+  amplitude?: number | undefined;
+  circulationMarketValue?: number | undefined;
+  totalMarketValue?: number | undefined;
+  avgPrice?: number | undefined;
+}
+
+/** 中心化交易所加密货币：只有基础行情，无估值与链上字段 */
+export interface CryptoQuote extends QuoteBase {
+  type: "CRYPTO";
+}
+
+/** 链上代币：唯一具备链、DEX、流动性与多周期涨跌幅的板块 */
+export interface AlphaQuote extends QuoteBase {
+  type: "BSC_TOKEN" | "ALPHA_TOKEN";
   chain?: string | undefined;      // 公链标识，如 "bsc", "solana", "base", "ethereum"
   dex?: string | undefined;        // 所在 DEX，如 "pancakeswap", "raydium", "uniswap", "pumpfun"
   liquidity?: number | undefined;  // 流动性池资金 (USD)
@@ -70,12 +109,16 @@ export interface MarketItem {
     h6?: number | undefined;       // 6 小时涨跌幅 %
     h24?: number | undefined;      // 24 小时涨跌幅 %
   } | undefined;
-
-  // ── 数据新鲜度与展示扩展 (T1) ──
-  updateTime?: number | undefined; // 行情最后拉取成功时间戳（毫秒）
-  alias?: string | undefined;      // 标的自定义展示简称 / 别名
-  dataSource?: string | undefined; // 行情数据来源，如 "SafeTrade" | "Binance" | "DexScreener" | "腾讯财经"
 }
+
+/**
+ * 统一行情数据结构：按 `type` 判别的联合。
+ *
+ * 字段存在性与板块绑定——`iopv` 只可能出现在 A 股/基金，`chain` 只可能出现在链上代币。
+ * 消费方必须先按 `type` 收窄再读取板块专属字段，避免在错误板块上读取恒为 `undefined` 的字段
+ * 并误以为「上游没给」与「该板块本就没有」是同一件事。
+ */
+export type MarketItem = AShareQuote | HKStockQuote | USStockQuote | CryptoQuote | AlphaQuote;
 
 // 兼容别名
 export type Quote = MarketItem;
@@ -86,7 +129,7 @@ export interface WatchConfigItem {
   type: AssetType;
   cost?: number;   // 持仓买入成本单价
   shares?: number; // 持仓数量/股数/币数
-  showInStatusBar?: boolean | undefined; // 是否在底部状态栏轮播（默认 true，false 则仅在自选树中显示）
+  showInStatusBar?: boolean | undefined; // 已不再影响底部轮播（组内全部标的均参与），仅保留以兼容旧配置
   alias?: string | undefined;           // 标的自定义展示简称 / 别名
 }
 

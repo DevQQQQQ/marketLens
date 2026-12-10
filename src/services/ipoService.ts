@@ -13,7 +13,7 @@ import {
   isAShareHoliday,
   isHKHoliday,
 } from "../utils/marketHours.ts";
-import { inferAShareExchange } from "../utils/symbolHelper.ts";
+import { inferAShareExchange } from "../utils/symbolIdentity.ts";
 
 export interface IpoFilterOptions {
   includeAShare?: boolean;
@@ -34,32 +34,38 @@ export const EASTMONEY_HK_IPO_URL = "https://hk.eastmoney.com/ipolist.html";
 
 export const GLOBAL_STATE_LAST_IPO_REMIND_KEY = "marketlens.lastIpoRemindDate";
 
-/** 内存缓存：记录当天抓取的全量申购列表，避免单日重复请求 */
-let _cachedIpoDate: string | undefined = undefined;
-let _cachedIpoItems: IpoItem[] | undefined = undefined;
-let _fetchGeneration = 0;
+/** 打新服务运行时状态：集中管理模块级可变状态，便于统一重置与测试隔离。 */
+interface IpoRuntimeState {
+  /** 内存缓存：记录当天抓取的全量申购列表，避免单日重复请求 */
+  cachedIpoDate: string | undefined;
+  cachedIpoItems: IpoItem[] | undefined;
+  fetchGeneration: number;
+  /** 在途中单例任务锁：彻底杜绝激活瞬间多入口并发重复弹窗 (IPO-13) */
+  inFlightCheck: Promise<void> | null;
+  /** 手动「今日打新」的独立在途锁（与自动锁分离，避免手动命令被在途自动任务吞掉） */
+  manualInFlightCheck: Promise<void> | null;
+}
 
-/** 在途中单例任务锁：彻底杜绝激活瞬间多入口并发重复弹窗 (IPO-13) */
-let _inFlightCheck: Promise<void> | null = null;
-/**
- * 手动「今日打新」的独立在途锁。
- * 自动检查与手动命令不能共用同一把锁：自动分支受窗口期 / 当日频次 / 老板键约束，
- * 复用它的 Promise 会让用户点击命令后「什么也没发生」。
- */
-let _manualInFlightCheck: Promise<void> | null = null;
+const state: IpoRuntimeState = {
+  cachedIpoDate: undefined,
+  cachedIpoItems: undefined,
+  fetchGeneration: 0,
+  inFlightCheck: null,
+  manualInFlightCheck: null,
+};
 
 /** 重置缓存（供测试、配置变更与手动刷新使用） */
 export function resetIpoCache(): void {
-  _fetchGeneration++;
-  _cachedIpoDate = undefined;
-  _cachedIpoItems = undefined;
+  state.fetchGeneration++;
+  state.cachedIpoDate = undefined;
+  state.cachedIpoItems = undefined;
 }
 
 /** 测试辅助注入缓存（供单元测试注入 mock 数据，避免直连外网） */
 export function setCachedIpoForTesting(items: IpoItem[], dateStr?: string): void {
-  _fetchGeneration++;
-  _cachedIpoDate = dateStr || getBeijingTodayString();
-  _cachedIpoItems = [...items];
+  state.fetchGeneration++;
+  state.cachedIpoDate = dateStr || getBeijingTodayString();
+  state.cachedIpoItems = [...items];
 }
 
 /** 获取北京时间今日日期字符串 (YYYY-MM-DD) */
@@ -250,11 +256,11 @@ export async function fetchTodayIposWithStatus(
   const targetDateStr = getBeijingTodayString(date);
 
   // 若已有当日全量缓存，直接按当次选项过滤输出 (IPO-5)
-  if (_cachedIpoDate === targetDateStr && _cachedIpoItems !== undefined) {
-    return { items: filterIpoItems(_cachedIpoItems, options), fetchFailed: false };
+  if (state.cachedIpoDate === targetDateStr && state.cachedIpoItems !== undefined) {
+    return { items: filterIpoItems(state.cachedIpoItems, options), fetchFailed: false };
   }
 
-  const currentGen = _fetchGeneration;
+  const currentGen = state.fetchGeneration;
   const netOpts = getNetworkOptions();
   let fetchFailed = false;
 
@@ -290,17 +296,17 @@ export async function fetchTodayIposWithStatus(
   const allItems = [...aShares, ...bonds, ...hkStocks];
 
   // 若在抓取期间缓存已被重置或注入测试数据，则丢弃本次网络结果 (IPO-5)
-  if (currentGen !== _fetchGeneration) {
+  if (currentGen !== state.fetchGeneration) {
     return {
-      items: _cachedIpoItems ? filterIpoItems(_cachedIpoItems, options) : [],
+      items: state.cachedIpoItems ? filterIpoItems(state.cachedIpoItems, options) : [],
       fetchFailed,
     };
   }
 
   // 仅全部来源成功才写入当日缓存：局部失败若被锁定为全日结果，失败板块当日将永不补抓
   if (!fetchFailed) {
-    _cachedIpoDate = targetDateStr;
-    _cachedIpoItems = allItems;
+    state.cachedIpoDate = targetDateStr;
+    state.cachedIpoItems = allItems;
   }
 
   return { items: filterIpoItems(allItems, options), fetchFailed };
@@ -424,27 +430,27 @@ export async function checkAndTriggerIpoReminder(
   if (manual) {
     // 手动入口独立取锁、独立执行：即便此刻自动检查正在网络在途，也要保证
     // showIpoDetailQuickPick（或「今日暂无」提示）一定到达用户。
-    if (_manualInFlightCheck) {
-      return _manualInFlightCheck;
+    if (state.manualInFlightCheck) {
+      return state.manualInFlightCheck;
     }
     const manualTask = doCheckAndTriggerIpoReminder(globalState, isBossKeyOrMaskActive, true, now);
-    _manualInFlightCheck = manualTask;
+    state.manualInFlightCheck = manualTask;
     try {
       await manualTask;
     } finally {
-      _manualInFlightCheck = null;
+      state.manualInFlightCheck = null;
     }
     return;
   }
 
-  if (_inFlightCheck) {
-    return _inFlightCheck;
+  if (state.inFlightCheck) {
+    return state.inFlightCheck;
   }
-  _inFlightCheck = doCheckAndTriggerIpoReminder(globalState, isBossKeyOrMaskActive, false, now);
+  state.inFlightCheck = doCheckAndTriggerIpoReminder(globalState, isBossKeyOrMaskActive, false, now);
   try {
-    await _inFlightCheck;
+    await state.inFlightCheck;
   } finally {
-    _inFlightCheck = null;
+    state.inFlightCheck = null;
   }
 }
 

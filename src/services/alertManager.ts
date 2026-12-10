@@ -1,12 +1,20 @@
 // src/services/alertManager.ts
 import * as vscode from "vscode";
 import type { MarketItem, MarketLensConfig, PriceAlertItem } from "../types/index.ts";
-import { normalizeSymbolKey, stripMarketPrefix } from "../utils/symbolHelper.ts";
+import { normalizeSymbolKey, stripMarketPrefix } from "../utils/symbolIdentity.ts";
 import { isDisplayMasked } from "../utils/maskState.ts";
 import { emitStatusMessage } from "../utils/feedback.ts";
 import { logger } from "../utils/logger.ts";
-import type { StatusBar } from "../ui/statusBar.ts";
 import { readConfig } from "../utils/config.ts";
+
+/**
+ * 告警领域对状态栏的最小能力要求。领域层只声明「需要什么」，不依赖 `ui/statusBar` 的具体实现，
+ * 避免 services → ui 的反向依赖让告警逻辑无法脱离 StatusBar 独立测试或复用。
+ */
+export interface AlertStatusBarPort {
+  isBossKeyActive(): boolean;
+  flashAlert(text: string, durationMs: number): void;
+}
 
 /** 默认预警冷却时间（分钟） */
 export const DEFAULT_ALERT_COOLDOWN_MINUTES = 15;
@@ -77,13 +85,13 @@ export class AlertManager {
   // A 股涨停封板状态记录：值为封板当日的 Asia/Shanghai 日期串，跨日自动失效，避免昨日封板残留误报今日炸板
   private readonly limitUpState = new Map<string, string>();
   // 构造参数可缺省（无状态栏场景），存入的真是 `undefined` 而非「键不存在」
-  private readonly statusBar: StatusBar | undefined;
+  private readonly statusBar: AlertStatusBarPort | undefined;
   private readonly globalState: vscode.Memento | undefined;
   private todayAlertDate = "";
   private todayAlertHistory: AlertHistoryEntry[] = [];
   public onHistoryChangeCallback?: () => void;
 
-  constructor(statusBar?: StatusBar, globalState?: vscode.Memento) {
+  constructor(statusBar?: AlertStatusBarPort, globalState?: vscode.Memento) {
     this.statusBar = statusBar;
     this.globalState = globalState;
     this.restoreTodayHistory();
@@ -210,6 +218,32 @@ export class AlertManager {
   }
 
   /**
+   * 检查指定标的的某类预警是否已过冷却期；若已过则写入新冷却到期时刻并返回 true。
+   * 同时核查 matchedKey 与规范化身份键（normSym / normId），避免历史无前缀规则键与
+   * mute(item.symbol) 写入的规范化键口径不一致导致静音失效。
+   */
+  private tryConsumeCooldown(
+    matchedKey: string,
+    normSym: string | undefined,
+    normId: string | undefined,
+    kind: AlertTriggerEvent["type"],
+    now: number,
+    cooldownMs: number
+  ): boolean {
+    const candidates = new Set<string>([matchedKey]);
+    if (normSym) candidates.add(normSym);
+    if (normId) candidates.add(normId);
+    for (const k of candidates) {
+      const expiry = this.cooldownMap.get(`${k}:${kind}`) || 0;
+      if (now < expiry) {
+        return false;
+      }
+    }
+    this.cooldownMap.set(`${matchedKey}:${kind}`, now + cooldownMs);
+    return true;
+  }
+
+  /**
    * 在行情拉取完成后，由调度器调用进行纯内存预警评估
    */
   public checkQuotes(quotes: MarketItem[], customConfig?: Partial<MarketLensConfig>): AlertTriggerEvent[] {
@@ -229,7 +263,13 @@ export class AlertManager {
       return [];
     }
 
-    const cooldownMs = Math.max(1, config.alertCooldownMinutes || DEFAULT_ALERT_COOLDOWN_MINUTES) * 60 * 1000;
+    // 用户显式设 0 表示「关闭冷却」：`||` 会把 0 当成假值静默回落默认 15 分钟，必须用显式数值判定（P3-2）
+    const rawCooldown = config.alertCooldownMinutes;
+    const cooldownMinutes =
+      typeof rawCooldown === "number" && Number.isFinite(rawCooldown) && rawCooldown >= 0
+        ? rawCooldown
+        : DEFAULT_ALERT_COOLDOWN_MINUTES;
+    const cooldownMs = cooldownMinutes * 60 * 1000;
     const now = Date.now();
     const aShareToday = this.getShanghaiDateStr(now);
     const triggeredEvents: AlertTriggerEvent[] = [];
@@ -261,10 +301,7 @@ export class AlertManager {
 
       // 1. 检查突破上限（仅显式配置规则）
       if (explicitRule && rule.above !== undefined && Number.isFinite(rule.above) && q.price > 0 && q.price >= rule.above) {
-        const cKey = `${matchedKey}:above`;
-        const cooldownExpiry = this.cooldownMap.get(cKey) || 0;
-        if (now >= cooldownExpiry) {
-          this.cooldownMap.set(cKey, now + cooldownMs);
+        if (this.tryConsumeCooldown(matchedKey, normSym, normId, "above", now, cooldownMs)) {
           triggeredEvents.push({
             symbolKey: matchedKey,
             item: q,
@@ -278,10 +315,7 @@ export class AlertManager {
 
       // 2. 检查跌破下限（仅显式配置规则）
       if (explicitRule && rule.below !== undefined && Number.isFinite(rule.below) && q.price > 0 && q.price <= rule.below) {
-        const cKey = `${matchedKey}:below`;
-        const cooldownExpiry = this.cooldownMap.get(cKey) || 0;
-        if (now >= cooldownExpiry) {
-          this.cooldownMap.set(cKey, now + cooldownMs);
+        if (this.tryConsumeCooldown(matchedKey, normSym, normId, "below", now, cooldownMs)) {
           triggeredEvents.push({
             symbolKey: matchedKey,
             item: q,
@@ -301,10 +335,7 @@ export class AlertManager {
         rule.changePercent > 0 &&
         Math.abs(q.changePercent) >= rule.changePercent
       ) {
-        const cKey = `${matchedKey}:changePercent`;
-        const cooldownExpiry = this.cooldownMap.get(cKey) || 0;
-        if (now >= cooldownExpiry) {
-          this.cooldownMap.set(cKey, now + cooldownMs);
+        if (this.tryConsumeCooldown(matchedKey, normSym, normId, "changePercent", now, cooldownMs)) {
           triggeredEvents.push({
             symbolKey: matchedKey,
             item: q,
@@ -324,10 +355,7 @@ export class AlertManager {
         // 4.1 触发封板提醒
         if (isLimitUpNow && !wasLimitUp) {
           this.limitUpState.set(matchedKey, aShareToday);
-          const cKey = `${matchedKey}:limitUp`;
-          const cooldownExpiry = this.cooldownMap.get(cKey) || 0;
-          if (now >= cooldownExpiry) {
-            this.cooldownMap.set(cKey, now + cooldownMs);
+          if (this.tryConsumeCooldown(matchedKey, normSym, normId, "limitUp", now, cooldownMs)) {
             triggeredEvents.push({
               symbolKey: matchedKey,
               item: q,
@@ -341,10 +369,7 @@ export class AlertManager {
         // 4.2 触发炸板（涨停打开）提醒并释放封板状态
         else if (!isLimitUpNow && wasLimitUp) {
           this.limitUpState.delete(matchedKey);
-          const cKey = `${matchedKey}:limitUpBroken`;
-          const cooldownExpiry = this.cooldownMap.get(cKey) || 0;
-          if (now >= cooldownExpiry) {
-            this.cooldownMap.set(cKey, now + cooldownMs);
+          if (this.tryConsumeCooldown(matchedKey, normSym, normId, "limitUpBroken", now, cooldownMs)) {
             triggeredEvents.push({
               symbolKey: matchedKey,
               item: q,
@@ -367,21 +392,19 @@ export class AlertManager {
         : defaultRapidThreshold;
 
       // 5.1 DEX 链上代币 5m 突变直接利用原生指标（与滑动窗口解耦；同轮双触发由同一 rapidMove 冷却键合并）
+      const m5 = q.type === "BSC_TOKEN" || q.type === "ALPHA_TOKEN" ? q.priceChangeMulti?.m5 : undefined;
       if (
-        q.priceChangeMulti?.m5 !== undefined &&
-        Number.isFinite(q.priceChangeMulti.m5) &&
-        Math.abs(q.priceChangeMulti.m5) >= rapidThreshold
+        m5 !== undefined &&
+        Number.isFinite(m5) &&
+        Math.abs(m5) >= rapidThreshold
       ) {
-        const cKey = `${matchedKey}:rapidMove`;
-        const cooldownExpiry = this.cooldownMap.get(cKey) || 0;
-        if (now >= cooldownExpiry) {
-          this.cooldownMap.set(cKey, now + cooldownMs);
+        if (this.tryConsumeCooldown(matchedKey, normSym, normId, "rapidMove", now, cooldownMs)) {
           triggeredEvents.push({
             symbolKey: matchedKey,
             item: q,
             rule,
             type: "rapidMove",
-            currentValue: q.priceChangeMulti.m5,
+            currentValue: m5,
             thresholdValue: rapidThreshold,
           });
         }
@@ -401,10 +424,7 @@ export class AlertManager {
         if (basePoint && now - basePoint.timestamp >= 60 * 1000 && basePoint.price > 0) {
           const deltaPct = ((q.price - basePoint.price) / basePoint.price) * 100;
           if (Math.abs(deltaPct) >= rapidThreshold) {
-            const cKey = `${matchedKey}:rapidMove`;
-            const cooldownExpiry = this.cooldownMap.get(cKey) || 0;
-            if (now >= cooldownExpiry) {
-              this.cooldownMap.set(cKey, now + cooldownMs);
+            if (this.tryConsumeCooldown(matchedKey, normSym, normId, "rapidMove", now, cooldownMs)) {
               triggeredEvents.push({
                 symbolKey: matchedKey,
                 item: q,
@@ -486,13 +506,17 @@ export class AlertManager {
       return `${name} (${tag})`;
     });
 
+    // 同一标的可因多个事件（above/changePercent/rapidMove/limitUp）在同一轮叠加触发，
+    // 事件数 ≠ 标的数，去重后才是真实的「只标的」口径（P3-3）
+    const uniqueSymbolCount = new Set(events.map((e) => e.symbolKey)).size;
+
     const alertMessage = masked
-      ? `🔔 [MarketLens 预警汇总] 本轮共有 ${events.length} 只标的触发预警`
-      : `🔔 [MarketLens 预警汇总] 本轮共有 ${events.length} 只标的触发预警：${summaryParts.join("、")}`;
+      ? `🔔 [MarketLens 预警汇总] 本轮共有 ${uniqueSymbolCount} 只标的触发预警`
+      : `🔔 [MarketLens 预警汇总] 本轮共有 ${uniqueSymbolCount} 只标的触发预警：${summaryParts.join("、")}`;
 
     const statusText = masked
-      ? `$(bell) [批量预警] ${events.length} 只标的`
-      : `$(bell) [批量预警] ${events.length} 只标的触发预警`;
+      ? `$(bell) [批量预警] ${uniqueSymbolCount} 只标的`
+      : `$(bell) [批量预警] ${uniqueSymbolCount} 只标的触发预警`;
 
     if (!masked && (mode === "statusBarOnly" || mode === "both") && this.statusBar) {
       this.statusBar.flashAlert(statusText, 15000);
@@ -514,7 +538,7 @@ export class AlertManager {
                 this.mute(e.symbolKey, cooldownMins);
               }
               if (!masked) {
-                emitStatusMessage(`$(bell-slash) 已静音本轮 ${events.length} 只标的预警 ${cooldownMins} 分钟`, 3000);
+                emitStatusMessage(`$(bell-slash) 已静音本轮 ${uniqueSymbolCount} 只标的预警 ${cooldownMins} 分钟`, 3000);
               }
             } else if (action === settingsAction) {
               void vscode.commands?.executeCommand("marketlens.openSettings");

@@ -10,7 +10,10 @@ import { fileURLToPath } from "node:url";
 void test("contract - 设置页 Webview 消息 command 三向一致（前端发包 / 后端处理 / 契约文件）", () => {
   const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
   const readUtf8 = (rel: string) => fs.readFileSync(path.join(repoRoot, rel), "utf8");
-  const schema = JSON.parse(readUtf8("test/contracts/webview-messages.json")) as { commands: string[] };
+  const schema = JSON.parse(readUtf8("test/contracts/webview-messages.json")) as {
+    commands: string[];
+    backendCommands: string[];
+  };
 
   const html = readUtf8("src/ui/settingsHtml.ts");
   const view = readUtf8("src/ui/settingsWebview.ts");
@@ -46,5 +49,34 @@ void test("contract - 设置页 Webview 消息 command 三向一致（前端发�
   }
   for (const cmd of contract) {
     assert.ok(front.has(cmd) || back.has(cmd), `契约 command "${cmd}" 前后端均未使用（孤儿契约）`);
+  }
+
+  // ── 反向通道（R2026-12-P3-12）：后端主动下发 → 前端接收 ──────────────────
+  // 后端 postMessage({ command: 'xxx' })（可跨行）；前端 msg.command === 'xxx'。
+  // 任一侧改名/删除，另一方不感知、契约测试不红，故此处做双向比对。
+  const backendContract = new Set(schema.backendCommands);
+
+  const backendSend = new Set<string>();
+  for (const m of view.matchAll(/postMessage\([\s\S]*?command:\s*["']([A-Za-z]+)["']/g)) {
+    backendSend.add(m[1]);
+  }
+  const frontHandle = new Set<string>();
+  for (const m of html.matchAll(/msg\.command\s*===\s*['"]([A-Za-z]+)['"]/g)) {
+    frontHandle.add(m[1]);
+  }
+
+  assert.ok(backendSend.size > 0, "必须能从后端源码提取到下发 command，否则反向契约守卫形同虚设");
+
+  for (const cmd of backendSend) {
+    assert.ok(backendContract.has(cmd), `后端下发 command "${cmd}" 未登记到契约 backendCommands`);
+  }
+  for (const cmd of frontHandle) {
+    assert.ok(backendContract.has(cmd), `前端接收 command "${cmd}" 未登记到契约 backendCommands`);
+  }
+  for (const cmd of backendSend) {
+    assert.ok(frontHandle.has(cmd), `后端下发 command "${cmd}" 前端无接收分支（改了没生效）`);
+  }
+  for (const cmd of backendContract) {
+    assert.ok(backendSend.has(cmd) || frontHandle.has(cmd), `契约 backendCommand "${cmd}" 双端均未使用（孤儿契约）`);
   }
 });

@@ -7,6 +7,8 @@
 // 由 StatusBar 的两个脱敏状态唯一写入口统一调用 closePortfolioHud()，
 // 命令、设置面板、配置事件、老板键四条路径无需各自挂回调。
 import * as vscode from "vscode";
+import { isMasked } from "../utils/feedback.ts";
+import { logger } from "../utils/logger.ts";
 
 /** 当前正在展示的总账浮窗；ESC / 主动关闭 / 脱敏激活后一律回落 undefined */
 let activeHud: vscode.QuickPick<vscode.QuickPickItem> | undefined;
@@ -42,7 +44,7 @@ export function refreshPortfolioHudIfVisible(): void {
   try {
     activeHud.items = hudContentProvider();
   } catch (err) {
-    console.warn("[MarketLens] 刷新持仓总账浮窗内容失败", err);
+    logger.warn("[MarketLens] 刷新持仓总账浮窗内容失败", err);
   }
 }
 
@@ -54,6 +56,11 @@ export function refreshPortfolioHudIfVisible(): void {
  * - 纯展示用途，不监听 onDidAccept / onDidChangeValue，不产生任何持久副作用。
  */
 export function showPortfolioHud(items: readonly vscode.QuickPickItem[]): void {
+  // 模块入口自带脱敏守卫（纵深防御）：调用方（命令层）已有 isMasked() 检查，
+  // 但右键菜单 / 未来的其他调用入口是不同分支，必须在此二次把关，绝不把真实财务数据挂上屏。
+  if (isMasked()) {
+    return;
+  }
   closePortfolioHud();
   const qp = vscode.window.createQuickPick<vscode.QuickPickItem>();
   qp.title = "💼 持仓总资产总账";

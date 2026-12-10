@@ -1,9 +1,23 @@
 // src/ui/settingsHtml.ts
 import { MARKET_SECTIONS } from "../utils/config.ts";
-import { NORMALIZE_SYMBOL_KEY_CLIENT_SCRIPT } from "../utils/symbolHelper.ts";
-import { DEFAULT_PROXY_PORT } from "../services/network.ts";
+import { NORMALIZE_SYMBOL_KEY_CLIENT_SCRIPT } from "../utils/symbolIdentity.ts";
+import { DEFAULT_PROXY_PORT } from "../utils/proxyUrl.ts";
 
 import type { AlertsConfig, WatchlistConfig } from "../types/index.ts";
+
+/**
+ * 内联 JSON 转义：`<` 防 script 标签注入，U+2028 / U+2029 是合法的 JS
+ * 字符串换行分隔符，会提前终止脚本字符串字面量，必须转义（§6 settingsHtml 多层转义）。
+ * 该函数在构建期执行（模板字面量插值），产出安全的内联 JSON 文本。
+ */
+function safeInlineJson(value: unknown): string {
+  return JSON.stringify(value)
+    .replace(/</g, "\\u003c")
+    .replace(/>/g, "\\u003e")
+    .replace(/&/g, "\\u0026")
+    .replace(/\u2028/g, "\\u2028")
+    .replace(/\u2029/g, "\\u2029");
+}
 
 export interface SettingsFormData {
 	autoRefresh?: boolean;
@@ -150,7 +164,7 @@ export function getSettingsWebviewHtml(
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${cspSource} 'unsafe-inline'; script-src 'nonce-${nonce}'; img-src ${cspSource} data:; font-src ${cspSource};">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${cspSource} 'unsafe-inline'; script-src 'nonce-${nonce}'; img-src ${cspSource} data:; font-src ${cspSource}; object-src 'none'; worker-src 'none'; base-uri 'none'; form-action 'none';">
   <title>MarketLens 设置</title>
   <style>
     :root {
@@ -692,7 +706,7 @@ export function getSettingsWebviewHtml(
         <div class="card">
           <div class="card-info">
             <div class="card-title">本地代理端口 (仅支持 HTTP / 混合代理)</div>
-            <div class="card-desc">全插件统一网络代理端口。只需输入端口号（1 ~ 65535，默认 ${DEFAULT_PROXY_PORT}，v2rayN 为 10808/10809，Clash/Verge 为 7890/7897）。未自定义时自动自适应读取系统代理环境变量 (HTTP_PROXY / HTTPS_PROXY / ALL_PROXY) 或探测可用端口。</div>
+            <div class="card-desc">全插件统一网络代理端口。只需输入端口号（1 ~ 65535，默认 ${DEFAULT_PROXY_PORT}，v2rayN 为 10808/10809，Clash/Verge 为 7890/7897）。未自定义时自动自适应读取系统代理环境变量 (HTTP_PROXY / HTTPS_PROXY / ALL_PROXY) 或探测可用端口。仅支持 HTTP/Mixed 代理；远程代理不支持 SOCKS/HTTPS，且请勿在远程代理地址中携带用户名/密码（会明文传输）。</div>
           </div>
           <div class="proxy-input-box">
             <span style="font-family: monospace; color: var(--desc-fg); font-size: 13px;"></span>
@@ -1112,7 +1126,7 @@ export function getSettingsWebviewHtml(
   </div>
   </div>
 
-  <div id="toast" class="toast"></div>
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
   <script nonce="${nonce}">
     (function() {
@@ -1129,6 +1143,36 @@ export function getSettingsWebviewHtml(
         }
       }
       window.showToast = showToast;
+
+      // ── 无障碍补全（静态设置卡片）：switch 语义化 + number 输入可访问名称 ──
+      // 脚本位于 body 末尾，此处静态 DOM 已解析完毕；动态预警矩阵在下方渲染函数中单独处理。
+      (function enhanceStaticA11y() {
+        try {
+          var cards = document.querySelectorAll('.card');
+          for (var i = 0; i < cards.length; i++) {
+            var card = cards[i];
+            var titleEl = card.querySelector('.card-title');
+            var label = titleEl ? titleEl.textContent.replace(/\s+/g, ' ').trim() : '';
+            if (!label) continue;
+
+            var sw = card.querySelector('.switch input[type="checkbox"]');
+            if (sw && sw.getAttribute('role') !== 'switch') {
+              sw.setAttribute('role', 'switch');
+              if (!sw.getAttribute('aria-label')) sw.setAttribute('aria-label', label);
+              var syncChecked = function (el) {
+                el.setAttribute('aria-checked', el.checked ? 'true' : 'false');
+              };
+              syncChecked(sw);
+              sw.addEventListener('change', function () { syncChecked(sw); });
+            }
+
+            var num = card.querySelector('input[type="number"]');
+            if (num && !num.getAttribute('aria-label')) {
+              num.setAttribute('aria-label', label);
+            }
+          }
+        } catch (e) {}
+      })();
 
       // ── 全局错误捕获 ──
       window.onerror = function(msg, url, lineNo, columnNo, error) {
@@ -1220,9 +1264,11 @@ export function getSettingsWebviewHtml(
       // ── 到价预警监控数据管理 ──
       // 设计契约规范：Webview 设置面板内的 maskMode 属于视觉防肩窥遮罩（Anti-shoulder-surfing Visual Masking），
       // 核心威胁模型为防御近身肉眼偷窥；底层保留完整配置镜像以支持面板双向绑定交互与修改后的原子化回写落盘。
-      var currentAlerts = ${JSON.stringify(d.alerts).replace(/</g, '\\u003c')};
-      var currentWatchlist = ${JSON.stringify(d.watchlist).replace(/</g, '\\u003c')};
-      var alertSaveTimer = null;
+      var currentAlerts = ${safeInlineJson(d.alerts)};
+      var currentWatchlist = ${safeInlineJson(d.watchlist)};
+      // 防抖定时器必须按 data-key 独立：多行预警各自编辑时，若共用单个模块级变量，
+      // 后一行的 input 会 clearTimeout 掉前一行的保存定时器，导致前一行的编辑被静默丢弃。
+      var alertSaveTimers = {};
 
       // 本地镜像只用于渲染：存在尚未发送出去的编辑时，禁止用后端快照整体替换 currentAlerts，
       // 否则用户正在输入的阈值会被一次回推抹掉（AGENTS.md §5.2）。
@@ -1294,13 +1340,13 @@ export function getSettingsWebviewHtml(
                 + '<div style="font-weight: 500; font-size: 13px;">' + displayName + '</div>'
                 + '<div style="font-size: 11px; color: var(--desc-fg); font-family: monospace;">' + displaySym + '</div>'
                 + '</td>'
-                + '<td><input type="' + (isMasked ? 'text' : 'number') + '" step="any" min="0" class="alert-input alert-cost" placeholder="成本" value="' + (isMasked && costVal !== '' ? '***' : escapeHtml(costVal)) + '" ' + (isMasked ? 'disabled' : '') + '></td>'
-                + '<td><input type="' + (isMasked ? 'text' : 'number') + '" step="any" min="0" class="alert-input alert-shares" placeholder="数量" value="' + (isMasked && sharesVal !== '' ? '***' : escapeHtml(sharesVal)) + '" ' + (isMasked ? 'disabled' : '') + '></td>'
-                + '<td><input type="' + (isMasked ? 'text' : 'number') + '" step="any" class="alert-input alert-above" placeholder="未设置" value="' + (isMasked && aboveVal !== '' ? '***' : escapeHtml(aboveVal)) + '" ' + (isMasked ? 'disabled' : '') + '></td>'
-                + '<td><input type="' + (isMasked ? 'text' : 'number') + '" step="any" class="alert-input alert-below" placeholder="未设置" value="' + (isMasked && belowVal !== '' ? '***' : escapeHtml(belowVal)) + '" ' + (isMasked ? 'disabled' : '') + '></td>'
-                + '<td><input type="' + (isMasked ? 'text' : 'number') + '" step="any" class="alert-input alert-pct" placeholder="未设置" value="' + (isMasked && pctVal !== '' ? '***' : escapeHtml(pctVal)) + '" ' + (isMasked ? 'disabled' : '') + '></td>'
-                + '<td><input type="' + (isMasked ? 'text' : 'number') + '" step="any" min="0" class="alert-input alert-rapid" placeholder="默认3.0%" value="' + (isMasked && rapidVal !== '' ? '***' : escapeHtml(rapidVal)) + '" ' + (isMasked ? 'disabled' : '') + '></td>'
-                + '<td style="text-align: center;"><label class="switch"><input type="checkbox" class="alert-enabled" ' + (isEnabled ? 'checked' : '') + '><span class="slider"></span></label></td>'
+                + '<td><input type="' + (isMasked ? 'text' : 'number') + '" step="any" min="0" class="alert-input alert-cost" aria-label="持仓成本" placeholder="成本" value="' + (isMasked && costVal !== '' ? '***' : escapeHtml(costVal)) + '" ' + (isMasked ? 'disabled' : '') + '></td>'
+                + '<td><input type="' + (isMasked ? 'text' : 'number') + '" step="any" min="0" class="alert-input alert-shares" aria-label="持仓数量" placeholder="数量" value="' + (isMasked && sharesVal !== '' ? '***' : escapeHtml(sharesVal)) + '" ' + (isMasked ? 'disabled' : '') + '></td>'
+                + '<td><input type="' + (isMasked ? 'text' : 'number') + '" step="any" class="alert-input alert-above" aria-label="高于目标价" placeholder="未设置" value="' + (isMasked && aboveVal !== '' ? '***' : escapeHtml(aboveVal)) + '" ' + (isMasked ? 'disabled' : '') + '></td>'
+                + '<td><input type="' + (isMasked ? 'text' : 'number') + '" step="any" class="alert-input alert-below" aria-label="低于目标价" placeholder="未设置" value="' + (isMasked && belowVal !== '' ? '***' : escapeHtml(belowVal)) + '" ' + (isMasked ? 'disabled' : '') + '></td>'
+                + '<td><input type="' + (isMasked ? 'text' : 'number') + '" step="any" class="alert-input alert-pct" aria-label="单日波动幅度" placeholder="未设置" value="' + (isMasked && pctVal !== '' ? '***' : escapeHtml(pctVal)) + '" ' + (isMasked ? 'disabled' : '') + '></td>'
+                + '<td><input type="' + (isMasked ? 'text' : 'number') + '" step="any" min="0" class="alert-input alert-rapid" aria-label="短时异动幅度" placeholder="默认3.0%" value="' + (isMasked && rapidVal !== '' ? '***' : escapeHtml(rapidVal)) + '" ' + (isMasked ? 'disabled' : '') + '></td>'
+                + '<td style="text-align: center;"><label class="switch"><input type="checkbox" class="alert-enabled" role="switch" aria-label="' + displayName + ' 预警开关" aria-checked="' + (isEnabled ? 'true' : 'false') + '" ' + (isEnabled ? 'checked' : '') + '><span class="slider"></span></label></td>'
                 + '</tr>';
               totalCount++;
             }
@@ -1426,8 +1472,10 @@ export function getSettingsWebviewHtml(
             for (var k = 0; k < alertInputs.length; k++) {
               alertInputs[k].addEventListener('input', function() {
                 updateAlertRuleFromRow(tr);
-                clearTimeout(alertSaveTimer);
-                alertSaveTimer = setTimeout(function() {
+                if (alertSaveTimers[key]) {
+                  clearTimeout(alertSaveTimers[key]);
+                }
+                alertSaveTimers[key] = setTimeout(function() {
                   sendAlertRuleForRow(tr);
                   showToast('⚡ 预警规则已保存');
                 }, 500);

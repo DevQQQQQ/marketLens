@@ -6,17 +6,22 @@ import type { WatchlistTreeElement } from "./ui/watchlistProvider.ts";
 import { StatusBar } from "./ui/statusBar.ts";
 import type { MarketLensConfig, MarketItem, WatchlistConfig, AssetType } from "./types/index.ts";
 import { GLOBAL_STATE_QUOTE_CACHE_KEY } from "./types/index.ts";
-import { normalizeSymbolKey, isFundGroupName } from "./utils/symbolHelper.ts";
+import { isFundGroupName, resolveGroupSection } from "./utils/sectionResolve.ts";
+import { extractTargetsFromWatchlist } from "./utils/targetExtract.ts";
+import { extractStatusBarQuotes } from "./utils/statusBarQuotes.ts";
+import { pruneQuoteCache } from "./utils/quoteCache.ts";
+import { extractHoldingQuotes } from "./utils/holdingQuotes.ts";
+import { normalizeSymbolKey } from "./utils/symbolIdentity.ts";
 import { logger, describeForLog } from "./utils/logger.ts";
 import { isAShareMarketOpen, isHKMarketOpen, isUSMarketOpen, evaluateAdaptiveThrottle, shouldSkipMarketPolling, isHolidayCalendarReliable } from "./utils/marketHours.ts";
 import { readConfig } from "./utils/config.ts";
 
-import { extractTargetsFromWatchlist, extractStatusBarQuotes, pruneQuoteCache, extractHoldingQuotes, resolveGroupSection } from "./utils/symbolHelper.ts";
+
 import { computePortfolioSummary, setLiveFxRates, type PortfolioSummary, type LiveFxRates } from "./utils/portfolio.ts";
 import { refreshPortfolioHudIfVisible } from "./ui/portfolioHud.ts";
 import { AlertManager } from "./services/alertManager.ts";
 import { canEmitUserFeedback } from "./utils/maskState.ts";
-import { stripProxyCredentials } from "./services/network.ts";
+import { stripProxyCredentials } from "./utils/proxyUrl.ts";
 import { checkAndTriggerIpoReminder } from "./services/ipoService.ts";
 
 export interface SchedulerContext {
@@ -39,9 +44,20 @@ export class RefreshScheduler implements vscode.Disposable {
   private retryCount = 0;
   private readonly MAX_RETRY_COUNT = 2;
   private readonly RETRY_DELAY_MS = 300;
+  // 强制刷新意图的持久载体：在飞轮询期间收到强刷请求时置位，当前轮结束后由 finally 补跑。
+  // 与「仅 300ms×2 的 retryTimer 窗口」不同，它不会因窗口耗尽而静默丢弃用户意图（P2-3）。
+  private pendingForceRefresh = false;
   private hasLoadedInitialQuotes = false;
   private isRefreshing = false;
   private persistTimer: ReturnType<typeof setTimeout> | undefined;
+  /**
+   * 行情快照「最晚必须落盘」的截止时刻。`schedulePersistQuoteCache` 采用 3s 去抖，
+   * 但 7×24 加密标的持续变动会反复重置 timer、使 3s 永远不触发，快照只在 dispose 兜底落盘，
+   * 进程崩溃即丢失整段会话快照。这里锁定一个首次进入防抖窗口时的截止时刻，
+   * 到点后即使仍在高频刷新也强制落盘一次，把「崩溃损失」钳制在一个有界窗口内（P3-1）。
+   */
+  private persistDeadline = 0;
+  private static readonly MAX_PERSIST_DELAY_MS = 15000;
   /**
    * 终止标志：dispose() 之后永久为 true。
    *
@@ -63,6 +79,10 @@ export class RefreshScheduler implements vscode.Disposable {
   // 代理不可达板块挂起管理
   private readonly proxySuspendedSections = new Set<"binance" | "alpha">();
   private readonly consecutiveProxyFailures: Record<"binance" | "alpha", number> = { binance: 0, alpha: 0 };
+  // 挂起必须带 TTL（§5.5 禁止永久黑名单）：代理故障通常是临时的，无限期挂起会让板块在
+  // 用户修好代理后仍被永久跳过，除非手动强制刷新。TTL 到期后下一轮自动重新探活。
+  private readonly proxySuspendedAt = new Map<"binance" | "alpha", number>();
+  public readonly PROXY_SUSPENSION_TTL_MS = 10 * 60 * 1000;
 
   // 在线实时汇率低频后台刷新（TTL 内只拉一次；失败也计入 TTL，避免离线时每次刷新都打网）
   private readonly fxRateFetcher?: (() => Promise<LiveFxRates | undefined>) | undefined;
@@ -73,6 +93,8 @@ export class RefreshScheduler implements vscode.Disposable {
   public readonly alertManager: AlertManager;
   private consecutiveTencentFailures = 0;
   private tencentFailedSections: string[] = [];
+  private consecutiveCryptoFailures = 0;
+  private cryptoFailedSections: string[] = [];
 
   private readonly marketManager: MarketManager;
   private readonly treeProvider: WatchlistProvider;
@@ -131,20 +153,39 @@ export class RefreshScheduler implements vscode.Disposable {
   }
 
   public isProxySuspended(section: "binance" | "alpha"): boolean {
-    return this.proxySuspendedSections.has(section);
+    if (!this.proxySuspendedSections.has(section)) {
+      return false;
+    }
+    if (this.hasProxySuspensionExpired(section)) {
+      // TTL 到期惰性清理：清掉 set 与时间戳，下一轮探活恢复自动轮询。
+      this.proxySuspendedSections.delete(section);
+      this.proxySuspendedAt.delete(section);
+      return false;
+    }
+    return true;
+  }
+
+  /** 挂起是否已过 TTL：过期的挂起在下一次 isProxySuspended 探测时被惰性清除 */
+  private hasProxySuspensionExpired(section: "binance" | "alpha"): boolean {
+    const suspendedAt = this.proxySuspendedAt.get(section);
+    if (suspendedAt === undefined) return true;
+    return Date.now() - suspendedAt >= this.PROXY_SUSPENSION_TTL_MS;
   }
 
   public setProxySuspended(section: "binance" | "alpha", suspended: boolean): void {
     if (suspended) {
       this.proxySuspendedSections.add(section);
+      this.proxySuspendedAt.set(section, Date.now());
     } else {
       this.proxySuspendedSections.delete(section);
+      this.proxySuspendedAt.delete(section);
       this.consecutiveProxyFailures[section] = 0;
     }
   }
 
   public clearProxySuspensions(): void {
     this.proxySuspendedSections.clear();
+    this.proxySuspendedAt.clear();
     this.consecutiveProxyFailures.binance = 0;
     this.consecutiveProxyFailures.alpha = 0;
   }
@@ -256,11 +297,25 @@ export class RefreshScheduler implements vscode.Disposable {
    */
   public schedulePersistQuoteCache(): void {
     if (!this.globalState || this.disposed) return;
+    const now = Date.now();
     if (this.persistTimer) {
+      // 持续报价反复重置去抖、已逼近「最晚落盘」截止 → 立即落盘并复位窗口，
+      // 避免 7×24 加密标的让 3s timer 永不触发、快照只靠 dispose 兜底（P3-1）。
+      if (this.persistDeadline > 0 && now >= this.persistDeadline) {
+        clearTimeout(this.persistTimer);
+        this.persistTimer = undefined;
+        this.persistDeadline = 0;
+        void this.flushPersistQuoteCache();
+        return;
+      }
       clearTimeout(this.persistTimer);
+    } else {
+      // 首次进入防抖窗口：锁定截止时刻
+      this.persistDeadline = now + RefreshScheduler.MAX_PERSIST_DELAY_MS;
     }
     this.persistTimer = setTimeout(() => {
       this.persistTimer = undefined;
+      this.persistDeadline = 0;
       void this.flushPersistQuoteCache();
     }, 3000);
   }
@@ -273,6 +328,7 @@ export class RefreshScheduler implements vscode.Disposable {
       clearTimeout(this.persistTimer);
       this.persistTimer = undefined;
     }
+    this.persistDeadline = 0;
     if (!this.globalState) return;
     try {
       const serialized: Record<string, MarketItem> = {};
@@ -328,7 +384,11 @@ export class RefreshScheduler implements vscode.Disposable {
     }
 
     try {
-      const quotes = await this.marketManager.pollAll(
+      // 失效抑制 TTL 内重新添加的标的立即重试：清除这些标的的临时抑制与失败计数，
+      // 避免「删标的后 10 分钟内重新添加 → 最长 10 分钟无行情、只能手动强刷」的静默卡死（P2-4）。
+      this.marketManager.clearInvalidForSymbols(targets.cryptos, targets.bscTokens);
+
+      const { quotes } = await this.marketManager.pollAll(
         targets,
         { mode: config.aShare.networkMode, proxyUrl: config.aShare.proxyUrl },
         { mode: config.hkStock.networkMode, proxyUrl: config.hkStock.proxyUrl },
@@ -497,19 +557,24 @@ export class RefreshScheduler implements vscode.Disposable {
     }
 
     if (this.isRefreshing) {
-      // 强制全量刷新覆盖一切分组意图：即便已排队分组重试也可升级接管，避免用户操作被静默丢弃
-      if (forceRefreshAll && this.retryCount < this.MAX_RETRY_COUNT && (!this.retryTimer || !this.retryIsForce)) {
-        if (this.retryTimer) {
-          clearTimeout(this.retryTimer);
+      // 强制刷新意图绝不静默丢弃：即便重试窗口（retryCount × RETRY_DELAY_MS ≈ 600ms）在长在飞
+      // 轮询（弱网下 pollAll 可持续 10s+）中被耗尽，也先持久记为「待执行」，当前轮结束后由
+      // finally 补跑（P2-3）。retryTimer 仅作「尽早接管」的尽力而为，不再是意图的唯一载体。
+      if (forceRefreshAll) {
+        this.pendingForceRefresh = true;
+        if (this.retryCount < this.MAX_RETRY_COUNT && (!this.retryTimer || !this.retryIsForce)) {
+          if (this.retryTimer) {
+            clearTimeout(this.retryTimer);
+          }
+          this.retryCount++;
+          this.retryIsForce = true;
+          // 若当前已有刷新在执行，延迟 300ms 再次触发一次强制刷新
+          this.retryTimer = setTimeout(() => {
+            this.retryTimer = undefined;
+            this.retryIsForce = false;
+            void this.refresh(true, customWatchlist);
+          }, this.RETRY_DELAY_MS);
         }
-        this.retryCount++;
-        this.retryIsForce = true;
-        // 若当前已有刷新在执行，延迟 300ms 再次触发一次强制刷新
-        this.retryTimer = setTimeout(() => {
-          this.retryTimer = undefined;
-          this.retryIsForce = false;
-          void this.refresh(true, customWatchlist);
-        }, this.RETRY_DELAY_MS);
       }
       return;
     }
@@ -526,7 +591,7 @@ export class RefreshScheduler implements vscode.Disposable {
         this.marketManager.clearInvalidCache();
       }
       const targets = this.extractTargets(config, undefined, forceAll);
-      const quotes  = await this.marketManager.pollAll(
+      const { quotes, failedTencentSections, failedCryptoSections } = await this.marketManager.pollAll(
         targets,
         { mode: config.aShare.networkMode, proxyUrl: config.aShare.proxyUrl },
         { mode: config.hkStock.networkMode, proxyUrl: config.hkStock.proxyUrl },
@@ -554,17 +619,25 @@ export class RefreshScheduler implements vscode.Disposable {
 
       // 评估 Binance 与 Alpha 代理健康与挂起状态
       let proxySuspensionChanged = false;
-      if (targets.cryptos.length > 0) {
-        const hasCrypto = quotes.some((q) => q.type === "CRYPTO");
+      // 只有真正请求了 Binance 币对时才评估其健康度：cryptos 里可能全是 safetrade: 标的，
+      // 此时 Binance 根本没发出请求，把它算成「连续失败」会误判代理故障并挂起板块。
+      const binanceTargets = targets.cryptos.filter((s) => !/^safetrade:/i.test(s));
+      if (binanceTargets.length > 0) {
+        // 必须按数据源判定，不能只看 type==="CRYPTO"：SafeTrade 也产出 type "CRYPTO"，
+        // 当 Binance 挂掉而 SafeTrade 正常时，只看 type 会把 Binance 的失败计数清零，
+        // 导致代理故障永远不会被识别为挂起（两个板块共用同一代理，却各自判定健康度）。
+        const hasCrypto = quotes.some((q) => q.dataSource === "Binance");
         if (hasCrypto) {
           this.consecutiveProxyFailures.binance = 0;
           if (this.proxySuspendedSections.delete("binance")) {
+            this.proxySuspendedAt.delete("binance");
             proxySuspensionChanged = true;
           }
         } else if (config.binance.networkMode !== "direct") {
           this.consecutiveProxyFailures.binance++;
           if (this.consecutiveProxyFailures.binance >= 2 && !this.proxySuspendedSections.has("binance")) {
             this.proxySuspendedSections.add("binance");
+            this.proxySuspendedAt.set("binance", Date.now());
             proxySuspensionChanged = true;
             logger.warn("[RefreshScheduler] Binance 代理连续 2 次连接不可达，已进入挂起暂停状态");
           }
@@ -576,12 +649,14 @@ export class RefreshScheduler implements vscode.Disposable {
         if (hasAlpha) {
           this.consecutiveProxyFailures.alpha = 0;
           if (this.proxySuspendedSections.delete("alpha")) {
+            this.proxySuspendedAt.delete("alpha");
             proxySuspensionChanged = true;
           }
         } else if (config.alpha.networkMode !== "direct") {
           this.consecutiveProxyFailures.alpha++;
           if (this.consecutiveProxyFailures.alpha >= 2 && !this.proxySuspendedSections.has("alpha")) {
             this.proxySuspendedSections.add("alpha");
+            this.proxySuspendedAt.set("alpha", Date.now());
             proxySuspensionChanged = true;
             logger.warn("[RefreshScheduler] Alpha 代理连续 2 次连接不可达，已进入挂起暂停状态");
           }
@@ -598,13 +673,24 @@ export class RefreshScheduler implements vscode.Disposable {
 
       const polledTencent =
         targets.funds.length + targets.aShares.length + targets.hkStocks.length + targets.usStocks.length > 0;
-      const failedTencentSections = this.marketManager.getLastTencentFailedSections?.() ?? [];
       if (failedTencentSections.length > 0) {
         this.consecutiveTencentFailures++;
         this.tencentFailedSections = failedTencentSections;
       } else if (polledTencent) {
         this.consecutiveTencentFailures = 0;
         this.tencentFailedSections = [];
+      }
+
+      // 加密/链上通道（走代理）与腾讯通道（直连）故障域不同，必须分开计数与展示：
+      // 合在一起会把「代理挂了」误报成「腾讯行情通道异常」，且只挂一边时两个计数会互相清零，
+      // 导致故障永远达不到告警阈值。直连模式下 Binance/Alpha 整体不可用原本完全无感知。
+      const polledCrypto = targets.cryptos.length + targets.bscTokens.length > 0;
+      if (failedCryptoSections.length > 0) {
+        this.consecutiveCryptoFailures++;
+        this.cryptoFailedSections = failedCryptoSections;
+      } else if (polledCrypto) {
+        this.consecutiveCryptoFailures = 0;
+        this.cryptoFailedSections = [];
       }
 
       if (quotes.length > 0) {
@@ -693,7 +779,18 @@ export class RefreshScheduler implements vscode.Disposable {
       logger.error("全量刷新失败", err);
     } finally {
       this.isRefreshing = false;
-      if (!this.disposed) {
+      // 在飞轮询期间排队的强制刷新：当前轮结束立即补跑，绝不丢失 forceAll / 清挂起 / 清失效抑制意图
+      if (this.pendingForceRefresh) {
+        this.pendingForceRefresh = false;
+        if (this.retryTimer !== undefined) {
+          clearTimeout(this.retryTimer);
+          this.retryTimer = undefined;
+          this.retryIsForce = false;
+        }
+        if (!this.disposed) {
+          void this.refresh(true);
+        }
+      } else if (!this.disposed) {
         this.scheduleNextTick();
       }
     }
@@ -737,7 +834,7 @@ export class RefreshScheduler implements vscode.Disposable {
       }
 
       const targets = this.extractTargets(config, group.groupName, true);
-      const quotes  = await this.marketManager.pollAll(
+      const { quotes } = await this.marketManager.pollAll(
         targets,
         { mode: config.aShare.networkMode, proxyUrl: config.aShare.proxyUrl },
         { mode: config.hkStock.networkMode, proxyUrl: config.hkStock.proxyUrl },
@@ -791,6 +888,11 @@ export class RefreshScheduler implements vscode.Disposable {
         this.schedulePersistQuoteCache();
       }
 
+      // 失效抑制修剪：分组刷新同样要清理已删标的的抑制条目，避免 autoRefresh=false 时长期滞留。
+      // 用全量 watchlist 派生目标（而非分组定向目标），避免误剪其他分组仍在自选的标的。
+      const fullTargets = extractTargetsFromWatchlist(config.watchlist);
+      this.marketManager.pruneInvalidCaches(fullTargets.cryptos, fullTargets.bscTokens);
+
       // 评估价格预警与剧烈波动
       this.alertManager.checkQuotes(quotes, config);
 
@@ -838,6 +940,7 @@ export class RefreshScheduler implements vscode.Disposable {
       this.consecutiveNetworkFailures >= 2 && config.autoRefresh ? Math.round(delay / 1000) : 0
     );
     this.statusBar.setTencentStatus?.(this.consecutiveTencentFailures, this.tencentFailedSections);
+    this.statusBar.setCryptoStatus?.(this.consecutiveCryptoFailures, this.cryptoFailedSections);
 
     // 如果关闭了自动刷新，则不调度下一次轮询
     if (!config.autoRefresh) {
@@ -881,9 +984,12 @@ export class RefreshScheduler implements vscode.Disposable {
     this.consecutiveNetworkFailures = 0;
     this.consecutiveTencentFailures = 0;
     this.tencentFailedSections = [];
+    this.consecutiveCryptoFailures = 0;
+    this.cryptoFailedSections = [];
     this.clearProxySuspensions();
     this.statusBar.setNetworkBackoff?.(0, 0);
     this.statusBar.setTencentStatus?.(0, []);
+    this.statusBar.setCryptoStatus?.(0, []);
   }
 
   public dispose(): void {

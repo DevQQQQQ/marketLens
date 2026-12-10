@@ -19,7 +19,7 @@ export function getPanoramaHtml(options: PanoramaHtmlOptions): string {
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${cspSource} 'unsafe-inline'; script-src 'nonce-${nonce}'; img-src ${cspSource} data:; font-src ${cspSource};">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${cspSource} 'unsafe-inline'; script-src 'nonce-${nonce}'; img-src ${cspSource} data:; font-src ${cspSource}; object-src 'none'; worker-src 'none'; base-uri 'none'; form-action 'none';">
   <title>MarketLens 行情中心</title>
   <style>
     :root {
@@ -262,6 +262,13 @@ export function getPanoramaHtml(options: PanoramaHtmlOptions): string {
     }
     .tag-up { background: var(--up-bg); color: var(--up-color); }
     .tag-down { background: var(--down-bg); color: var(--down-color); }
+    .theme-table { width: 100%; border-collapse: collapse; font-size: 12px; }
+    .theme-table th { text-align: left; font-weight: 600; color: var(--muted-color); padding: 6px 8px; border-bottom: 1px solid rgba(255, 255, 255, 0.12); }
+    .theme-table th.num, .theme-table td.num { text-align: right; font-variant-numeric: tabular-nums; }
+    .theme-table td { padding: 7px 8px; border-bottom: 1px solid rgba(255, 255, 255, 0.06); }
+    .theme-table tr:hover td { background: rgba(255, 255, 255, 0.04); }
+    .theme-name { font-weight: 600; }
+    .theme-sub { color: var(--muted-color); font-size: 10px; margin-top: 2px; }
     .market-status-pill {
       display: inline-flex;
       align-items: center;
@@ -285,13 +292,14 @@ export function getPanoramaHtml(options: PanoramaHtmlOptions): string {
     <div class="header-title">
       <span>⚡ MarketLens 行情中心</span>
     </div>
-    <div class="tabs">
-      <button class="tab-btn" data-tab="global">全球</button>
-      <button class="tab-btn active" data-tab="ashare">A 股</button>
-      <button class="tab-btn" data-tab="hk">港股</button>
-      <button class="tab-btn" data-tab="us">美股</button>
-      <button class="tab-btn" data-tab="fund">基金</button>
-      <button class="tab-btn" data-tab="crypto">加密货币</button>
+    <div class="tabs" role="tablist" aria-label="行情板块切换">
+      <button class="tab-btn" role="tab" id="tab-btn-global" aria-controls="tab-global" aria-selected="false" data-tab="global">全球</button>
+      <button class="tab-btn active" role="tab" id="tab-btn-ashare" aria-controls="tab-ashare" aria-selected="true" data-tab="ashare">A 股</button>
+      <button class="tab-btn" role="tab" id="tab-btn-hk" aria-controls="tab-hk" aria-selected="false" data-tab="hk">港股</button>
+      <button class="tab-btn" role="tab" id="tab-btn-us" aria-controls="tab-us" aria-selected="false" data-tab="us">美股</button>
+      <button class="tab-btn" role="tab" id="tab-btn-fund" aria-controls="tab-fund" aria-selected="false" data-tab="fund">基金</button>
+      <button class="tab-btn" role="tab" id="tab-btn-crypto" aria-controls="tab-crypto" aria-selected="false" data-tab="crypto">加密货币</button>
+      <button class="tab-btn" role="tab" id="tab-btn-theme" aria-controls="tab-theme" aria-selected="false" data-tab="theme">主题对照</button>
     </div>
     <div class="refresh-info">
       <span id="updateTime">正在同步最新行情...</span>
@@ -300,7 +308,7 @@ export function getPanoramaHtml(options: PanoramaHtmlOptions): string {
   </div>
 
   <!-- A 股 Tab -->
-  <div id="tab-ashare" class="tab-content active">
+  <div id="tab-ashare" class="tab-content active" role="tabpanel" aria-labelledby="tab-btn-ashare" tabindex="0">
     <div class="grid-row">
       <!-- 涨跌分布 -->
       <div class="card">
@@ -308,7 +316,7 @@ export function getPanoramaHtml(options: PanoramaHtmlOptions): string {
           <span>A 股涨跌分布</span>
           <span class="badge" id="ashareTurnover">两市成交 --</span>
         </div>
-        <div id="distributionSvgBox" style="flex:1; display:flex; align-items:center;">
+        <div id="distributionSvgBox" role="img" aria-label="A股涨跌分布图" style="flex:1; display:flex; align-items:center;">
           <div style="text-align:center; width:100%; color:#888; font-size:12px;">加载涨跌梯度中...</div>
         </div>
       </div>
@@ -349,7 +357,7 @@ export function getPanoramaHtml(options: PanoramaHtmlOptions): string {
   </div>
 
   <!-- 全球 Tab -->
-  <div id="tab-global" class="tab-content">
+  <div id="tab-global" class="tab-content" role="tabpanel" aria-labelledby="tab-btn-global" tabindex="0">
     <div class="card" style="margin-bottom:16px;">
       <div class="card-title">
         <span>🌐 全球核心股指概览</span>
@@ -381,7 +389,7 @@ export function getPanoramaHtml(options: PanoramaHtmlOptions): string {
   </div>
 
   <!-- 港股 Tab -->
-  <div id="tab-hk" class="tab-content">
+  <div id="tab-hk" class="tab-content" role="tabpanel" aria-labelledby="tab-btn-hk" tabindex="0">
     <div class="card" style="margin-bottom:16px;">
       <div class="card-title">
         <span>🇭🇰 港股核心宽基指数</span>
@@ -406,7 +414,7 @@ export function getPanoramaHtml(options: PanoramaHtmlOptions): string {
   </div>
 
   <!-- 美股 Tab -->
-  <div id="tab-us" class="tab-content">
+  <div id="tab-us" class="tab-content" role="tabpanel" aria-labelledby="tab-btn-us" tabindex="0">
     <div class="card" style="margin-bottom:16px;">
       <div class="card-title">
         <span>🇺🇸 美股核心基准指数</span>
@@ -431,7 +439,7 @@ export function getPanoramaHtml(options: PanoramaHtmlOptions): string {
   </div>
 
   <!-- 基金 Tab -->
-  <div id="tab-fund" class="tab-content">
+  <div id="tab-fund" class="tab-content" role="tabpanel" aria-labelledby="tab-btn-fund" tabindex="0">
     <div class="card" style="margin-bottom:16px;">
       <div class="card-title">
         <span>🧭 核心宽基与主题 ETF 速览</span>
@@ -456,7 +464,7 @@ export function getPanoramaHtml(options: PanoramaHtmlOptions): string {
   </div>
 
   <!-- 加密货币 Tab -->
-  <div id="tab-crypto" class="tab-content">
+  <div id="tab-crypto" class="tab-content" role="tabpanel" aria-labelledby="tab-btn-crypto" tabindex="0">
     <div class="grid-row" style="margin-bottom:16px;">
       <!-- 恐慌与贪婪仪表盘 -->
       <div class="card">
@@ -464,7 +472,7 @@ export function getPanoramaHtml(options: PanoramaHtmlOptions): string {
           <span>加密市场宏观情绪</span>
           <span class="badge">Alternative.me</span>
         </div>
-        <div id="fearGreedSvgBox" style="flex:1; display:flex; flex-direction:column; justify-content:center; align-items:center;">
+        <div id="fearGreedSvgBox" role="img" aria-label="加密市场恐慌与贪婪指数仪表盘" style="flex:1; display:flex; flex-direction:column; justify-content:center; align-items:center;">
           <div style="color:#888; font-size:12px;">加载情绪指数中...</div>
         </div>
         <div id="fearGreedHistory" style="margin-top:10px; font-size:11px; color:#888; line-height:1.6; border-top:1px solid var(--border); padding-top:8px;"></div>
@@ -508,6 +516,30 @@ export function getPanoramaHtml(options: PanoramaHtmlOptions): string {
     </div>
   </div>
 
+  <!-- 主题对照 Tab -->
+  <div id="tab-theme" class="tab-content" role="tabpanel" aria-labelledby="tab-btn-theme" tabindex="0">
+    <div class="card">
+      <div class="card-title">
+        <span>A 股 – 美股 同主题涨跌对照</span>
+        <span class="badge">A 股: 行业板块指数 ｜ 美股: 代表股总市值加权</span>
+      </div>
+      <table class="theme-table">
+        <thead>
+          <tr>
+            <th>主题</th>
+            <th class="num">A 股</th>
+            <th class="num">美股</th>
+            <th class="num">差值 (A − 美)</th>
+          </tr>
+        </thead>
+        <tbody id="themeTableBody">
+          <tr><td colspan="4" style="color:#888; padding:12px 8px;">正在拉取两地主题行情...</td></tr>
+        </tbody>
+      </table>
+      <div style="margin-top:10px; font-size:11px; color:#888; border-top:1px solid var(--border); padding-top:8px;">💡 美股侧由该主题 4~5 只代表股按总市值加权合成；任一侧数据缺失时不计算差值，不以 0 代替。</div>
+    </div>
+  </div>
+
   <script nonce="${nonce}">
     const vscode = acquireVsCodeApi();
 
@@ -515,24 +547,61 @@ export function getPanoramaHtml(options: PanoramaHtmlOptions): string {
     let currentColorScheme = '${colorScheme}';
     let tabDataStore = {};
 
-    // Tab 切换逻辑
-    document.querySelectorAll('.tab-btn').forEach(btn => {
-      btn.addEventListener('click', () => {
-        const tab = btn.getAttribute('data-tab');
-        if (tab === currentTab) return;
-        currentTab = tab;
+    // Tab 切换逻辑（ARIA tabs 模式：roving tabindex + 方向键导航）
+    const tabButtons = Array.from(document.querySelectorAll('.tab-btn'));
 
-        document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
-        btn.classList.add('active');
+    function activateTab(tab, btn) {
+      if (tab === currentTab && btn) {
+        // 已激活的 tab 被再次点击时仅聚焦，不重复发消息
+        btn.focus();
+        return;
+      }
+      currentTab = tab;
 
-        document.querySelectorAll('.tab-content').forEach(c => c.classList.remove('active'));
-        const target = document.getElementById('tab-' + tab);
-        if (target) target.classList.add('active');
-
-        // 发送通知给后端按需拉取
-        vscode.postMessage({ command: 'switchTab', tab });
-        renderCurrentTab();
+      tabButtons.forEach((b) => {
+        const active = b === btn;
+        b.classList.toggle('active', active);
+        b.setAttribute('aria-selected', active ? 'true' : 'false');
+        b.tabIndex = active ? 0 : -1;
       });
+
+      document.querySelectorAll('.tab-content').forEach((c) => c.classList.remove('active'));
+      const target = document.getElementById('tab-' + tab);
+      if (target) target.classList.add('active');
+
+      // 发送通知给后端按需拉取
+      vscode.postMessage({ command: 'switchTab', tab });
+      renderCurrentTab();
+      if (btn) btn.focus();
+    }
+
+    // 初始化：仅激活 tab 保留在 Tab 序，其余移除，符合 ARIA tabs 键盘模式
+    tabButtons.forEach((b) => {
+      const active = b.classList.contains('active');
+      b.setAttribute('aria-selected', active ? 'true' : 'false');
+      b.tabIndex = active ? 0 : -1;
+    });
+
+    const tabList = document.querySelector('.tabs');
+    tabList.addEventListener('click', (e) => {
+      const el = e.target instanceof Element ? e.target : null;
+      const btn = el ? el.closest('.tab-btn') : null;
+      if (!btn) return;
+      activateTab(btn.getAttribute('data-tab'), btn);
+    });
+
+    tabList.addEventListener('keydown', (e) => {
+      const currentIndex = tabButtons.findIndex((b) => b.classList.contains('active'));
+      let nextIndex = -1;
+      if (e.key === 'ArrowRight') nextIndex = (currentIndex + 1) % tabButtons.length;
+      else if (e.key === 'ArrowLeft') nextIndex = (currentIndex - 1 + tabButtons.length) % tabButtons.length;
+      else if (e.key === 'Home') nextIndex = 0;
+      else if (e.key === 'End') nextIndex = tabButtons.length - 1;
+      else return;
+      e.preventDefault();
+      const nextBtn = tabButtons[nextIndex];
+      nextBtn.focus();
+      activateTab(nextBtn.getAttribute('data-tab'), nextBtn);
     });
 
     const refreshBtnEl = document.getElementById('refreshBtn');
@@ -841,10 +910,53 @@ export function getPanoramaHtml(options: PanoramaHtmlOptions): string {
         const wPct = (node.w / totalW * 100).toFixed(4);
         const hPct = (node.h / totalH * 100).toFixed(4);
         return \`
-          <div class="treemap-node" title="\${titleText}" style="left:\${leftPct}%; top:\${topPct}%; width:\${wPct}%; height:\${hPct}%; background:\${bg};">
+          <div class="treemap-node" role="img" tabindex="0" aria-label="\${titleText}" title="\${titleText}" style="left:\${leftPct}%; top:\${topPct}%; width:\${wPct}%; height:\${hPct}%; background:\${bg};">
             <span class="node-name">\${escapeHtml(node.name)}</span>
             <span class="node-change">\${changeSign}\${node.change.toFixed(2)}%</span>
           </div>
+        \`;
+      }).join('');
+    }
+
+    function renderTheme() {
+      const tbody = document.getElementById('themeTableBody');
+      const rows = tabDataStore['theme'] && tabDataStore['theme'].rows;
+      if (!tbody || !rows) return;
+
+      if (rows.length === 0) {
+        tbody.innerHTML = '<tr><td colspan="4" style="color:#888; padding:12px 8px;">暂无主题对照数据</td></tr>';
+        return;
+      }
+
+      // 缺失侧一律显示「—」，不以 0 代替：把「上游没给数」画成 0% 会被误读成「平盘」
+      function pctCell(v) {
+        if (v === null || v === undefined || !isFinite(v)) {
+          return '<span style="color:var(--muted-color)">—</span>';
+        }
+        const color = v >= 0 ? 'var(--up-color)' : 'var(--down-color)';
+        const sign = v >= 0 ? '+' : '';
+        return '<span style="color:' + color + '">' + sign + v.toFixed(2) + '%</span>';
+      }
+
+      tbody.innerHTML = rows.map(row => {
+        const a = row.aShare;
+        const us = row.us;
+        const usSub = us && us.constituents
+          ? us.constituents.map(c => escapeHtml(c.symbol)).join(' / ')
+          : '';
+        return \`
+          <tr>
+            <td>
+              <div class="theme-name">\${escapeHtml(row.name)}</div>
+              \${a ? '<div class="theme-sub">' + escapeHtml(a.name) + '</div>' : ''}
+            </td>
+            <td class="num">\${pctCell(a ? a.change : null)}</td>
+            <td class="num">
+              \${pctCell(us ? us.change : null)}
+              \${usSub ? '<div class="theme-sub">' + usSub + '</div>' : ''}
+            </td>
+            <td class="num">\${pctCell(row.spread === undefined ? null : row.spread)}</td>
+          </tr>
         \`;
       }).join('');
     }
@@ -857,11 +969,20 @@ export function getPanoramaHtml(options: PanoramaHtmlOptions): string {
         case 'us': renderUs(); break;
         case 'fund': renderFund(); break;
         case 'crypto': renderCrypto(); break;
+        case 'theme': renderTheme(); break;
       }
     }
 
+    // resize 高频触发（拖动窗口边缘每帧都发），不节流会把几十上百条 resize 消息
+    // 灌给扩展进程，每次都触发一次完整取数与 treemap 重算。这里做 150ms 防抖：
+    // 停止拖动后才上报最终尺寸，避免中途反复刷新。
+    let resizeTimer = null;
     window.addEventListener('resize', () => {
-      vscode.postMessage({ command: 'resize', width: window.innerWidth, height: window.innerHeight });
+      if (resizeTimer) clearTimeout(resizeTimer);
+      resizeTimer = setTimeout(() => {
+        resizeTimer = null;
+        vscode.postMessage({ command: 'resize', width: window.innerWidth, height: window.innerHeight });
+      }, 150);
     });
 
     vscode.postMessage({ command: 'ready' });

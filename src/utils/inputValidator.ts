@@ -1,7 +1,7 @@
 // src/utils/inputValidator.ts
 // 注意：此处必须显式携带 .ts 扩展名 —— 本模块处于 node:test 类型剥离运行时的加载链路上，
 // 与 src/services/alertManager.ts 保持同一约定；esbuild 打包同样兼容该写法。
-import { inferAShareExchange, isContractAddress } from "./symbolHelper.ts";
+import { inferAShareExchange, isContractAddress } from "./symbolIdentity.ts";
 export { isContractAddress };
 
 export interface ParsedItemInput {
@@ -31,7 +31,7 @@ export function extractContractAddressFromUrl(input: string): string | null {
   // 严格要求右边界：40位 hex 之后绝不能紧跟十六进制字符（杜绝 64 位 tx hash 或 block hash 被截断）
   const evmMatch = trimmed.match(/(?:^|[^0-9a-zA-Z])(0x[0-9a-fA-F]{40})(?![0-9a-fA-F])/);
   if (evmMatch) {
-    return evmMatch[1];
+    return evmMatch[1] ?? null;
   }
   // 2. 匹配常见 DEX/区块链浏览器中的 Solana Base58 地址 (32~44位)
   // 格式如 /solana/<address>, /coin/<address>, /pools/<address>, /token/<address>, /account/<address>
@@ -39,12 +39,12 @@ export function extractContractAddressFromUrl(input: string): string | null {
     /(?:dexscreener\.com\/[^\/]+\/|pump\.fun\/(?:coin\/)?|geckoterminal\.com\/[^\/]+\/pools\/|birdeye\.so\/token\/|gmgn\.ai\/[^\/]+\/token\/|solscan\.io\/(?:token|account)\/)([1-9A-HJ-NP-Za-km-z]{32,44})/i
   );
   if (solanaMatch) {
-    return solanaMatch[1];
+    return solanaMatch[1] ?? null;
   }
   // 3. 通用兜底：URL 路径末尾的 32~44 位 Base58 字符串
   const generalBase58 = trimmed.match(/[\/=]([1-9A-HJ-NP-Za-km-z]{32,44})(?:[\/?#]|$)/);
   if (generalBase58) {
-    return generalBase58[1];
+    return generalBase58[1] ?? null;
   }
   return null;
 }
@@ -134,7 +134,7 @@ export function validateAndParseInput(input: string): { error?: string; parsed?:
   const aShareMatch = trimmed.match(/^(sh|sz|bj)?(\d{6})$/i);
   if (aShareMatch) {
     const prefix = aShareMatch[1] ? aShareMatch[1].toLowerCase() : "";
-    const code = aShareMatch[2];
+    const code = aShareMatch[2] ?? "";
     // 无显式前缀时，按代码段精确推断交易所（沪/深/北），与行情抓取端共用同一规则
     const fullSymbol = prefix ? `${prefix}${code}` : `${inferAShareExchange(code)}${code}`;
 
@@ -197,7 +197,7 @@ export function validateAndParseInput(input: string): { error?: string; parsed?:
   // 美股类股代码（Class A/B/C，如 BRK.B, BRK-B, BF.B, BRK.A, BF.A，标准点号统一规整）
   const usClassMatch = trimmed.match(/^([a-zA-Z]{1,5})[\.\-_/]([a-zA-Z]{1,2})$/);
   if (usClassMatch) {
-    const sym = `${usClassMatch[1].toUpperCase()}.${usClassMatch[2].toUpperCase()}`;
+    const sym = `${(usClassMatch[1] ?? "").toUpperCase()}.${(usClassMatch[2] ?? "").toUpperCase()}`;
     return {
       parsed: {
         symbol: sym,
