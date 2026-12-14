@@ -11,6 +11,7 @@
 
 const fs = require('node:fs');
 const path = require('node:path');
+const { execFileSync } = require('node:child_process');
 
 const rootDir = path.resolve(__dirname, '..');
 const changelogPath = path.join(rootDir, 'CHANGELOG.md');
@@ -28,6 +29,33 @@ function restoreChangelog() {
   }
 }
 
+/**
+ * 切片会把工作区的 CHANGELOG.md 原地截断，而 postpackage 只在 vsce 成功时才会还原。
+ * 若此时 CHANGELOG.md 本身还有未提交改动，打包失败后截断版就会和用户改动混在一起，
+ * 极易被误提交且难以分辨，因此直接拒绝切片。
+ */
+function assertChangelogCommitted() {
+  let status;
+  try {
+    status = execFileSync('git', ['status', '--porcelain', '--', 'CHANGELOG.md'], {
+      cwd: rootDir,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+  } catch (_) {
+    console.warn('[MarketLens] ⚠ 无法通过 git 校验 CHANGELOG.md 状态（非 git 仓库或 git 不可用），继续切片。');
+    return;
+  }
+
+  if (status.trim().length > 0) {
+    console.error(
+      '[MarketLens] ❌ CHANGELOG.md 存在未提交改动，拒绝切片。\n' +
+      '请先提交或还原 CHANGELOG.md；若这是上次打包失败留下的截断版，执行 npm run package:restore 还原全量日志。'
+    );
+    process.exit(1);
+  }
+}
+
 function sliceChangelog(keepVersionCount = 3) {
   if (!fs.existsSync(changelogPath)) {
     console.warn('[MarketLens] ⚠ 未找到 CHANGELOG.md，跳过切片。');
@@ -38,6 +66,8 @@ function sliceChangelog(keepVersionCount = 3) {
   if (fs.existsSync(backupPath)) {
     restoreChangelog();
   }
+
+  assertChangelogCommitted();
 
   const content = fs.readFileSync(changelogPath, 'utf8');
 
@@ -70,11 +100,21 @@ function sliceChangelog(keepVersionCount = 3) {
   }
 
   // 3. 补充尾部友好的全量回溯说明
+  // 仓库地址取自 package.json，避免把占位链接（https://github.com/）打进发布包
+  let repoUrl = 'https://github.com/DevQQQQQ/MarketLens';
+  try {
+    const pkg = JSON.parse(fs.readFileSync(path.join(rootDir, 'package.json'), 'utf8'));
+    const raw = typeof pkg.repository === 'string' ? pkg.repository : pkg.repository && pkg.repository.url;
+    if (typeof raw === 'string' && raw.startsWith('https://github.com/')) {
+      repoUrl = raw.replace(/\.git$/, '').replace(/\/$/, '');
+    }
+  } catch (_) {}
+
   slicedLines.push(
     '',
     '---',
     '',
-    '> 💡 **更早历史版本更新日志**：为保持 VS Code 扩展安装包极致轻量，安装包内置文档仅收录最近 3 个版本的更新详情。若需查阅项目完整历史变更，请移步 [GitHub Releases 页面](https://github.com/) 查阅。',
+    `> 💡 **更早历史版本更新日志**：为保持 VS Code 扩展安装包极致轻量，安装包内置文档仅收录最近 3 个版本的更新详情。若需查阅项目完整历史变更，请移步 [GitHub Releases 页面](${repoUrl}/releases) 查阅。`,
     ''
   );
 

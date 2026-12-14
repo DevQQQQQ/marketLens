@@ -30,3 +30,4 @@ tsconfig.test.json
 
 .CHANGELOG.full.bak
 README.en.md
+pnpm-lock.yaml

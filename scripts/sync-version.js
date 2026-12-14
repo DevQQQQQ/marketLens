@@ -21,6 +21,8 @@ function syncVersion(rootDir = path.resolve(__dirname, '..'), cleanAll = false, 
 	}
 
 	const modifiedFiles = [];
+	// 无法自动修复的漂移：脚本只能报告，不能改盘（缺 CHANGELOG 版本段、语言包键缺失/多余等）
+	const unresolvedDrift = [];
 
 	// 1. 同步 README.md & README.en.md 的 Release Badge
 	const badgePattern = /https:\/\/img\.shields\.io\/badge\/Release-v[0-9A-Za-z_.-]+-blue\.svg/g;
@@ -90,12 +92,16 @@ function syncVersion(rootDir = path.resolve(__dirname, '..'), cleanAll = false, 
 					modifiedFiles.push('CHANGELOG.md');
 				}
 			} else {
-				if (!dryRun) {
-					console.warn(`[MarketLens] ⚠️ Warning: CHANGELOG.md missing entry for v${version} and no [Unreleased] section found.`);
-				}
+				unresolvedDrift.push(
+					`CHANGELOG.md 缺少 ## [${version}] 段，且没有 [Unreleased] 段可供转化`
+				);
 			}
 		}
 	}
+
+	// 3.5 只读校验 package.nls*.json 键集合（不自动补键，避免脚本猜译文）
+	const unresolvedNls = checkNlsKeySets(rootDir);
+	unresolvedDrift.push(...unresolvedNls);
 
 	// 4. 自动扫描并清理 .vsix 安装包（cleanAll 为 true 时清空所有，否则只清空旧版本）
 	const deletedVsix = cleanOldVsix(rootDir, version, cleanAll, dryRun);
@@ -103,8 +109,59 @@ function syncVersion(rootDir = path.resolve(__dirname, '..'), cleanAll = false, 
 	return {
 		version,
 		modifiedFiles,
-		deletedVsix
+		deletedVsix,
+		unresolvedDrift
 	};
+}
+
+/**
+ * 只读校验语言包键集合：
+ * - package.json 中出现的 %key% 占位符必须在 package.nls.json 里有对应键，否则 VS Code 会直接显示原始占位符
+ * - 其他 package.nls.*.json 的键集合必须与基准文件完全一致，防止多语言漏译或残留过期键
+ * 返回问题描述数组；没有任何语言包且 package.json 也不含占位符时返回空数组。
+ */
+function checkNlsKeySets(rootDir = path.resolve(__dirname, '..')) {
+	const issues = [];
+	const pkgText = fs.readFileSync(path.join(rootDir, 'package.json'), 'utf8');
+	const placeholders = [...new Set([...pkgText.matchAll(/%([A-Za-z0-9_.:-]+)%/g)].map((m) => m[1]))];
+
+	const nlsFiles = fs
+		.readdirSync(rootDir)
+		.filter((f) => /^package\.nls(\..+)?\.json$/i.test(f))
+		.sort();
+	const baseName = 'package.nls.json';
+	const baseFile = nlsFiles.find((f) => f.toLowerCase() === baseName);
+
+	if (!baseFile) {
+		if (placeholders.length > 0) {
+			issues.push(`缺少 ${baseName}，但 package.json 引用了 ${placeholders.length} 个 %key% 占位符`);
+		}
+		return issues;
+	}
+
+	const base = JSON.parse(fs.readFileSync(path.join(rootDir, baseFile), 'utf8'));
+	for (const key of placeholders) {
+		if (!(key in base)) {
+			issues.push(`${baseFile} 缺少占位符键 %${key}%`);
+		}
+	}
+
+	for (const file of nlsFiles) {
+		if (file === baseFile) continue;
+		const data = JSON.parse(fs.readFileSync(path.join(rootDir, file), 'utf8'));
+		for (const key of Object.keys(base)) {
+			if (!(key in data)) {
+				issues.push(`${file} 缺少键 ${key}`);
+			}
+		}
+		for (const key of Object.keys(data)) {
+			if (!(key in base)) {
+				issues.push(`${file} 存在基准语言包没有的键 ${key}`);
+			}
+		}
+	}
+
+	return issues;
 }
 
 /**
@@ -147,11 +204,12 @@ function cleanOldVsix(rootDir = path.resolve(__dirname, '..'), currentVersion, c
 if (require.main === module) {
 	try {
 		const cleanAll = process.argv.includes('--clean-all');
-		const dryRun = process.argv.includes('--dry-run');
+		const failOnDrift = process.argv.includes('--fail-on-drift');
 		// --fail-on-drift：只做检查不写盘，一旦发现宣发资产与 package.json 版本不同步，
 		// 立即以非零码退出，使其可以当作发版门禁使用（AGENTS.md §8 发布前检查清单）。
 		// 不加这个开关时，脚本从不因「有漂移」而失败，只会打印 modifiedFiles，极易被误读成门禁已通过。
-		const failOnDrift = process.argv.includes('--fail-on-drift');
+		// 门禁模式强制只读：隐含 --dry-run，避免「检查」顺手写盘/删包后又打印通过。
+		const dryRun = process.argv.includes('--dry-run') || failOnDrift;
 		const result = syncVersion(undefined, cleanAll, dryRun);
 		if (result.modifiedFiles.length > 0) {
 			console.log(`[MarketLens] 🔄 Version synchronized to v${result.version} in: ${result.modifiedFiles.join(', ')}`);
@@ -159,12 +217,18 @@ if (require.main === module) {
 			console.log(`[MarketLens] ✅ All documentation and assets already in sync with v${result.version}`);
 		}
 		if (result.deletedVsix && result.deletedVsix.length > 0) {
-			console.log(`[MarketLens] 🗑️ Cleaned up VSIX package(s): ${result.deletedVsix.join(', ')}`);
+			console.log(
+				`[MarketLens] 🗑️ ${dryRun ? 'Stale VSIX package(s) pending cleanup' : 'Cleaned up VSIX package(s)'}: ${result.deletedVsix.join(', ')}`
+			);
 		}
-		if (failOnDrift && dryRun && result.modifiedFiles.length > 0) {
+		for (const issue of result.unresolvedDrift) {
+			console.error(`[MarketLens] ⚠️ 无法自动修复的漂移: ${issue}`);
+		}
+		const driftItems = [...result.modifiedFiles, ...(result.deletedVsix || []), ...result.unresolvedDrift];
+		if (failOnDrift && driftItems.length > 0) {
 			console.error(
-				`[MarketLens] ❌ Version drift detected (${result.modifiedFiles.length} file(s) out of sync with v${result.version}): ` +
-				`${result.modifiedFiles.join(', ')}. 请先执行 npm run sync-version 再打 tag。`
+				`[MarketLens] ❌ Version drift detected (${driftItems.length} item(s) out of sync with v${result.version}): ` +
+				`${driftItems.join(', ')}. 请先执行 npm run sync-version 再打 tag。`
 			);
 			process.exit(1);
 		}
