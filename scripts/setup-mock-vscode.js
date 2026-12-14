@@ -4,8 +4,13 @@ const path = require('path');
 
 const rootPkgPath = path.resolve(__dirname, '..', 'package.json');
 let extVersion = "1.2.2";
+let contributedCommands = [];
 try {
-  extVersion = JSON.parse(fs.readFileSync(rootPkgPath, 'utf8')).version || "1.2.2";
+  const rootPkg = JSON.parse(fs.readFileSync(rootPkgPath, 'utf8'));
+  extVersion = rootPkg.version || "1.2.2";
+  contributedCommands = (rootPkg.contributes && rootPkg.contributes.commands || [])
+    .map((c) => c && c.command)
+    .filter((id) => typeof id === 'string');
 } catch (_) {}
 
 const targetDir = path.resolve(__dirname, '..', 'node_modules', 'vscode');
@@ -29,6 +34,16 @@ fs.writeFileSync(path.join(targetDir, 'package.json'), JSON.stringify(packageJso
 const cjsContent = `
 const mockConfigStore = new Map();
 const mockCommandStore = new Map();
+const CONTRIBUTED_COMMANDS = new Set(${JSON.stringify(contributedCommands)});
+const mockCallLog = [];
+
+function __recordCall(api, args) {
+  mockCallLog.push({ api, args: args === undefined ? [] : args });
+}
+
+function __getMockCalls() {
+  return mockCallLog.slice();
+}
 
 const mockFiles = new Map();
 let lastDialogUri = { fsPath: "/mock/backup.json", path: "/mock/backup.json", scheme: "file", toString: () => "/mock/backup.json" };
@@ -37,6 +52,7 @@ function __resetMock() {
   mockConfigStore.clear();
   mockCommandStore.clear();
   mockFiles.clear();
+  mockCallLog.length = 0;
   lastDialogUri = { fsPath: "/mock/backup.json", path: "/mock/backup.json", scheme: "file", toString: () => "/mock/backup.json" };
 }
 
@@ -218,15 +234,16 @@ const workspace = {
 };
 
 const window = {
-  async showInformationMessage(msg) { return undefined; },
+  async showInformationMessage(msg) { __recordCall("showInformationMessage", [msg]); return undefined; },
   async showWarningMessage(msg, options, ...items) {
+    __recordCall("showWarningMessage", [msg, options, ...items]);
     if (items && items.length > 0) {
       return items[0];
     }
     return undefined;
   },
-  async showErrorMessage(msg) { return undefined; },
-  async showQuickPick(items) { return undefined; },
+  async showErrorMessage(msg) { __recordCall("showErrorMessage", [msg]); return undefined; },
+  async showQuickPick(items, options) { __recordCall("showQuickPick", [items, options]); return undefined; },
   createQuickPick() {
     const qp = {
       title: "",
@@ -252,6 +269,7 @@ const window = {
       get onDidChangeActive() { return this._onDidChangeActive.event; },
       get onDidChangeSelection() { return this._onDidChangeSelection.event; },
       show() {
+        __recordCall("createQuickPick.show", [{ title: qp.title, items: qp.items }]);
         // 仅「输入型」QuickPick（watchlistOps 会设置 _validateInput）才桥接 showInputBox。
         // 纯展示型 QuickPick（如持仓总账 HUD）在真实 VS Code 中不会弹输入框、也不会立刻 hide，
         // 否则测试里 HUD 一打开就被 onDidHide 回收，无法验证脱敏联动关闭。
@@ -282,12 +300,14 @@ const window = {
     };
     return qp;
   },
-  async showInputBox(options) { return undefined; },
+  async showInputBox(options) { __recordCall("showInputBox", [options]); return undefined; },
   async showSaveDialog(options) {
+    __recordCall("showSaveDialog", [options]);
     lastDialogUri = options?.defaultUri || Uri.file("/mock/backup.json");
     return lastDialogUri;
   },
   async showOpenDialog(options) {
+    __recordCall("showOpenDialog", [options]);
     return [lastDialogUri];
   },
   setStatusBarMessage(msg, timeout) { return new Disposable(); },
@@ -368,9 +388,19 @@ const commands = {
     if (handler) {
       return await handler(...args);
     }
+    // 已在 package.json 声明却没有注册的命令必须炸：静默返回 undefined 会让
+    // 「命令没接上」类的回归在测试里表现为「什么都没发生」而不是失败。
+    // 未声明的 ID（如 workbench.* 内置命令、视图 focus 命令）保持原有静默行为。
+    if (CONTRIBUTED_COMMANDS.has(cmd)) {
+      throw new Error("mock vscode: 命令已在 package.json 声明但未注册 -> " + cmd);
+    }
     return undefined;
   }
 };
+
+function __getRegisteredCommands() {
+  return Array.from(mockCommandStore.keys());
+}
 
 const extensions = {
   getExtension(id) {
@@ -383,7 +413,7 @@ const extensions = {
 const env = {
   openExternal: async () => true,
   clipboard: {
-    writeText: async () => {},
+    writeText: async (text) => { __recordCall("clipboard.writeText", [text]); },
     readText: async () => ""
   }
 };
@@ -409,7 +439,9 @@ module.exports = {
   __setMockConfiguration,
   __getMockConfiguration,
   __setMockFile,
-  __getMockFile
+  __getMockFile,
+  __getRegisteredCommands,
+  __getMockCalls
 };
 `;
 
@@ -437,6 +469,8 @@ export const __setMockConfiguration = cjs.__setMockConfiguration;
 export const __getMockConfiguration = cjs.__getMockConfiguration;
 export const __setMockFile = cjs.__setMockFile;
 export const __getMockFile = cjs.__getMockFile;
+export const __getRegisteredCommands = cjs.__getRegisteredCommands;
+export const __getMockCalls = cjs.__getMockCalls;
 
 export default cjs;
 `;

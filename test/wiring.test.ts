@@ -1449,6 +1449,273 @@ void test("WatchlistOps - 交互向导边界：持仓取消、无持仓清仓提
   }
 });
 
+void test("WatchlistOps.setAlias - 无 node 入口、别名长度校验与落盘失败回显", async () => {
+  (vscode as any).__resetMock();
+  const { WatchlistOps } = await import("../src/watchlistOps.ts");
+  const { readConfig } = await import("../src/utils/config.ts");
+  setMaskSnapshotSource(() => ({ bossKeyActive: false, maskMode: false }));
+
+  const originalPick = vscode.window.showQuickPick;
+  const originalInput = vscode.window.showInputBox;
+  const originalError = vscode.window.showErrorMessage;
+  const originalGetConfiguration = vscode.workspace.getConfiguration;
+  const errors: string[] = [];
+  let rebuilt: unknown;
+
+  try {
+    await vscode.workspace.getConfiguration("marketlens").update(
+      "watchlist",
+      {
+        "A股": [{ symbol: "sh600519", type: "A_SHARE", name: "贵州茅台", alias: "旧别名" }],
+        "美股": [{ symbol: "usAAPL", type: "US_STOCK", name: "苹果" }],
+      },
+      vscode.ConfigurationTarget.Global
+    );
+    const ops = new WatchlistOps({
+      quoteCache: new Map(),
+      rebuildTree: (customWatchlist) => {
+        rebuilt = customWatchlist;
+      },
+    });
+    (vscode.window as any).showErrorMessage = async (msg: string) => {
+      errors.push(msg);
+      return undefined;
+    };
+
+    // 1. 无 node 入口：QuickPick 列出全部标的，选中后写入别名
+    let picked: Array<{ symbol: string; description?: string }> = [];
+    (vscode.window as any).showQuickPick = async (items: Array<{ symbol: string; description?: string }>) => {
+      picked = items;
+      return items.find((i) => i.symbol === "usAAPL");
+    };
+    (vscode.window as any).showInputBox = async (options: any) => {
+      assert.strictEqual(options.value, "", "无别名标的不得预填");
+      assert.strictEqual(options.validateInput("x".repeat(25)), "别名过长（最多 24 个字符）");
+      assert.strictEqual(options.validateInput("x".repeat(24)), null);
+      return "苹果别名";
+    };
+    await ops.setAlias();
+    assert.strictEqual(picked.length, 2, "选择框必须覆盖全部分组的标的");
+    assert.ok(String(picked[0]?.description).includes("别名: 旧别名"), "选择框必须标注已有别名");
+    assert.strictEqual(readConfig().watchlist["美股"]?.[0]?.alias, "苹果别名");
+    assert.ok(rebuilt, "写入配置后必须重建树视图");
+
+    // 2. 落盘失败必须回显错误，不得静默
+    (vscode.workspace as any).getConfiguration = (section?: string) => {
+      const cfg = originalGetConfiguration(section);
+      return {
+        get: (key: string, defaultValue?: unknown) => cfg.get(key, defaultValue),
+        inspect: (key: string) => cfg.inspect(key),
+        update: async () => {
+          throw new Error("模拟写入失败");
+        },
+      };
+    };
+    (vscode.window as any).showQuickPick = async (items: any[]) => items[0];
+    (vscode.window as any).showInputBox = async () => "失败别名";
+    await ops.setAlias();
+    assert.ok(
+      errors.some((e) => e.includes("设置别名失败") && e.includes("模拟写入失败")),
+      `落盘失败必须回显: ${errors.join(" / ")}`
+    );
+  } finally {
+    (vscode.workspace as any).getConfiguration = originalGetConfiguration;
+    (vscode.window as any).showQuickPick = originalPick;
+    (vscode.window as any).showInputBox = originalInput;
+    (vscode.window as any).showErrorMessage = originalError;
+    setMaskSnapshotSource(() => ({ bossKeyActive: false, maskMode: false }));
+    await vscode.workspace
+      .getConfiguration("marketlens")
+      .update("watchlist", undefined, vscode.ConfigurationTarget.Global);
+    (vscode as any).__resetMock();
+  }
+});
+
+void test("WatchlistOps.setHolding - 成本输入校验、输入 0 清仓与落盘失败回显", async () => {
+  (vscode as any).__resetMock();
+  const { readConfig } = await import("../src/utils/config.ts");
+  setMaskSnapshotSource(() => ({ bossKeyActive: false, maskMode: false }));
+
+  const originalInput = vscode.window.showInputBox;
+  const originalError = vscode.window.showErrorMessage;
+  const originalGetConfiguration = vscode.workspace.getConfiguration;
+  const errors: string[] = [];
+
+  try {
+    await vscode.workspace.getConfiguration("marketlens").update(
+      "watchlist",
+      { "A股": [{ symbol: "sh600519", type: "A_SHARE", name: "贵州茅台", cost: 1500, shares: 200 }] },
+      vscode.ConfigurationTarget.Global
+    );
+
+    const item: MarketItem = {
+      id: "sh600519",
+      symbol: "sh600519",
+      name: "贵州茅台",
+      type: "A_SHARE",
+      price: 1800,
+      changePercent: 1.5,
+    };
+    const ops = new WatchlistOps({
+      quoteCache: new Map<string, MarketItem>([["sh600519", item]]),
+      rebuildTree: () => {},
+    });
+    const node = new StockItem(
+      item, "A股", "sh600519", false, false, undefined, "贵州茅台", "greenUpRedDown", 1500, 200
+    );
+    (vscode.window as any).showErrorMessage = async (msg: string) => {
+      errors.push(msg);
+      return undefined;
+    };
+
+    // 1. 成本输入校验 + 输入 0 清除持仓
+    (vscode.window as any).showInputBox = async (options: any) => {
+      assert.strictEqual(options.validateInput(""), null, "留空必须放行");
+      assert.strictEqual(options.validateInput("0"), null, "0 表示清除持仓，必须放行");
+      assert.strictEqual(options.validateInput("-5"), "请输入合法的非负有效数字");
+      assert.strictEqual(options.validateInput("abc"), "请输入合法的非负有效数字");
+      return "0";
+    };
+    await ops.setHolding(node);
+    const cleared = readConfig().watchlist["A股"]?.[0];
+    assert.strictEqual(cleared?.cost, undefined, "输入 0 必须清除成本");
+    assert.strictEqual(cleared?.shares, undefined, "输入 0 必须清除数量");
+
+    // 2. 落盘失败必须回显错误，不得静默
+    (vscode.workspace as any).getConfiguration = (section?: string) => {
+      const cfg = originalGetConfiguration(section);
+      return {
+        get: (key: string, defaultValue?: unknown) => cfg.get(key, defaultValue),
+        inspect: (key: string) => cfg.inspect(key),
+        update: async () => {
+          throw new Error("模拟写入失败");
+        },
+      };
+    };
+    (vscode.window as any).showInputBox = async () => "0";
+    await ops.setHolding(node);
+    assert.ok(
+      errors.some((e) => e.includes("清除持仓失败") && e.includes("模拟写入失败")),
+      `清仓落盘失败必须回显: ${errors.join(" / ")}`
+    );
+  } finally {
+    (vscode.workspace as any).getConfiguration = originalGetConfiguration;
+    (vscode.window as any).showInputBox = originalInput;
+    (vscode.window as any).showErrorMessage = originalError;
+    setMaskSnapshotSource(() => ({ bossKeyActive: false, maskMode: false }));
+    await vscode.workspace
+      .getConfiguration("marketlens")
+      .update("watchlist", undefined, vscode.ConfigurationTarget.Global);
+    (vscode as any).__resetMock();
+  }
+});
+
+void test("WatchlistOps.setAlert - 清除与保存预警的落盘失败必须回显", async () => {
+  (vscode as any).__resetMock();
+  const { readConfig } = await import("../src/utils/config.ts");
+  setMaskSnapshotSource(() => ({ bossKeyActive: false, maskMode: false }));
+
+  const originalPick = vscode.window.showQuickPick;
+  const originalInput = vscode.window.showInputBox;
+  const originalError = vscode.window.showErrorMessage;
+  const originalGetConfiguration = vscode.workspace.getConfiguration;
+  const errors: string[] = [];
+
+  try {
+    await vscode.workspace.getConfiguration("marketlens").update(
+      "watchlist",
+      { "A股": [{ symbol: "sh600519", type: "A_SHARE", name: "贵州茅台" }] },
+      vscode.ConfigurationTarget.Global
+    );
+    await vscode.workspace.getConfiguration("marketlens").update(
+      "alerts",
+      { sh600519: { symbol: "sh600519", name: "贵州茅台", above: 1900, enabled: true } },
+      vscode.ConfigurationTarget.Global
+    );
+
+    const item: MarketItem = {
+      id: "sh600519",
+      symbol: "sh600519",
+      name: "贵州茅台",
+      type: "A_SHARE",
+      price: 1800,
+      changePercent: 1.5,
+    };
+    const ops = new WatchlistOps({
+      quoteCache: new Map<string, MarketItem>([["sh600519", item]]),
+      rebuildTree: () => {},
+    });
+    const node = new StockItem(item, "A股", "sh600519", false, false, undefined, "贵州茅台", "greenUpRedDown");
+    (vscode.window as any).showErrorMessage = async (msg: string) => {
+      errors.push(msg);
+      return undefined;
+    };
+
+    // 1. 选择「清除此标的预警」必须走增量契约删掉该标的规则
+    (vscode.window as any).showQuickPick = async (items: Array<{ action: string }>) =>
+      items.find((i) => i.action === "clear");
+    await ops.setAlert(node);
+    assert.strictEqual(
+      readConfig().alerts["sh600519"],
+      undefined,
+      "清除预警必须删除该标的规则"
+    );
+
+    // 2. 落盘失败：清除与保存两条链路都必须回显
+    await originalGetConfiguration("marketlens").update(
+      "alerts",
+      { sh600519: { symbol: "sh600519", name: "贵州茅台", above: 1900, enabled: true } },
+      vscode.ConfigurationTarget.Global
+    );
+    (vscode.workspace as any).getConfiguration = (section?: string) => {
+      const cfg = originalGetConfiguration(section);
+      return {
+        get: (key: string, defaultValue?: unknown) => cfg.get(key, defaultValue),
+        inspect: (key: string) => cfg.inspect(key),
+        update: async () => {
+          throw new Error("模拟写入失败");
+        },
+      };
+    };
+
+    (vscode.window as any).showQuickPick = async (items: Array<{ action: string }>) =>
+      items.find((i) => i.action === "clear");
+    await ops.setAlert(node);
+
+    (vscode.window as any).showQuickPick = async (items: Array<{ action: string }>) =>
+      items.find((i) => i.action === "above");
+    (vscode.window as any).showInputBox = async (options: any) => {
+      assert.strictEqual(options.validateInput("0"), "请输入大于 0 的有效正数");
+      assert.strictEqual(options.validateInput("abc"), "请输入大于 0 的有效正数");
+      assert.strictEqual(options.validateInput("1900"), null);
+      return "1900";
+    };
+    await ops.setAlert(node);
+
+    assert.ok(
+      errors.some((e) => e.includes("清除预警失败")),
+      `清除落盘失败必须回显: ${errors.join(" / ")}`
+    );
+    assert.ok(
+      errors.some((e) => e.includes("保存预警失败")),
+      `保存落盘失败必须回显: ${errors.join(" / ")}`
+    );
+  } finally {
+    (vscode.workspace as any).getConfiguration = originalGetConfiguration;
+    (vscode.window as any).showQuickPick = originalPick;
+    (vscode.window as any).showInputBox = originalInput;
+    (vscode.window as any).showErrorMessage = originalError;
+    setMaskSnapshotSource(() => ({ bossKeyActive: false, maskMode: false }));
+    await vscode.workspace
+      .getConfiguration("marketlens")
+      .update("watchlist", undefined, vscode.ConfigurationTarget.Global);
+    await vscode.workspace
+      .getConfiguration("marketlens")
+      .update("alerts", undefined, vscode.ConfigurationTarget.Global);
+    (vscode as any).__resetMock();
+  }
+});
+
 void test("I-1 回归 - importSettingsFromFile 写盘中途失败时必须回滚已写入的配置键", async () => {
   (vscode as any).__resetMock();
   setMaskSnapshotSource(() => ({ bossKeyActive: false, maskMode: false }));

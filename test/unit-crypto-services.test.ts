@@ -10,6 +10,7 @@ import { setCustomHttpExecutor } from "../src/services/network.ts";
 import { validateAndParseInput } from "../src/utils/inputValidator.ts";
 import { resolveItemAssetType } from "../src/utils/sectionResolve.ts";
 import { normalizeSymbolKey, isSameSymbol } from "../src/utils/symbolIdentity.ts";
+import { InvalidSymbolCache } from "../src/utils/invalidSymbolCache.ts";
 
 void test("DexScreenerService - Alpha 无效/已下架合约地址抑制黑名单机制", async () => {
   const service = new DexScreenerService();
@@ -368,7 +369,14 @@ void test("SafeTradeService.parseTicker - 缺失或非正最新价时返回 null
   assert.strictEqual(valid.changePercent, 5);
 });
 
-void test("SafeTradeService - 抑制 TTL 过期后必须清零连续失败计数，单次抖动不得立即再抑制", async () => {
+void test("SafeTradeService - 抑制 TTL 过期后必须清零连续失败计数，单次抖动不得立即再抑制", async (t) => {
+  // Node 20.4+ 的 MockTimers.enable 才支持对象形式 { apis }；@types/node 18 只声明了数组形式 enable(timers?)。
+  const mockTimers = t.mock.timers as unknown as {
+    enable(opts?: { apis?: Array<"setTimeout" | "setInterval" | "setImmediate" | "Date">; now?: number }): void;
+    tick(ms: number): void;
+  };
+  mockTimers.enable({ apis: ["Date"], now: Date.now() });
+
   const svc = new SafeTradeService();
   let calls = 0;
   setCustomHttpExecutor(async () => {
@@ -383,9 +391,8 @@ void test("SafeTradeService - 抑制 TTL 过期后必须清零连续失败计数
     assert.strictEqual(svc.isSymbolSuppressed("safetrade:prlusdt"), true);
     assert.strictEqual(calls, 3);
 
-    // 模拟 10 分钟 TTL 过期：直接操作 suppression 内部 Map（InvalidSymbolCache 封装）
-    const cacheMap = (svc as unknown as { suppression: { invalid: Map<string, number> } }).suppression.invalid;
-    cacheMap.set("prlusdt", Date.now() - 1);
+    // 模拟 10 分钟 TTL 过期：只推进时钟，不改写 InvalidSymbolCache 内部 Map
+    mockTimers.tick(10 * 60 * 1000 + 1);
     assert.strictEqual(svc.isSymbolSuppressed("safetrade:prlusdt"), false);
 
     // TTL 过期后第 1 次失败不得立即再次抑制
@@ -399,4 +406,78 @@ void test("SafeTradeService - 抑制 TTL 过期后必须清零连续失败计数
   } finally {
     setCustomHttpExecutor(undefined);
   }
+});
+
+void test("InvalidSymbolCache - 阈值累计 / TTL 自动恢复 / key 规范化 / pruneInactive 契约（禁止永久黑名单）", (t) => {
+  const mockTimers = t.mock.timers as unknown as {
+    enable(opts?: { apis?: Array<"setTimeout" | "setInterval" | "setImmediate" | "Date">; now?: number }): void;
+    tick(ms: number): void;
+  };
+  mockTimers.enable({ apis: ["Date"], now: Date.now() });
+
+  const cache = new InvalidSymbolCache({
+    ttlMs: 1000,
+    maxConsecutiveFailures: 2,
+    normalize: (s: string) => s.trim().toLowerCase(),
+    serviceTag: "[Test]",
+  });
+
+  assert.strictEqual(cache.isSuppressed("ABC"), false);
+  assert.strictEqual(cache.incrementFailure("ABC"), false, "未达阈值不得抑制");
+  assert.strictEqual(cache.incrementFailure(" abc "), true, "达到阈值必须抑制");
+  assert.strictEqual(cache.isSuppressed("abc"), true, "规范化后大小写/空格差异必须命中同一 key");
+  assert.strictEqual(
+    cache.getFailureCount("abc"),
+    0,
+    "进入抑制时失败计数必须清零，否则 TTL 过期后单次失败会立即再次抑制"
+  );
+
+  // TTL 过期后必须自动恢复探测
+  mockTimers.tick(1001);
+  assert.strictEqual(cache.isSuppressed("abc"), false);
+  assert.strictEqual(cache.suppressedCount, 0, "过期条目必须在查询时清理");
+  assert.strictEqual(cache.incrementFailure("abc"), false, "TTL 过期后必须从 0 重新累计");
+
+  // 确定性失效 + 显式解除（重新添加标的时立即重试）
+  cache.markInvalid("abc");
+  assert.strictEqual(cache.isSuppressed("abc"), true);
+  cache.clearSuppression(["ABC"]);
+  assert.strictEqual(cache.isSuppressed("abc"), false);
+  assert.strictEqual(cache.getFailureCount("abc"), 0);
+
+  // 修剪不在活跃列表中的条目，防止 Map 无界增长
+  cache.markInvalid("a");
+  cache.markInvalid("b");
+  cache.incrementFailure("c");
+  cache.pruneInactive(["a"]);
+  assert.strictEqual(cache.isSuppressed("a"), true);
+  assert.strictEqual(cache.isSuppressed("b"), false);
+  assert.strictEqual(cache.suppressedCount, 1, "修剪后只应保留活跃标的的抑制");
+  assert.strictEqual(cache.getFailureCount("a"), 0);
+  assert.strictEqual(cache.getFailureCount("b"), 0);
+  assert.strictEqual(cache.getFailureCount("c"), 0, "非活跃标的的失败计数必须同步修剪");
+
+  cache.clear();
+  assert.strictEqual(cache.suppressedCount, 0);
+  assert.strictEqual(cache.getFailureCount("a"), 0);
+  assert.strictEqual(cache.getFailureCount("c"), 0);
+});
+
+void test("InvalidSymbolCache - 默认参数为 10 分钟 TTL + 连续 3 次失败", (t) => {
+  const mockTimers = t.mock.timers as unknown as {
+    enable(opts?: { apis?: Array<"setTimeout" | "setInterval" | "setImmediate" | "Date">; now?: number }): void;
+    tick(ms: number): void;
+  };
+  mockTimers.enable({ apis: ["Date"], now: Date.now() });
+
+  const cache = new InvalidSymbolCache();
+  assert.strictEqual(cache.incrementFailure("x"), false);
+  assert.strictEqual(cache.incrementFailure("x"), false);
+  assert.strictEqual(cache.incrementFailure("x"), true);
+
+  cache.markInvalid("y");
+  mockTimers.tick(10 * 60 * 1000 - 1);
+  assert.strictEqual(cache.isSuppressed("y"), true, "默认 TTL 内不得提前解除");
+  mockTimers.tick(2);
+  assert.strictEqual(cache.isSuppressed("y"), false, "默认 TTL 必须为 10 分钟");
 });

@@ -80,3 +80,42 @@ void test("contract - 设置页 Webview 消息 command 三向一致（前端发�
     assert.ok(backendSend.has(cmd) || frontHandle.has(cmd), `契约 backendCommand "${cmd}" 双端均未使用（孤儿契约）`);
   }
 });
+
+void test("contract - 命令 ID 三向一致（package.json 声明 / registerCommand 注册 / 菜单与快捷键引用）", () => {
+  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
+  const readUtf8 = (rel: string) => fs.readFileSync(path.join(repoRoot, rel), "utf8");
+  const pkg = JSON.parse(readUtf8("package.json")) as {
+    contributes: {
+      commands: { command: string }[];
+      menus?: Record<string, { command?: string }[]>;
+      keybindings?: { command: string }[];
+    };
+  };
+
+  const contributed = new Set(pkg.contributes.commands.map((c) => c.command));
+  assert.ok(contributed.size > 0, "必须能从 package.json 提取到命令声明");
+
+  const registered = new Set<string>();
+  for (const m of readUtf8("src/commands/index.ts").matchAll(/registerCommand\(\s*["']([^"']+)["']/g)) {
+    registered.add(m[1]);
+  }
+  assert.ok(registered.size > 0, "必须能从 registerCommands 提取到注册的命令");
+
+  for (const id of contributed) {
+    assert.ok(registered.has(id), `package.json 声明了 ${id}，但 registerCommands 未注册（命令面板/菜单点击将静默无响应）`);
+  }
+  for (const id of registered) {
+    assert.ok(contributed.has(id), `registerCommands 注册了 ${id}，但 package.json 未声明（用户无法在命令面板找到）`);
+  }
+
+  for (const [menu, items] of Object.entries(pkg.contributes.menus ?? {})) {
+    for (const item of items) {
+      if (item.command) {
+        assert.ok(contributed.has(item.command), `菜单 ${menu} 引用了未声明的命令 ${item.command}`);
+      }
+    }
+  }
+  for (const kb of pkg.contributes.keybindings ?? []) {
+    assert.ok(contributed.has(kb.command), `快捷键 ${kb.command} 引用了未声明的命令`);
+  }
+});

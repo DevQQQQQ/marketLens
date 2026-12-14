@@ -8,9 +8,31 @@ import {
   recomputeStatusBarEnabled,
   affectsNetworkConfig,
 } from "../src/utils/config.ts";
+import {
+  MARKET_CLOSING_SECTIONS,
+  MARKET_24H_SECTIONS,
+  isMarket24hSection,
+} from "../src/types/index.ts";
 
 void test("config - MARKET_SECTIONS 覆盖全量子市场", () => {
   assert.deepStrictEqual(MARKET_SECTIONS, ["fund", "aShare", "hkStock", "usStock", "binance", "alpha"]);
+});
+
+void test("config - 7×24 板块子集由 MARKET_SECTIONS 与 MARKET_CLOSING_SECTIONS 派生，无手写副本", () => {
+  assert.deepStrictEqual(
+    [...MARKET_24H_SECTIONS],
+    ["binance", "alpha"],
+    "7×24 子集必须等于休市子集在全部板块中的补集"
+  );
+  for (const section of MARKET_SECTIONS) {
+    const isClosing = (MARKET_CLOSING_SECTIONS as readonly string[]).includes(section);
+    assert.strictEqual(
+      isMarket24hSection(section),
+      !isClosing,
+      `${section} 的 7×24 判定必须与休市子集互补`
+    );
+  }
+  assert.strictEqual(isMarket24hSection(undefined), false);
 });
 
 void test("config - applyProxyToAllSections 全量覆盖所有板块（含 fund 修复回归）", () => {

@@ -115,19 +115,16 @@ void test("OPT-4 BinanceService.pruneInactiveSymbols - 仅保留当前自选的�
   assert.strictEqual(svc.isSymbolSuppressed("BTCUSDT"), false, "清空自选后抑制状态全部回收");
 });
 
-void test("OPT-4 DexScreenerService.pruneInactiveAddresses - 抑制与失败计数同步修剪（小写键匹配）", () => {
+void test("OPT-4 DexScreenerService.pruneInactiveAddresses - 抑制修剪（小写键匹配）", () => {
   const dex = new DexScreenerService();
-  const supp = (dex as unknown as {
-    suppression: { invalid: Map<string, number>; failureCounts: Map<string, number> };
-  }).suppression;
-  supp.invalid.set("0xold", Date.now() + 60_000);
-  supp.invalid.set("0xkeep", Date.now() + 60_000);
-  supp.failureCounts.set("0xold", 1);
+  dex.markAddressInvalidForTest("0xOLD");
+  dex.markAddressInvalidForTest("0xkeep");
+  assert.strictEqual(dex.isAddressSuppressed("0xold"), true);
 
   dex.pruneInactiveAddresses(["0xKEEP"]);
   assert.strictEqual(dex.isAddressSuppressed("0xold"), false);
   assert.strictEqual(dex.isAddressSuppressed("0xkeep"), true);
-  assert.strictEqual(supp.failureCounts.has("0xold"), false, "失败计数必须与抑制同步修剪");
+  // 失败计数与抑制同步修剪的契约由 InvalidSymbolCache 契约用例覆盖（服务层只做委托）
 });
 
 void test("OPT-4 调度器仅在全量刷新路径按完整自选修剪（源码契约）", () => {

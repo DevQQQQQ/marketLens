@@ -298,6 +298,44 @@ void test("network - 响应体超过 maxResponseBytes 时立即中断并拒绝�
   }
 });
 
+void test("network - responseType=text 原样返回文本，JSON 解析失败时回退为文本", async () => {
+  const server = http.createServer((req, res) => {
+    res.writeHead(200, { "Content-Type": "text/plain" });
+    if (req.url === "/json") {
+      res.end('{"ok":true}');
+    } else {
+      res.end("not json at all");
+    }
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+  const addr = server.address();
+  const port = typeof addr === "object" && addr ? addr.port : 0;
+
+  try {
+    const asText = await smartNetworkGet<string>(
+      `http://127.0.0.1:${port}/text`,
+      { mode: "direct" },
+      { responseType: "text" }
+    );
+    assert.strictEqual(asText.data, "not json at all", "responseType=text 不得做 JSON 解析");
+
+    const asJson = await smartNetworkGet<{ ok: boolean }>(
+      `http://127.0.0.1:${port}/json`,
+      { mode: "direct" }
+    );
+    assert.deepStrictEqual(asJson.data, { ok: true });
+
+    // 默认 json 模式下遇到非 JSON 响应体必须回退为原始文本，而不是抛解析异常
+    const fallback = await smartNetworkGet<unknown>(
+      `http://127.0.0.1:${port}/fallback`,
+      { mode: "direct" }
+    );
+    assert.strictEqual(fallback.data, "not json at all");
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
 void test("network - 3xx 重定向至非 http/https 协议时必须拒绝", async () => {
   const server = http.createServer((_req, res) => {
     res.writeHead(302, { Location: "file:///etc/passwd" });

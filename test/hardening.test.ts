@@ -476,13 +476,24 @@ void test("R2026-12-P2-5 日历越界时保守禁用「闭市停止轮询」，�
   );
 });
 
-void test("R2026-12-P2-5 extractTargets - 每轮只算一次日历可靠性并透传四个板块（源码契约）", () => {
+void test("R2026-12-P2-5 extractTargets - 每轮只算一次日历可靠性并透传全部休市板块（源码契约）", () => {
   const src = read("src/scheduler.ts");
-  assert.ok(src.includes("isHolidayCalendarReliable"));
+  // 四个休市板块已收敛为单一 MARKET_SECTIONS 循环：日历可靠性仍只能算一次，
+  // 且必须显式透传给循环内唯一的 shouldSkipMarketPolling 调用（否则默认自算会重复触发）。
+  assert.strictEqual(
+    (src.match(/isHolidayCalendarReliable\(\)/g) || []).length,
+    1,
+    "日历可靠性每轮只能计算一次"
+  );
   assert.strictEqual(
     (src.match(/holidayCalendarReliable,/g) || []).length,
-    4,
-    "港股/美股/基金/A股四处调用都必须显式透传"
+    1,
+    "循环内唯一的休市跳过调用必须显式透传日历可靠性"
+  );
+  assert.ok(
+    src.includes("for (const section of MARKET_SECTIONS)") &&
+      src.includes("CLOSING_SECTION_OPEN_CHECKERS[section]()"),
+    "港股/美股/基金/A股必须经 MARKET_SECTIONS 循环与开盘判定表统一覆盖"
   );
 });
 
@@ -892,4 +903,576 @@ void test("并发治理 - pollAll 失败清单随返回值传递，不写入共�
   // 空 targets 时 pollAll 返回结构化结果（quotes 空、两个失败清单空）
   const empty = await manager.pollAll({});
   assert.deepStrictEqual(empty, { quotes: [], failedTencentSections: [], failedCryptoSections: [] });
+});
+
+void test("打包与安全基线 - .vscodeignore 排除 pnpm-lock.yaml，Webview 收窄 localResourceRoots 且 deactivate 销毁设置面板", () => {
+  const vscodeignore = fs.readFileSync(path.join(process.cwd(), ".vscodeignore"), "utf8");
+  assert.ok(
+    vscodeignore.split(/\r?\n/).some((line) => line.trim() === "pnpm-lock.yaml"),
+    ".vscodeignore 必须排除 pnpm-lock.yaml，避免本地打包将其打入 VSIX"
+  );
+
+  const settingsWebviewSrc = fs.readFileSync(path.join(process.cwd(), "src", "ui", "settingsWebview.ts"), "utf8");
+  assert.ok(
+    settingsWebviewSrc.includes("localResourceRoots: []"),
+    "SettingsWebviewPanel 必须显式配置 localResourceRoots: []"
+  );
+
+  const panoramaWebviewSrc = fs.readFileSync(path.join(process.cwd(), "src", "ui", "panoramaWebview.ts"), "utf8");
+  assert.ok(
+    panoramaWebviewSrc.includes("localResourceRoots: []"),
+    "MarketPanoramaWebviewPanel 必须显式配置 localResourceRoots: []"
+  );
+
+  const extensionSrc = fs.readFileSync(path.join(process.cwd(), "src", "extension.ts"), "utf8");
+  assert.ok(
+    extensionSrc.includes("SettingsWebviewPanel.currentPanel?.dispose()"),
+    "deactivate() 必须显式销毁已打开的设置面板"
+  );
+  // 代理挂起状态的清理已下沉到 scheduler.start()，extension.ts 不得再重复调用
+  const schedulerSrc = fs.readFileSync(path.join(process.cwd(), "src", "scheduler.ts"), "utf8");
+  assert.ok(
+    /public start\(\): void \{[\s\S]*?this\.clearProxySuspensions\(\)/.test(schedulerSrc),
+    "scheduler.start() 必须自行清理代理挂起状态"
+  );
+  assert.ok(
+    !/scheduler\.clearProxySuspensions\(\);\s*scheduler\.start\(\)/.test(extensionSrc),
+    "flushConfigChange 不得在 scheduler.start() 前重复清理代理挂起状态（start() 已内含）"
+  );
+});
+
+void test("并发治理 - refreshGroup 飞行期间排队的强制刷新在结束时立即补跑", async () => {
+  const { RefreshScheduler } = await import("../src/scheduler.ts");
+  const { GroupItem } = await import("../src/ui/watchlistProvider.ts");
+
+  let resolveGroupPoll!: () => void;
+  const groupPollGate = new Promise<void>((r) => {
+    resolveGroupPoll = r;
+  });
+
+  let pollCount = 0;
+  const mockMarketManager = {
+    pollAll: async () => {
+      pollCount += 1;
+      if (pollCount === 1) {
+        await groupPollGate;
+      }
+      return { quotes: [], failedTencentSections: [], failedCryptoSections: [] };
+    },
+    clearInvalidCache: () => {},
+    pruneInvalidCaches: () => {},
+  };
+  const mockTreeProvider = {
+    isEmpty: () => false,
+    applyQuotes: () => {},
+    setQuotes: () => {},
+    setProxySuspendedSections: () => {},
+    refresh: () => {},
+  };
+  const mockStatusBar = {
+    isBossKeyActive: () => false,
+    isMaskModeActive: () => false,
+    setQuotes: () => {},
+    setHoldings: () => {},
+    setNetworkBackoff: () => {},
+    setTencentStatus: () => {},
+    setCryptoStatus: () => {},
+    flashAlert: () => {},
+  };
+  const mockTreeView = { visible: true };
+
+  const scheduler = new RefreshScheduler({
+    marketManager: mockMarketManager as never,
+    treeProvider: mockTreeProvider as never,
+    statusBar: mockStatusBar as never,
+    treeView: mockTreeView as never,
+  });
+
+  const groupNode = new GroupItem("A股", []);
+  const groupPromise = scheduler.refreshGroup(groupNode);
+  // 在分组刷新飞行期间触发全量强制刷新
+  await scheduler.refresh(true);
+  assert.strictEqual(pollCount, 1, "分组刷新未结束前不应并发重入 pollAll");
+
+  // 放行分组刷新，finishRefreshCycle 应立即补跑刚才排队的全量强制刷新
+  resolveGroupPoll();
+  await groupPromise;
+  await new Promise((r) => setTimeout(r, 20));
+
+  assert.strictEqual(pollCount, 2, "分组刷新结束后必须立即补跑飞行期间排队的强制刷新");
+  scheduler.dispose();
+});
+
+void test("脱敏红线 - 简洁展示模式下自选操作弹窗不得泄露标的名称/代码/现价/阈值/持仓成本", async () => {
+  (vscode as any).__resetMock();
+  const { WatchlistOps } = await import("../src/watchlistOps.ts");
+  const { StockItem } = await import("../src/ui/watchlistProvider.ts");
+
+  await vscode.workspace
+    .getConfiguration("marketlens")
+    .update(
+      "watchlist",
+      { A股: [{ symbol: "sh600519", name: "贵州茅台", type: "A_SHARE", cost: 1500, shares: 200 }] },
+      vscode.ConfigurationTarget.Global
+    );
+
+  const item: MarketItem = {
+    id: "sh600519",
+    symbol: "sh600519",
+    name: "贵州茅台",
+    type: "A_SHARE",
+    price: 1800,
+    changePercent: 1.5,
+  };
+  const cache = new Map<string, MarketItem>([["sh600519", item]]);
+  const ops = new WatchlistOps({ quoteCache: cache, rebuildTree: () => {} });
+  const node = new StockItem(item, "A股", "sh600519", false, false, undefined, "贵州茅台", "greenUpRedDown");
+
+  const getCalls = () => (vscode as any).__getMockCalls() as { api: string; args: any[] }[];
+  const lastCall = (api: string) => getCalls().filter((c) => c.api === api).pop();
+  const assertNoLeak = (text: string, where: string): void => {
+    assert.ok(!text.includes("贵州茅台"), `${where} 泄露标的名称: ${text}`);
+    assert.ok(!text.includes("600519"), `${where} 泄露标的代码: ${text}`);
+    assert.ok(!text.includes("1800"), `${where} 泄露现价: ${text}`);
+    assert.ok(!text.includes("1500"), `${where} 泄露持仓成本: ${text}`);
+    assert.ok(!text.includes("200"), `${where} 泄露持仓数量: ${text}`);
+  };
+
+  setMaskSnapshotSource(() => ({ bossKeyActive: false, maskMode: true }));
+  const origShowQuickPick = vscode.window.showQuickPick;
+  const origShowInputBox = vscode.window.showInputBox;
+  try {
+    // 1. 删除自选二次确认弹窗
+    await ops.removeItem(node);
+    const removeWarn = lastCall("showWarningMessage");
+    assert.ok(removeWarn, "删除自选必须弹出二次确认");
+    assertNoLeak(String(removeWarn.args[0]), "removeItem 确认弹窗");
+
+    // 2. 预警类型选择框（标题含标的名与现价）
+    await ops.setAlert(node);
+    const alertPick = lastCall("showQuickPick");
+    assert.ok(alertPick, "设置预警必须弹出条件选择框");
+    assertNoLeak(String(alertPick.args[1]?.title ?? ""), "setAlert 选择框标题");
+    for (const opt of alertPick.args[0] as { label: string; description?: string }[]) {
+      assertNoLeak(`${opt.label} ${opt.description ?? ""}`, "setAlert 选择框选项");
+    }
+
+    // 3. 选中「突破上限」后的阈值输入框
+    (vscode.window as any).showQuickPick = async (items: any[]) => items[0];
+    await ops.setAlert(node);
+    const alertBox = lastCall("showInputBox");
+    assert.ok(alertBox, "选择预警类型后必须弹出阈值输入框");
+    assertNoLeak(String(alertBox.args[0]?.title ?? ""), "setAlert 输入框标题");
+    assertNoLeak(String(alertBox.args[0]?.prompt ?? ""), "setAlert 输入框提示");
+    assertNoLeak(String(alertBox.args[0]?.value ?? ""), "setAlert 输入框默认值");
+
+    // 4. 持仓成本输入框（默认值来自既有持仓）
+    (vscode.window as any).showQuickPick = origShowQuickPick;
+    await ops.setHolding(node);
+    const costBox = lastCall("showInputBox");
+    assert.ok(costBox, "设置持仓必须弹出成本输入框");
+    assertNoLeak(String(costBox.args[0]?.title ?? ""), "setHolding 成本输入框标题");
+    assertNoLeak(String(costBox.args[0]?.value ?? ""), "setHolding 成本输入框默认值");
+
+    // 5. 目标分组内找不到标的时的警告
+    const ghostItem: MarketItem = { ...item, id: "sh000001", symbol: "sh000001", name: "平安银行" };
+    const ghostNode = new StockItem(ghostItem, "A股", "sh000001", false, false, undefined, "平安银行", "greenUpRedDown");
+    await ops.setHolding(ghostNode);
+    const ghostWarn = lastCall("showWarningMessage");
+    assert.ok(ghostWarn, "分组内找不到标的时必须给出警告");
+    assertNoLeak(String(ghostWarn.args[0]), "未找到标的警告");
+    assert.ok(!String(ghostWarn.args[0]).includes("平安银行"), "未找到标的警告泄露标的名称");
+  } finally {
+    (vscode.window as any).showQuickPick = origShowQuickPick;
+    (vscode.window as any).showInputBox = origShowInputBox;
+    setMaskSnapshotSource(() => ({ bossKeyActive: false, maskMode: false }));
+    await vscode.workspace
+      .getConfiguration("marketlens")
+      .update("watchlist", undefined, vscode.ConfigurationTarget.Global);
+    (vscode as any).__resetMock();
+  }
+});
+
+void test("脱敏红线 - 简洁展示模式下别名输入框不得预填真实别名，留空不得清空别名", async () => {
+  (vscode as any).__resetMock();
+  const { WatchlistOps } = await import("../src/watchlistOps.ts");
+  const { StockItem } = await import("../src/ui/watchlistProvider.ts");
+
+  const setWatchlist = (alias?: string) =>
+    vscode.workspace
+      .getConfiguration("marketlens")
+      .update(
+        "watchlist",
+        { A股: [{ symbol: "sh600519", name: "贵州茅台", type: "A_SHARE", ...(alias ? { alias } : {}) }] },
+        vscode.ConfigurationTarget.Global
+      );
+
+  const item: MarketItem = {
+    id: "sh600519",
+    symbol: "sh600519",
+    name: "贵州茅台",
+    type: "A_SHARE",
+    price: 1800,
+    changePercent: 1.5,
+  };
+  const ops = new WatchlistOps({
+    quoteCache: new Map<string, MarketItem>([["sh600519", item]]),
+    rebuildTree: () => {},
+  });
+  const node = new StockItem(
+    item, "A股", "sh600519", false, false, undefined, "贵州茅台", "greenUpRedDown",
+    undefined, undefined, undefined, "茅台"
+  );
+
+  const origShowInputBox = vscode.window.showInputBox;
+  const boxes: Array<Record<string, unknown>> = [];
+  let answer: string | undefined;
+  (vscode.window as any).showInputBox = async (options: Record<string, unknown>) => {
+    boxes.push(options);
+    return answer;
+  };
+
+  try {
+    // 1. 简洁展示模式：不预填真实别名，且留空必须视为「不修改」
+    await setWatchlist("茅台");
+    setMaskSnapshotSource(() => ({ bossKeyActive: false, maskMode: true }));
+    answer = "";
+    await ops.setAlias(node);
+
+    const maskedBox = boxes.at(-1);
+    assert.ok(maskedBox, "别名向导必须弹出输入框");
+    assert.strictEqual(maskedBox.value, "", "简洁展示模式下不得预填真实别名");
+    assert.ok(!String(maskedBox.title).includes("贵州茅台"), "输入框标题泄露标的名称");
+    assert.ok(!String(maskedBox.title).includes("600519"), "输入框标题泄露标的代码");
+    assert.ok(!String(maskedBox.prompt).includes("茅台"), "输入框提示泄露别名");
+    assert.strictEqual(
+      readConfig().watchlist["A股"]?.[0]?.alias,
+      "茅台",
+      "简洁展示模式下留空必须视为不修改，不得清空别名"
+    );
+
+    // 2. 简洁展示模式：输入新别名仍可正常修改
+    answer = "红利低波";
+    await ops.setAlias(node);
+    assert.strictEqual(readConfig().watchlist["A股"]?.[0]?.alias, "红利低波");
+
+    // 3. 常规模式：预填当前别名，留空清空别名
+    setMaskSnapshotSource(() => ({ bossKeyActive: false, maskMode: false }));
+    answer = "";
+    await ops.setAlias(node);
+    assert.strictEqual(boxes.at(-1)?.value, "茅台", "常规模式必须预填当前别名");
+    assert.strictEqual(readConfig().watchlist["A股"]?.[0]?.alias, undefined, "常规模式留空必须清空别名");
+  } finally {
+    (vscode.window as any).showInputBox = origShowInputBox;
+    setMaskSnapshotSource(() => ({ bossKeyActive: false, maskMode: false }));
+    await vscode.workspace
+      .getConfiguration("marketlens")
+      .update("watchlist", undefined, vscode.ConfigurationTarget.Global);
+    (vscode as any).__resetMock();
+  }
+});
+
+void test("脱敏红线 - 简洁展示模式激活时必须关闭已打开的总账 HUD 与行情中心", async () => {
+  (vscode as any).__resetMock();
+  const { MarketPanoramaWebviewPanel } = await import("../src/ui/panoramaWebview.ts");
+
+  const bar = new StatusBar({ maskMode: false, colorNeutral: false, colorScheme: "greenUpRedDown" });
+  try {
+    showPortfolioHud([{ label: "总资产" }]);
+    MarketPanoramaWebviewPanel.createOrShow(vscode.Uri.file("/mock/extension"));
+    assert.strictEqual(isPortfolioHudVisible(), true, "前置条件：HUD 已打开");
+    assert.ok(MarketPanoramaWebviewPanel.currentPanel, "前置条件：行情中心已打开");
+
+    bar.setMaskMode(true);
+
+    assert.strictEqual(isPortfolioHudVisible(), false, "开启简洁展示模式必须关闭总账 HUD");
+    assert.strictEqual(
+      MarketPanoramaWebviewPanel.currentPanel,
+      undefined,
+      "开启简洁展示模式必须关闭行情中心（面板无脱敏渲染能力）"
+    );
+  } finally {
+    closePortfolioHud();
+    MarketPanoramaWebviewPanel.closeIfVisible();
+    bar.dispose();
+    (vscode as any).__resetMock();
+  }
+});
+
+void test("脱敏红线 - 简洁展示模式下恢复默认与清空自选必须静默拒绝", async () => {
+  (vscode as any).__resetMock();
+  const { SettingsWebviewPanel } = await import("../src/ui/settingsWebview.ts");
+  const getCalls = () => (vscode as any).__getMockCalls() as { api: string; args: unknown[] }[];
+
+  setMaskSnapshotSource(() => ({ bossKeyActive: false, maskMode: true }));
+  try {
+    assert.strictEqual(await SettingsWebviewPanel.restoreDefaults(), false, "脱敏态下恢复默认必须直接返回 false");
+    assert.strictEqual(await SettingsWebviewPanel.clearWatchlist(), false, "脱敏态下清空自选必须直接返回 false");
+    assert.strictEqual(getCalls().length, 0, "脱敏态下不得弹出任何确认框");
+
+    setMaskSnapshotSource(() => ({ bossKeyActive: false, maskMode: false }));
+    // 恢复默认的收尾会触发一次全量刷新；本用例不激活扩展，单独注册桩命令承接
+    const refreshStub = vscode.commands.registerCommand("marketlens.refresh", () => undefined);
+    try {
+      await SettingsWebviewPanel.restoreDefaults();
+    } finally {
+      refreshStub.dispose();
+    }
+    assert.ok(
+      getCalls().some((c) => c.api === "showWarningMessage"),
+      "非脱敏态下恢复默认必须弹出确认框"
+    );
+  } finally {
+    setMaskSnapshotSource(() => ({ bossKeyActive: false, maskMode: false }));
+    (vscode as any).__resetMock();
+  }
+});
+
+void test("脱敏红线 - 预警通知的「查看详情」必须按点击当下的脱敏状态重新判定", async () => {
+  (vscode as any).__resetMock();
+  const { AlertManager } = await import("../src/services/alertManager.ts");
+  const getCalls = () => (vscode as any).__getMockCalls() as { api: string; args: unknown[] }[];
+
+  const manager = new AlertManager({ isBossKeyActive: () => false } as never);
+  const events = [
+    {
+      symbolKey: "sh600519",
+      type: "above",
+      currentValue: 1850,
+      thresholdValue: 1800,
+      item: { id: "sh600519", symbol: "sh600519", name: "贵州茅台", type: "A_SHARE", price: 1850 },
+    },
+  ] as never;
+  const showBatch = (m: unknown, e: unknown): void =>
+    (m as { showBatchAlertQuickPick: (ev: unknown) => void }).showBatchAlertQuickPick(e);
+
+  try {
+    await vscode.workspace
+      .getConfiguration("marketlens")
+      .update("maskMode", true, vscode.ConfigurationTarget.Global);
+    showBatch(manager, events);
+    assert.strictEqual(
+      getCalls().filter((c) => c.api === "showQuickPick").length,
+      0,
+      "点击「查看详情」时已处于简洁展示模式，不得弹出含真实名称/现价的列表"
+    );
+
+    await vscode.workspace
+      .getConfiguration("marketlens")
+      .update("maskMode", false, vscode.ConfigurationTarget.Global);
+    showBatch(manager, events);
+    assert.strictEqual(
+      getCalls().filter((c) => c.api === "showQuickPick").length,
+      1,
+      "非脱敏态下必须正常弹出预警详情列表"
+    );
+  } finally {
+    await vscode.workspace
+      .getConfiguration("marketlens")
+      .update("maskMode", undefined, vscode.ConfigurationTarget.Global);
+    (vscode as any).__resetMock();
+  }
+});
+
+void test("调度生命周期 - stop() 之后在飞刷新结束时不得把轮询定时器挂回来", async () => {
+  const { RefreshScheduler } = await import("../src/scheduler.ts");
+
+  const treeProvider = {
+    isEmpty: () => false,
+    applyQuotes: () => {},
+    setQuotes: () => {},
+    setProxySuspendedSections: () => {},
+    refresh: () => {},
+  };
+  const statusBar = {
+    isBossKeyActive: () => false,
+    isMaskModeActive: () => false,
+    setQuotes: () => {},
+    setHoldings: () => {},
+    setNetworkBackoff: () => {},
+    setTencentStatus: () => {},
+    setCryptoStatus: () => {},
+    flashAlert: () => {},
+  };
+
+  let resolvePoll: () => void = () => {};
+  let pollCount = 0;
+  const marketManager = {
+    pollAll: async () => {
+      pollCount += 1;
+      if (pollCount === 1) {
+        await new Promise<void>((r) => {
+          resolvePoll = r;
+        });
+      }
+      return { quotes: [], failedTencentSections: [], failedCryptoSections: [] };
+    },
+    clearInvalidCache: () => {},
+    pruneInvalidCaches: () => {},
+  };
+
+  const scheduler = new RefreshScheduler({
+    marketManager: marketManager as never,
+    treeProvider: treeProvider as never,
+    statusBar: statusBar as never,
+    treeView: { visible: true } as never,
+  });
+
+  let scheduled = 0;
+  (scheduler as unknown as { scheduleNextTick: () => void }).scheduleNextTick = () => {
+    scheduled += 1;
+  };
+
+  try {
+    const inFlight = scheduler.refresh(true);
+    await new Promise((r) => setTimeout(r, 5));
+    resolvePoll();
+    await inFlight;
+    assert.strictEqual(scheduled, 1, "正常结束必须重新挂载下一轮轮询");
+
+    pollCount = 0;
+    scheduled = 0;
+    const stopped = scheduler.refresh(true);
+    await new Promise((r) => setTimeout(r, 5));
+    scheduler.stop();
+    resolvePoll();
+    await stopped;
+    await new Promise((r) => setTimeout(r, 20));
+    assert.strictEqual(scheduled, 0, "stop() 之后在飞刷新结束时不得重新挂载轮询");
+  } finally {
+    scheduler.dispose();
+  }
+});
+
+void test("调度异常兜底 - refresh 在进入 try 之前抛错时必须重新挂载下一轮", async () => {
+  const { RefreshScheduler } = await import("../src/scheduler.ts");
+
+  const scheduler = new RefreshScheduler({
+    marketManager: {
+      pollAll: async () => ({ quotes: [], failedTencentSections: [], failedCryptoSections: [] }),
+      clearInvalidCache: () => {},
+      pruneInvalidCaches: () => {},
+    } as never,
+    treeProvider: {
+      isEmpty: () => false,
+      applyQuotes: () => {},
+      setQuotes: () => {},
+      setProxySuspendedSections: () => {},
+      refresh: () => {},
+    } as never,
+    statusBar: {
+      isBossKeyActive: () => false,
+      isMaskModeActive: () => false,
+      setQuotes: () => {},
+      setHoldings: () => {},
+      setNetworkBackoff: () => {},
+      setTencentStatus: () => {},
+      setCryptoStatus: () => {},
+      flashAlert: () => {},
+    } as never,
+    treeView: { visible: true } as never,
+  });
+
+  let scheduled = 0;
+  (scheduler as unknown as { scheduleNextTick: () => void }).scheduleNextTick = () => {
+    scheduled += 1;
+  };
+  (scheduler as unknown as { maybeRefreshFxRates: () => void }).maybeRefreshFxRates = () => {
+    throw new Error("汇率刷新异常");
+  };
+
+  try {
+    (scheduler as unknown as { runRefresh: (force?: boolean) => void }).runRefresh(true);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.strictEqual(scheduled, 1, "异常路径必须兜底重新挂载下一轮轮询，避免自动轮询永久停摆");
+  } finally {
+    scheduler.dispose();
+  }
+});
+
+void test("调度并发 - finishRefreshCycle 不得吞掉分组刷新排队的重试定时器", async () => {
+  const { RefreshScheduler } = await import("../src/scheduler.ts");
+
+  type SchedulerInternals = {
+    retryTimer?: NodeJS.Timeout;
+    retryIsForce: boolean;
+    pendingForceRefresh: boolean;
+    finishRefreshCycle: (onlyIfMissing: boolean) => void;
+  };
+  const makeScheduler = (): InstanceType<typeof RefreshScheduler> =>
+    new RefreshScheduler({
+      marketManager: {
+        pollAll: async () => ({ quotes: [], failedTencentSections: [], failedCryptoSections: [] }),
+        clearInvalidCache: () => {},
+        pruneInvalidCaches: () => {},
+      } as never,
+      treeProvider: {
+        isEmpty: () => false,
+        applyQuotes: () => {},
+        setQuotes: () => {},
+        setProxySuspendedSections: () => {},
+        refresh: () => {},
+      } as never,
+      statusBar: {
+        isBossKeyActive: () => false,
+        isMaskModeActive: () => false,
+        setQuotes: () => {},
+        setHoldings: () => {},
+        setNetworkBackoff: () => {},
+        setTencentStatus: () => {},
+        setCryptoStatus: () => {},
+        flashAlert: () => {},
+      } as never,
+      treeView: { visible: true } as never,
+    });
+
+  const groupScheduler = makeScheduler();
+  const groupInternals = groupScheduler as unknown as SchedulerInternals;
+  let groupRetryFired = false;
+  groupInternals.retryTimer = setTimeout(() => {
+    groupRetryFired = true;
+  }, 15);
+  groupInternals.retryIsForce = false;
+  groupInternals.pendingForceRefresh = true;
+  try {
+    groupInternals.finishRefreshCycle(false);
+    await new Promise((r) => setTimeout(r, 40));
+    assert.strictEqual(groupRetryFired, true, "分组刷新的重试定时器不得被并发强刷的收尾吞掉");
+  } finally {
+    clearTimeout(groupInternals.retryTimer);
+    groupScheduler.dispose();
+  }
+
+  const forceScheduler = makeScheduler();
+  const forceInternals = forceScheduler as unknown as SchedulerInternals;
+  let forceRetryFired = false;
+  forceInternals.retryTimer = setTimeout(() => {
+    forceRetryFired = true;
+  }, 15);
+  forceInternals.retryIsForce = true;
+  forceInternals.pendingForceRefresh = true;
+  try {
+    forceInternals.finishRefreshCycle(false);
+    await new Promise((r) => setTimeout(r, 40));
+    assert.strictEqual(forceRetryFired, false, "强制重试定时器必须被立即补跑取代");
+  } finally {
+    clearTimeout(forceInternals.retryTimer);
+    forceScheduler.dispose();
+  }
+});
+
+void test("发布脚本 - 切片 CHANGELOG 的历史回溯链接必须指向真实仓库而非占位地址", () => {
+  const scriptSrc = read("scripts/prepare-release-changelog.js");
+  assert.ok(
+    !scriptSrc.includes("(https://github.com/)"),
+    "切片脚本不得把占位链接 https://github.com/ 打进发布包"
+  );
+  assert.ok(scriptSrc.includes("pkg.repository"), "切片脚本必须从 package.json 读取仓库地址");
+
+  const pkg = readJson("package.json");
+  const repoUrl = typeof pkg.repository === "string" ? pkg.repository : pkg.repository?.url;
+  assert.ok(
+    typeof repoUrl === "string" && repoUrl.startsWith("https://github.com/DevQQQQQ/"),
+    "package.json 必须声明真实仓库地址，供切片脚本读取"
+  );
 });

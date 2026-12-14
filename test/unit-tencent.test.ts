@@ -2,10 +2,14 @@
 // 腾讯行情通道（A股/港股/美股）报文解析、深度量价指标、短报文越界守卫与新浪备用源 Failover 契约测试。
 import assert from "node:assert";
 import test from "node:test";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 import { AShareService } from "../src/services/aShareService.ts";
 import { HKStockService } from "../src/services/hkStockService.ts";
 import { USStockService } from "../src/services/usStockService.ts";
+import { MIN_TENCENT_FIELDS, parseOptionalFloat } from "../src/services/tencentBaseService.ts";
 import { normalizeSymbolKey } from "../src/utils/symbolIdentity.ts";
 import { setCustomHttpExecutor } from "../src/services/network.ts";
 import type { MarketItem } from "../src/types/index.ts";
@@ -532,4 +536,182 @@ void test("TencentBaseService - 连续主源故障自动切换新浪备用源 Fa
   } finally {
     setCustomHttpExecutor(undefined);
   }
+});
+
+void test("R2026-12-L3 回归 - 真实腾讯 ETF 报文确认下标 77/78 为溢价率与 IOPV", () => {
+  // 2026-12-14 从 https://qt.gtimg.cn/q=sh510300,sh600519 实抓的原始报文（GBK 解码后原样留存），非合成夹具。
+  // 交叉验证：ETF 的 (现价 - IOPV) / IOPV 与下标 77 的溢价率一致；个股下标 77/78 为空，不得产出数值。
+  const aService = new AShareService();
+
+  const etfRaw = 'v_sh510300="1~沪深300ETF华泰柏瑞~510300~4.070~4.067~4.070~8773676~3875905~4897771~4.070~4896~4.069~14591~4.068~23016~4.067~17098~4.066~12764~4.071~22759~4.072~4357~4.073~17984~4.074~25490~4.075~10042~~20261214161451~0.003~0.07~4.100~4.057~4.070/8773676/3576154632~8773676~357615~1.47~~~4.100~4.057~1.06~2432.87~2432.87~0.00~4.474~3.660~0.77~-8267~4.076~~~~~~357615.4632~514.6922~12646~   A~ETF~-12.10~0.17~~~~5.095~3.952~-2.70~0.39~-11.12~59775787700~59775787700~-5.40~-11.06~59775787700~-0.03~4.0711~-10.96~0.05~4.0640~CNY~0~___D__F__N~4.078~-13998~";';
+  const etf = aService.parseResponse(etfRaw);
+  assert.strictEqual(etf.length, 1);
+  const q = etf[0]!;
+  assert.strictEqual(q.type, "A_SHARE");
+  assert.strictEqual(q.name, "沪深300ETF华泰柏瑞");
+  assert.strictEqual(q.price, 4.07);
+  assert.strictEqual(q.iopv, 4.0711, "下标 78 必须是场内 ETF 的 IOPV");
+  assert.strictEqual(q.premiumRate, -0.03, "下标 77 必须是场内 ETF 的溢价率");
+  assert.ok(
+    Math.abs(((q.price - q.iopv!) / q.iopv!) * 100 - q.premiumRate!) <= 0.01,
+    "溢价率必须与现价 / IOPV 自洽"
+  );
+
+  const stockRaw = 'v_sh600519="1~贵州茅台~600519~1539.80~1542.00~1535.00~27609~12257~15352~1539.80~78~1539.66~2~1539.59~1~1539.50~8~1539.03~8~1539.90~1~1539.96~5~1539.99~4~1540.00~83~1540.20~3~~20261214161458~-2.20~-0.14~1549.89~1533.01~1539.80/27609/4262662515~27609~426266~0.22~23.43~~1549.89~1533.01~1.09~19248.76~19248.76~7.10~1696.20~1387.80~0.71~1~1543.96~22.39~23.38~~~-0.09~426266.2515~215.5720~14~   A~GP-A~14.13~0.45~3.38~30.29~26.74~1550.00~1151.01~5.07~5.91~20.75~1250081601~1250081601~0.52~8.67~1250081601~~~12.50~-0.03~~CNY~0~___D__F__N~1539.00~63~";';
+  const stock = aService.parseResponse(stockRaw);
+  assert.strictEqual(stock.length, 1);
+  const s = stock[0]!;
+  assert.strictEqual(s.type, "A_SHARE");
+  assert.strictEqual(s.name, "贵州茅台");
+  assert.strictEqual(s.iopv, undefined, "个股无 IOPV");
+  assert.strictEqual(s.premiumRate, undefined, "个股无溢价率");
+});
+
+void test("MarketManager.pollAll - 空目标零失败、全通道故障上报与单板块成功聚合", async () => {
+  const { MarketManager } = await import("../src/services/marketManager.ts");
+
+  // 1. 空目标：不得发起请求，也不得误报任何失败板块
+  const empty = await new MarketManager().pollAll({});
+  assert.deepStrictEqual(empty, { quotes: [], failedTencentSections: [], failedCryptoSections: [] });
+
+  // 2. 全通道故障：六类资产都必须进失败清单
+  try {
+    setCustomHttpExecutor(async () => {
+      throw new Error("network down");
+    });
+    const failed = await new MarketManager().pollAll({
+      funds: ["sh510300"],
+      aShares: ["sh600519"],
+      hkStocks: ["00700"],
+      usStocks: ["AAPL"],
+      cryptos: ["BTCUSDT", "safetrade:prlusdt"],
+      bscTokens: ["0xbb4CdB9CBd36B01bD1cBaEBF2De08d9173bc095c"],
+    });
+    assert.deepStrictEqual(failed.quotes, []);
+    assert.deepStrictEqual([...failed.failedTencentSections].sort(), ["A股", "基金", "港股", "美股"]);
+    assert.deepStrictEqual([...failed.failedCryptoSections].sort(), ["Alpha", "Binance", "SafeTrade"]);
+  } finally {
+    setCustomHttpExecutor(undefined);
+  }
+
+  // 3. 单板块成功：行情必须聚合进 quotes，且不得误报其他板块
+  const f = new Array(50).fill("1");
+  f[1] = "贵州茅台";
+  f[2] = "600519";
+  f[3] = "1800.00";
+  f[4] = "1780.00";
+  f[5] = "1790.00";
+  f[31] = "20.00";
+  f[32] = "1.12";
+  f[33] = "1815.00";
+  f[34] = "1785.00";
+  try {
+    setCustomHttpExecutor(async () => ({
+      status: 200,
+      statusText: "OK",
+      headers: {},
+      data: Buffer.from(`v_sh600519="${f.join("~")}";`, "utf-8"),
+    }));
+    const ok = await new MarketManager().pollAll({ aShares: ["sh600519"] });
+    assert.strictEqual(ok.quotes.length, 1);
+    assert.strictEqual(ok.quotes[0]?.price, 1800);
+    assert.deepStrictEqual(ok.failedTencentSections, []);
+    assert.deepStrictEqual(ok.failedCryptoSections, []);
+  } finally {
+    setCustomHttpExecutor(undefined);
+  }
+});
+
+void test("腾讯报文守卫 - 三个服务的短报文必须整条丢弃，恰好达标的报文越界字段必须为 undefined", () => {
+  // 守卫失败分支：字段不足的报文必须整条丢弃，不得产出残缺行情
+  assert.strictEqual(
+    new AShareService().parseResponse('v_sh600519="1~贵州茅台~600519~1800.00";').length,
+    0,
+    "A股短报文必须丢弃"
+  );
+  assert.strictEqual(
+    new HKStockService().parseResponse('v_hk00700="100~腾讯控股~00700~380.20";').length,
+    0,
+    "港股短报文必须丢弃"
+  );
+  assert.strictEqual(
+    new USStockService().parseResponse('v_usAAPL="200~苹果~AAPL.OQ~230.00";').length,
+    0,
+    "美股短报文必须丢弃"
+  );
+
+  // 恰好达到守卫下限：守卫放行，但 37 及以后的字段必须保持 undefined（§5.5）
+  const f = new Array(MIN_TENCENT_FIELDS).fill("1");
+  f[1] = "测试标的";
+  f[2] = "000001";
+  f[3] = "10.00";
+  f[4] = "9.00";
+  f[5] = "9.50";
+  f[6] = "100";
+  f[31] = "1.00";
+  f[32] = "11.11";
+  f[33] = "10.50";
+  f[34] = "9.50";
+  const raw = f.join("~");
+
+  const a = new AShareService().parseResponse(`v_sh000001="${raw}";`)[0]!;
+  assert.strictEqual(a.type, "A_SHARE");
+  assert.strictEqual(a.price, 10);
+  assert.strictEqual(a.turnover, undefined, "成交额越界必须为 undefined");
+  assert.strictEqual(a.turnoverRate, undefined);
+  assert.strictEqual(a.peTtm, undefined);
+  assert.strictEqual(a.avgPrice, undefined);
+  assert.strictEqual(a.iopv, undefined);
+  assert.strictEqual(a.premiumRate, undefined);
+
+  const hk = new HKStockService().parseResponse(`v_hk00001="${raw}";`)[0]!;
+  assert.strictEqual(hk.type, "HK_STOCK");
+  assert.strictEqual(hk.turnover, undefined);
+  assert.strictEqual(hk.pb, undefined);
+  assert.strictEqual(hk.avgPrice, undefined);
+
+  const us = new USStockService().parseResponse(`v_usTEST="${raw}";`)[0]!;
+  assert.strictEqual(us.type, "US_STOCK");
+  assert.strictEqual(us.turnover, undefined);
+  assert.strictEqual(us.pb, undefined);
+  assert.strictEqual(us.avgPrice, undefined);
+});
+
+void test("腾讯报文守卫 - parseOptionalFloat 必须区分「上游未供数」与「真实零值」", () => {
+  // 守卫外下标取到的 undefined / 占位符一律返回 undefined，禁止 `|| 0` 伪造零值
+  assert.strictEqual(parseOptionalFloat(undefined), undefined);
+  assert.strictEqual(parseOptionalFloat(""), undefined);
+  assert.strictEqual(parseOptionalFloat("-"), undefined);
+  assert.strictEqual(parseOptionalFloat("-1"), undefined);
+  assert.strictEqual(parseOptionalFloat("abc"), undefined);
+  assert.strictEqual(parseOptionalFloat("Infinity"), undefined);
+  assert.strictEqual(parseOptionalFloat("NaN"), undefined);
+
+  // 真实零值必须原样保留
+  assert.strictEqual(parseOptionalFloat("0"), 0);
+  assert.strictEqual(parseOptionalFloat("0.00"), 0);
+  assert.strictEqual(parseOptionalFloat("-2.5"), -2.5);
+  assert.strictEqual(parseOptionalFloat("1800.00"), 1800);
+});
+
+void test("腾讯报文守卫 - MIN_TENCENT_FIELDS 是三个服务的唯一守卫常量，且越界字段不得被伪装成 0", () => {
+  assert.strictEqual(MIN_TENCENT_FIELDS, 35);
+
+  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+  for (const rel of ["src/services/aShareService.ts", "src/services/hkStockService.ts", "src/services/usStockService.ts"]) {
+    const src = fs.readFileSync(path.join(repoRoot, rel), "utf8");
+    assert.ok(
+      src.includes("MIN_TENCENT_FIELDS"),
+      `${rel} 必须引用共享常量 MIN_TENCENT_FIELDS`
+    );
+    assert.ok(
+      !/\.length\s*<\s*35\b/.test(src) && !/\.length\s*>=\s*35\b/.test(src),
+      `${rel} 不得内联字段长度字面量 35（单一真相源在 tencentBaseService.ts）`
+    );
+  }
+
+  // 少一个字段即让所有 >= 35 的下标越界，读取必须走可选解析出口
+  const short = new Array(MIN_TENCENT_FIELDS - 1).fill("1");
+  assert.strictEqual(parseOptionalFloat(short[37]), undefined);
+  assert.strictEqual(parseOptionalFloat(short[MIN_TENCENT_FIELDS]), undefined);
 });

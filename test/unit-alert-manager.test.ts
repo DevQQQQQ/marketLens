@@ -2,10 +2,16 @@
 // 预警中心（AlertManager）的阈值触发、冷却防轰炸、脱敏守卫、异动提醒与历史记录契约测试。
 import assert from "node:assert";
 import test from "node:test";
+import * as vscode from "vscode";
 
 import { AlertManager } from "../src/services/alertManager.ts";
 import { sanitizeAlerts, applyAlertRuleDelta } from "../src/utils/configSanitize.ts";
 import { getSettingsWebviewHtml } from "../src/ui/settingsHtml.ts";
+
+// 本文件不激活扩展，但预警通知的按钮会派发这两个已声明命令。
+// mock 对「package.json 已声明却未注册」的命令会抛错（防止命令丢失被静默吞掉），这里注册桩命令承接。
+vscode.commands.registerCommand("marketlens.showTodayAlerts", () => undefined);
+vscode.commands.registerCommand("marketlens.openSettings", () => undefined);
 
 void test("AlertManager - 价格上限突破预警 (above > threshold)", () => {
   const manager = new AlertManager();

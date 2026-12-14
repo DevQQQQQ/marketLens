@@ -2,6 +2,7 @@
 import assert from "node:assert";
 import test from "node:test";
 import { createRequire } from "node:module";
+import { spawnSync } from "node:child_process";
 import os from "node:os";
 import fs from "node:fs";
 import path from "node:path";
@@ -1020,8 +1021,7 @@ void test("extractTargetsFromWatchlist - 标的分桶过滤与闭市跳过测试
 
   // 2. 板块关闭测试：禁用 A 股与加密货币
   const disabledTargets = extractTargetsFromWatchlist(mockWatchlist, {
-    aShareEnabled: false,
-    binanceEnabled: false,
+    enabled: { aShare: false, binance: false },
   });
   assert.deepStrictEqual(disabledTargets.funds, []);
   assert.deepStrictEqual(disabledTargets.aShares, []);
@@ -1031,8 +1031,7 @@ void test("extractTargetsFromWatchlist - 标的分桶过滤与闭市跳过测试
 
   // 3. 闭市跳过测试：A 股闭市跳过，美股不跳过
   const marketClosedTargets = extractTargetsFromWatchlist(mockWatchlist, {
-    skipAShare: true,
-    skipUSStock: false,
+    skip: { aShare: true, usStock: false },
   });
   assert.deepStrictEqual(marketClosedTargets.aShares, []);
   assert.deepStrictEqual(marketClosedTargets.usStocks, ["AAPL", "TSLA", "NVDA"]);
@@ -1047,8 +1046,7 @@ void test("extractTargetsFromWatchlist - 标的分桶过滤与闭市跳过测试
 
   // 5. 代理离线挂起跳过测试：skipBinance / skipAlpha
   const proxySuspendedTargets = extractTargetsFromWatchlist(mockWatchlist, {
-    skipBinance: true,
-    skipAlpha: true,
+    skip: { binance: true, alpha: true },
   });
   assert.deepStrictEqual(proxySuspendedTargets.cryptos, []);
   assert.deepStrictEqual(proxySuspendedTargets.bscTokens, []);
@@ -1953,16 +1951,14 @@ void test("基金板块设置与状态栏轮播/分桶抓取联动", () => {
 
   // 3. 基金板块禁用，抓取分桶应跳过基金
   const targets = extractTargetsFromWatchlist(mockWatchlist, {
-    fundEnabled: false,
-    aShareEnabled: true,
+    enabled: { fund: false, aShare: true },
   });
   assert.deepStrictEqual(targets.funds, []);
   assert.deepStrictEqual(targets.aShares, ["sh600036"]);
 
   // 4. 基金板块启用，应独立进入 funds 桶，而非混入 aShares
   const targetsWithFund = extractTargetsFromWatchlist(mockWatchlist, {
-    fundEnabled: true,
-    aShareEnabled: true,
+    enabled: { fund: true, aShare: true },
   });
   assert.deepStrictEqual(targetsWithFund.funds, ["sh510050", "sz159915"]);
   assert.deepStrictEqual(targetsWithFund.aShares, ["sh600036"]);
@@ -1976,16 +1972,15 @@ void test("scheduler - 闭市全板块跳过轮询时不应清空已缓存收盘
 
   // 1. 全板块休市/跳过抓取：targets 全部为空
   const targets = extractTargetsFromWatchlist(mockWatchlist, {
-    fundEnabled: true,
-    aShareEnabled: true,
-    hkStockEnabled: true,
-    usStockEnabled: true,
-    binanceEnabled: false,
-    alphaEnabled: false,
-    skipFund: true,
-    skipAShare: true,
-    skipHKStock: true,
-    skipUSStock: true,
+    enabled: {
+      fund: true,
+      aShare: true,
+      hkStock: true,
+      usStock: true,
+      binance: false,
+      alpha: false,
+    },
+    skip: { fund: true, aShare: true, hkStock: true, usStock: true },
   });
   assert.strictEqual(targets.aShares.length, 0);
   assert.strictEqual(targets.usStocks.length, 0);
@@ -2126,6 +2121,268 @@ void test("scripts/sync-version - package.json 版本变更全自动同步测试
     const cleanAllRes = syncVersion(tempDir, true);
     assert.strictEqual(cleanAllRes.deletedVsix.includes("marketlens-2.5.0.vsix"), true);
     assert.strictEqual(fs.existsSync(path.join(tempDir, "marketlens-2.5.0.vsix")), false, "cleanAll 时当前版本 vsix 也应被彻底删除");
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+void test("scripts/sync-version - 漂移判定缺口回归：CHANGELOG 缺段、语言包键集合、过期 vsix 与门禁只读", () => {
+  const req = createRequire(import.meta.url);
+  const { syncVersion } = req("../scripts/sync-version.js");
+  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "marketlens-sync-drift-"));
+  try {
+    // 1. CHANGELOG 缺当前版本段且没有 [Unreleased]：无可转化来源，必须计入无法自动修复的漂移
+    fs.writeFileSync(path.join(tempDir, "package.json"), JSON.stringify({ version: "3.1.0" }, null, 2), "utf8");
+    fs.writeFileSync(path.join(tempDir, "CHANGELOG.md"), "# Changelog\n\n## [3.0.0] - 2026-01-01\n", "utf8");
+    let res = syncVersion(tempDir, false, true);
+    assert.strictEqual(res.modifiedFiles.includes("CHANGELOG.md"), false, "无 [Unreleased] 时不得凭空改写 CHANGELOG");
+    assert.strictEqual(
+      res.unresolvedDrift.some((issue: string) => issue.includes("CHANGELOG.md")),
+      true,
+      "缺版本段且无 [Unreleased] 必须进入 unresolvedDrift"
+    );
+
+    // 2. 语言包键集合：占位符缺键、基准多出的键未翻译、语言包多出的键都必须报告
+    fs.writeFileSync(
+      path.join(tempDir, "package.json"),
+      JSON.stringify({ version: "3.1.0", displayName: "%displayName%", description: "%description%" }),
+      "utf8"
+    );
+    fs.writeFileSync(
+      path.join(tempDir, "package.nls.json"),
+      JSON.stringify({ displayName: "MarketLens", legacyKey: "legacy" }),
+      "utf8"
+    );
+    fs.writeFileSync(
+      path.join(tempDir, "package.nls.zh-cn.json"),
+      JSON.stringify({ displayName: "市场透镜", staleKey: "过期键" }),
+      "utf8"
+    );
+    res = syncVersion(tempDir, false, true);
+    const nlsIssues: string[] = res.unresolvedDrift;
+    assert.strictEqual(
+      nlsIssues.some((issue) => issue.includes("package.nls.json 缺少占位符键 %description%")),
+      true,
+      "package.json 引用的占位符必须在基准语言包里有键"
+    );
+    assert.strictEqual(
+      nlsIssues.some((issue) => issue.includes("package.nls.zh-cn.json 缺少键 legacyKey")),
+      true,
+      "其他语言包缺键必须报告"
+    );
+    assert.strictEqual(
+      nlsIssues.some((issue) => issue.includes("package.nls.zh-cn.json 存在基准语言包没有的键 staleKey")),
+      true,
+      "其他语言包多出的键必须报告"
+    );
+
+    // 2.1 完全缺少基准语言包但 package.json 引用了占位符
+    fs.rmSync(path.join(tempDir, "package.nls.json"));
+    fs.rmSync(path.join(tempDir, "package.nls.zh-cn.json"));
+    res = syncVersion(tempDir, false, true);
+    assert.strictEqual(
+      res.unresolvedDrift.some((issue: string) => issue.includes("缺少 package.nls.json")),
+      true
+    );
+
+    // 3. 过期 vsix 必须参与漂移判定，且 --fail-on-drift（不带 --dry-run）绝不能写盘或删包
+    fs.writeFileSync(path.join(tempDir, "package.json"), JSON.stringify({ version: "3.1.0" }, null, 2), "utf8");
+    fs.writeFileSync(
+      path.join(tempDir, "CHANGELOG.md"),
+      "# Changelog\n\n## [Unreleased]\n\n## [3.1.0] - 2026-01-02\n",
+      "utf8"
+    );
+    const syncedReadme = '<img src="https://img.shields.io/badge/Release-v3.1.0-blue.svg" alt="Version">';
+    fs.writeFileSync(path.join(tempDir, "README.md"), syncedReadme, "utf8");
+    fs.writeFileSync(path.join(tempDir, "marketlens-3.0.0.vsix"), "stale-pkg", "utf8");
+
+    res = syncVersion(tempDir, false, true);
+    assert.strictEqual(res.modifiedFiles.length, 0, "文档与版本已同步时不应有可自动修复项");
+    assert.deepStrictEqual(res.unresolvedDrift, []);
+    assert.deepStrictEqual(res.deletedVsix, ["marketlens-3.0.0.vsix"], "过期 vsix 必须在预检中被识别");
+
+    fs.mkdirSync(path.join(tempDir, "scripts"));
+    fs.copyFileSync(path.join(repoRoot, "scripts", "sync-version.js"), path.join(tempDir, "scripts", "sync-version.js"));
+    const failRun = spawnSync(process.execPath, [path.join(tempDir, "scripts", "sync-version.js"), "--fail-on-drift"], {
+      encoding: "utf8",
+    });
+    assert.strictEqual(failRun.status, 1, "过期 vsix 存在时门禁必须以非零码退出");
+    assert.strictEqual((failRun.stderr || "").includes("Version drift detected"), true);
+    assert.strictEqual(fs.existsSync(path.join(tempDir, "marketlens-3.0.0.vsix")), true, "门禁模式不得删除 vsix");
+    assert.strictEqual(fs.readFileSync(path.join(tempDir, "README.md"), "utf8"), syncedReadme, "门禁模式不得写盘");
+
+    // 3.1 完全同步的仓库门禁必须通过
+    fs.rmSync(path.join(tempDir, "marketlens-3.0.0.vsix"));
+    const passRun = spawnSync(process.execPath, [path.join(tempDir, "scripts", "sync-version.js"), "--fail-on-drift"], {
+      encoding: "utf8",
+    });
+    assert.strictEqual(passRun.status, 0, "无漂移时门禁必须以零码退出");
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+void test("scripts/check-vsix - 锁文件、源码目录与 source map 必须被拦截，合规产物必须放行", () => {
+  const req = createRequire(import.meta.url);
+  const { readZipEntryNames, findForbiddenEntries } = req("../scripts/check-vsix.js");
+  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+
+  // 1. 当前真实产物的条目集合必须零违规
+  assert.deepStrictEqual(
+    findForbiddenEntries([
+      "extension.vsixmanifest",
+      "[Content_Types].xml",
+      "extension/changelog.md",
+      "extension/LICENSE.txt",
+      "extension/package.json",
+      "extension/package.nls.json",
+      "extension/package.nls.zh-cn.json",
+      "extension/readme.md",
+      "extension/assets/icon.png",
+      "extension/assets/icon.svg",
+      "extension/dist/extension.js",
+    ]),
+    []
+  );
+
+  // 2. 锁文件、源码/测试/脚本/文档目录与 source map 必须逐条命中
+  const violations: string[] = findForbiddenEntries([
+    "extension/pnpm-lock.yaml",
+    "extension/package-lock.json",
+    "extension/src/extension.ts",
+    "extension/test/unit.test.ts",
+    "extension/scripts/build.js",
+    "extension/docs/项目全面体检报告.md",
+    "extension/dist/extension.js.map",
+  ]);
+  assert.strictEqual(violations.length, 7, `7 条非发布资产必须全部被识别，实际：${violations.join(" | ")}`);
+
+  // 3. 解析器：合成 zip 的中央目录必须能读出全部条目名
+  const buildStoreZip = (names: string[]): Buffer => {
+    const locals: Buffer[] = [];
+    const centrals: Buffer[] = [];
+    let offset = 0;
+    for (const name of names) {
+      const nameBuf = Buffer.from(name, "utf8");
+      const data = Buffer.from("x", "utf8");
+      const local = Buffer.alloc(30);
+      local.writeUInt32LE(0x04034b50, 0);
+      local.writeUInt16LE(20, 4);
+      local.writeUInt32LE(data.length, 18);
+      local.writeUInt32LE(data.length, 22);
+      local.writeUInt16LE(nameBuf.length, 26);
+      const central = Buffer.alloc(46);
+      central.writeUInt32LE(0x02014b50, 0);
+      central.writeUInt16LE(20, 4);
+      central.writeUInt16LE(20, 6);
+      central.writeUInt32LE(data.length, 20);
+      central.writeUInt32LE(data.length, 24);
+      central.writeUInt16LE(nameBuf.length, 28);
+      central.writeUInt32LE(offset, 42);
+      locals.push(local, nameBuf, data);
+      centrals.push(central, nameBuf);
+      offset += local.length + nameBuf.length + data.length;
+    }
+    const centralBuf = Buffer.concat(centrals);
+    const eocd = Buffer.alloc(22);
+    eocd.writeUInt32LE(0x06054b50, 0);
+    eocd.writeUInt16LE(names.length, 8);
+    eocd.writeUInt16LE(names.length, 10);
+    eocd.writeUInt32LE(centralBuf.length, 12);
+    eocd.writeUInt32LE(offset, 16);
+    return Buffer.concat([...locals, centralBuf, eocd]);
+  };
+
+  const zipNames = ["extension/package.json", "extension/pnpm-lock.yaml"];
+  assert.deepStrictEqual(readZipEntryNames(buildStoreZip(zipNames)), zipNames);
+  assert.throws(() => readZipEntryNames(Buffer.from("not a zip at all")), /不是有效的 zip 文件/);
+
+  // 4. CLI：违规产物必须以非零码退出，合规产物必须通过
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "marketlens-vsix-check-"));
+  try {
+    const badPath = path.join(tempDir, "marketlens-9.9.9.vsix");
+    const goodPath = path.join(tempDir, "marketlens-9.9.8.vsix");
+    fs.writeFileSync(badPath, buildStoreZip(["extension/package.json", "extension/pnpm-lock.yaml"]));
+    fs.writeFileSync(goodPath, buildStoreZip(["extension/package.json", "extension/dist/extension.js"]));
+
+    const scriptPath = path.join(repoRoot, "scripts", "check-vsix.js");
+    const badRun = spawnSync(process.execPath, [scriptPath, badPath], { encoding: "utf8" });
+    assert.strictEqual(badRun.status, 1, "含锁文件的产物必须让门禁失败");
+    assert.strictEqual((badRun.stderr || "").includes("pnpm-lock.yaml"), true);
+
+    const goodRun = spawnSync(process.execPath, [scriptPath, goodPath], { encoding: "utf8" });
+    assert.strictEqual(goodRun.status, 0, "合规产物必须通过门禁");
+
+    const missingRun = spawnSync(process.execPath, [scriptPath, path.join(tempDir, "missing.vsix")], {
+      encoding: "utf8",
+    });
+    assert.strictEqual(missingRun.status, 1, "产物缺失必须让门禁失败");
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+void test("scripts/prepare-release-changelog - CHANGELOG 有未提交改动时必须拒绝切片，干净工作区与非 git 环境按原流程工作", () => {
+  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "marketlens-changelog-"));
+  try {
+    fs.mkdirSync(path.join(tempDir, "scripts"));
+    fs.copyFileSync(
+      path.join(repoRoot, "scripts", "prepare-release-changelog.js"),
+      path.join(tempDir, "scripts", "prepare-release-changelog.js")
+    );
+    const changelogPath = path.join(tempDir, "CHANGELOG.md");
+    const backupPath = path.join(tempDir, ".CHANGELOG.full.bak");
+    const fullChangelog =
+      "# Changelog\n\n## [Unreleased]\n\n## [1.0.3] - 2026-01-03\n\n## [1.0.2] - 2026-01-02\n\n## [1.0.1] - 2026-01-01\n\n## [1.0.0] - 2025-12-31\n";
+    fs.writeFileSync(changelogPath, fullChangelog, "utf8");
+
+    // 阻止 git 向上层目录查找仓库，保证「非 git 环境」这一分支可确定复现
+    const env = { ...process.env, GIT_CEILING_DIRECTORIES: path.dirname(tempDir) };
+    const runScript = (args: string[]) =>
+      spawnSync(process.execPath, [path.join(tempDir, "scripts", "prepare-release-changelog.js"), ...args], {
+        encoding: "utf8",
+        env,
+      });
+    const git = (args: string[]) =>
+      spawnSync("git", ["-c", "user.name=test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", ...args], {
+        cwd: tempDir,
+        encoding: "utf8",
+        env,
+      });
+
+    // 1. 非 git 环境：无法校验时告警并继续切片
+    const noGitRun = runScript([]);
+    assert.strictEqual(noGitRun.status, 0, "非 git 环境应告警后继续");
+    assert.strictEqual((noGitRun.stderr || "").includes("无法通过 git 校验"), true);
+    assert.strictEqual(fs.readFileSync(changelogPath, "utf8").includes("## [1.0.0]"), false, "应只保留最近 3 个版本");
+    assert.strictEqual(fs.existsSync(backupPath), true);
+
+    // 2. --restore 必须还原全量日志并清理备份
+    const restoreRun = runScript(["--restore"]);
+    assert.strictEqual(restoreRun.status, 0);
+    assert.strictEqual(fs.readFileSync(changelogPath, "utf8"), fullChangelog);
+    assert.strictEqual(fs.existsSync(backupPath), false);
+
+    // 3. git 仓库且 CHANGELOG 已提交：正常切片
+    assert.strictEqual(git(["init", "-q"]).status, 0);
+    assert.strictEqual(git(["add", "CHANGELOG.md"]).status, 0);
+    assert.strictEqual(git(["commit", "-q", "-m", "init"]).status, 0);
+    const cleanRun = runScript([]);
+    assert.strictEqual(cleanRun.status, 0, "CHANGELOG 已提交时应允许切片");
+    assert.strictEqual(fs.readFileSync(changelogPath, "utf8").includes("## [1.0.0]"), false);
+    assert.strictEqual(runScript(["--restore"]).status, 0);
+
+    // 4. CHANGELOG 存在未提交改动：必须拒绝切片，且不得留下备份或截断文件
+    fs.appendFileSync(changelogPath, "\n- 尚未提交的改动\n", "utf8");
+    const dirtyContent = fs.readFileSync(changelogPath, "utf8");
+    const dirtyRun = runScript([]);
+    assert.strictEqual(dirtyRun.status, 1, "未提交改动时必须拒绝切片");
+    assert.strictEqual((dirtyRun.stderr || "").includes("存在未提交改动"), true);
+    assert.strictEqual(fs.readFileSync(changelogPath, "utf8"), dirtyContent, "拒绝切片时不得改动 CHANGELOG");
+    assert.strictEqual(fs.existsSync(backupPath), false, "拒绝切片时不得生成备份");
   } finally {
     fs.rmSync(tempDir, { recursive: true, force: true });
   }
