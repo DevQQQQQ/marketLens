@@ -26,10 +26,8 @@ export interface InvalidSymbolCacheOptions {
  * - clear / clearSuppression：清理接口
  */
 export class InvalidSymbolCache {
-  /** 公开只读抑制到期 Map（仅用于测试注入过期时间） */
-  public readonly invalid = new Map<string, number>();
-  /** 公开只读连续失败计数 Map（仅用于测试观察） */
-  public readonly failureCounts = new Map<string, number>();
+  private readonly invalid = new Map<string, number>();
+  private readonly failureCounts = new Map<string, number>();
   private readonly ttlMs: number;
   private readonly maxFailures: number;
   private readonly normalize: (raw: string) => string;
@@ -49,10 +47,20 @@ export class InvalidSymbolCache {
     if (!expireAt) return false;
     if (Date.now() > expireAt) {
       this.invalid.delete(key);
-      // 注意：failureCounts 保留，让过期后从 0 开始重新累计
+      // 抑制条目由 markInvalid 写入，写入时失败计数已清零，因此过期后自然从 0 重新累计
       return false;
     }
     return true;
+  }
+
+  /** 当前处于抑制状态的条目数（只读观察口，避免外部改写内部 Map） */
+  public get suppressedCount(): number {
+    return this.invalid.size;
+  }
+
+  /** 指定标的当前的连续失败计数（只读观察口） */
+  public getFailureCount(raw: string): number {
+    return this.failureCounts.get(this.normalize(raw)) ?? 0;
   }
 
   /** 累加连续失败计数，达到阈值自动抑制；返回是否已进入抑制 */

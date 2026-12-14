@@ -1,21 +1,17 @@
 // src/utils/statusBarQuotes.ts
-import type { AssetType, MarketSection } from "../types";
+import type { AssetType, MarketSection, SectionToggle, SectionToggleOptions } from "../types";
 import { normalizeSymbolKey, stripMarketPrefix, normalizeAShareCode } from "./symbolIdentity.ts";
 import { ASSET_TYPE_TO_SECTION_MAP, isFundGroupName, resolveItemAssetType } from "./sectionResolve.ts";
 import { isItemMarketClosed } from "./marketClosed.ts";
 import { resolveItemDisplayName } from "./displayName.ts";
 
-export interface StatusBarQuotesOptions {
+export interface StatusBarQuotesOptions extends SectionToggleOptions {
   statusBarEnabled?: boolean;
   autoCollapseClosedGroups?: boolean;
   now?: Date;
-  fund?: { enabled?: boolean; statusBar?: boolean };
-  aShare?: { enabled?: boolean; statusBar?: boolean };
-  hkStock?: { enabled?: boolean; statusBar?: boolean };
-  usStock?: { enabled?: boolean; statusBar?: boolean };
-  binance?: { enabled?: boolean; statusBar?: boolean };
-  alpha?: { enabled?: boolean; statusBar?: boolean };
 }
+
+const DEFAULT_SECTION_TOGGLE: SectionToggle = { enabled: true, statusBar: true };
 
 /**
  * 纯算法函数：从 watchlist 中按板块开关与休市管理策略提取参与底部状态栏轮播的标的行情
@@ -32,27 +28,20 @@ export function extractStatusBarQuotes<
   quoteCache: Map<string, T>,
   options: StatusBarQuotesOptions = {}
 ): T[] {
-  const {
-    statusBarEnabled = true,
-    fund = { enabled: true, statusBar: true },
-    aShare = { enabled: true, statusBar: true },
-    hkStock = { enabled: true, statusBar: true },
-    usStock = { enabled: true, statusBar: true },
-    binance = { enabled: true, statusBar: true },
-    alpha = { enabled: true, statusBar: true },
-  } = options;
+  const { statusBarEnabled = true } = options;
 
   if (statusBarEnabled === false) {
     return [];
   }
 
-  const resolvedSections: Record<MarketSection, { enabled?: boolean; statusBar?: boolean }> = {
-    fund,
-    aShare,
-    hkStock,
-    usStock,
-    binance,
-    alpha,
+  // 穷尽性由 `Record<MarketSection, …>` 注解保证：新增板块漏写即 typecheck 红。
+  const resolvedSections: Record<MarketSection, SectionToggle> = {
+    fund: options.fund ?? DEFAULT_SECTION_TOGGLE,
+    aShare: options.aShare ?? DEFAULT_SECTION_TOGGLE,
+    hkStock: options.hkStock ?? DEFAULT_SECTION_TOGGLE,
+    usStock: options.usStock ?? DEFAULT_SECTION_TOGGLE,
+    binance: options.binance ?? DEFAULT_SECTION_TOGGLE,
+    alpha: options.alpha ?? DEFAULT_SECTION_TOGGLE,
   };
 
   const isSectionActive = (type?: string): boolean => {
@@ -78,7 +67,8 @@ export function extractStatusBarQuotes<
 
       const assetType = resolveItemAssetType(item, groupName);
       if (isFundGroup) {
-        if (fund.enabled === false || fund.statusBar === false) {
+        const fundConf = resolvedSections.fund;
+        if (fundConf.enabled === false || fundConf.statusBar === false) {
           continue;
         }
       } else if (!isSectionActive(assetType)) {

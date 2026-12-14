@@ -1,6 +1,13 @@
 // src/utils/config.ts
 import * as vscode from "vscode";
-import type { MarketLensConfig, MarketSection, MarketClosingSection } from "../types/index.ts";
+import type {
+  MarketLensConfig,
+  MarketSection,
+  MarketClosingSection,
+  Market24hSection,
+  SectionBaseConfig,
+  ClosingSectionConfig,
+} from "../types/index.ts";
 import { MARKET_SECTIONS, MARKET_CLOSING_SECTIONS } from "../types/index.ts";
 
 import { sanitizeAlerts, sanitizeWatchlist } from "./configSanitize.ts";
@@ -90,15 +97,23 @@ export function readConfig(): MarketLensConfig {
     }
   }
 
-  const fund    = readClosingSection(cfg, "fund",    { networkMode: "direct", proxyUrl: globalProxy });
-  const aShare  = readClosingSection(cfg, "aShare",  { networkMode: "direct", proxyUrl: globalProxy });
-  const hkStock = readClosingSection(cfg, "hkStock", { networkMode: "direct", proxyUrl: globalProxy });
-  const usStock = readClosingSection(cfg, "usStock", { networkMode: "direct", proxyUrl: globalProxy });
-  const binance = readSectionBase(cfg, "binance", { networkMode: "proxy",  proxyUrl: globalProxy });
-  const alpha   = readSectionBase(cfg, "alpha",   { networkMode: "proxy",  proxyUrl: globalProxy });
+  // 板块读取按两个子集分组，注解为 Record<MarketClosingSection, …> / Record<Market24hSection, …>：
+  // 新增板块漏写即 typecheck 红（此前是六行无注解的手写读取，新增板块只会运行时拿到 undefined）。
+  const closingSections: Record<MarketClosingSection, ClosingSectionConfig> = {
+    fund: readClosingSection(cfg, "fund", { networkMode: "direct", proxyUrl: globalProxy }),
+    aShare: readClosingSection(cfg, "aShare", { networkMode: "direct", proxyUrl: globalProxy }),
+    hkStock: readClosingSection(cfg, "hkStock", { networkMode: "direct", proxyUrl: globalProxy }),
+    usStock: readClosingSection(cfg, "usStock", { networkMode: "direct", proxyUrl: globalProxy }),
+  };
+  const alwaysOnSections: Record<Market24hSection, SectionBaseConfig> = {
+    binance: readSectionBase(cfg, "binance", { networkMode: "proxy", proxyUrl: globalProxy }),
+    alpha: readSectionBase(cfg, "alpha", { networkMode: "proxy", proxyUrl: globalProxy }),
+  };
 
   const explicitStatusBarEnabled = cfg.get<boolean>("statusBar.enabled");
-  const anyTabsStatusBar = fund.statusBar || aShare.statusBar || hkStock.statusBar || usStock.statusBar || binance.statusBar || alpha.statusBar;
+  const anyTabsStatusBar = [...Object.values(closingSections), ...Object.values(alwaysOnSections)].some(
+    (section) => section.statusBar
+  );
   // 总控开关判定：显式关闭时彻底关闭状态栏；未显式关闭时，只要有任意板块开启轮播即保持状态栏展示
   const isStatusBarEnabled = computeStatusBarEnabled(explicitStatusBarEnabled, anyTabsStatusBar);
 
@@ -130,12 +145,8 @@ export function readConfig(): MarketLensConfig {
     },
     autoCollapseClosedGroups: cfg.get<boolean>("autoCollapseClosedGroups", true),
 
-    fund,
-    aShare,
-    hkStock,
-    usStock,
-    binance,
-    alpha,
+    ...closingSections,
+    ...alwaysOnSections,
 
     watchlist: sanitizeWatchlist(cfg.get("watchlist", {})),
     alerts: sanitizeAlerts(cfg.get("alerts", {})),

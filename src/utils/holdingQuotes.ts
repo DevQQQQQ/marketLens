@@ -1,5 +1,5 @@
 // src/utils/holdingQuotes.ts
-import type { AssetType, MarketSection, MarketItem } from "../types";
+import type { AssetType, MarketSection, MarketItem, SectionToggle, SectionToggleOptions } from "../types";
 import { normalizeSymbolKey, normalizeAShareCode } from "./symbolIdentity.ts";
 import { resolveQuoteCurrency } from "./format.ts";
 import { ASSET_TYPE_TO_SECTION_MAP, isFundGroupName, resolveItemAssetType, resolveItemSection } from "./sectionResolve.ts";
@@ -24,7 +24,7 @@ export interface HoldingItemQuote {
 }
 
 /** 提取持仓行情过滤选项 */
-export interface ExtractHoldingQuotesOptions {
+export interface ExtractHoldingQuotesOptions extends SectionToggleOptions {
   statusBarEnabled?: boolean;
   autoCollapseClosedGroups?: boolean;
   now?: Date;
@@ -34,12 +34,6 @@ export interface ExtractHoldingQuotesOptions {
    * 状态栏持仓条与总账展示口径不同，总账必须覆盖全量有效持仓。
    */
   forPortfolio?: boolean;
-  fund?: { enabled?: boolean; statusBar?: boolean };
-  aShare?: { enabled?: boolean; statusBar?: boolean };
-  hkStock?: { enabled?: boolean; statusBar?: boolean };
-  usStock?: { enabled?: boolean; statusBar?: boolean };
-  binance?: { enabled?: boolean; statusBar?: boolean };
-  alpha?: { enabled?: boolean; statusBar?: boolean };
 }
 
 /**
@@ -57,7 +51,8 @@ export function extractHoldingQuotes(
     return [];
   }
 
-  const resolvedSections: Record<MarketSection, { enabled?: boolean; statusBar?: boolean } | undefined> = {
+  // 穷尽性由 `Record<MarketSection, …>` 注解保证：新增板块漏写即 typecheck 红。
+  const resolvedSections: Record<MarketSection, SectionToggle | undefined> = {
     fund: options?.fund,
     aShare: options?.aShare,
     hkStock: options?.hkStock,

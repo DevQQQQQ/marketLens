@@ -11,7 +11,7 @@ import { readConfig, SECTION_DEFAULT_GROUP_NAMES } from "./utils/config.ts";
 import { mutateWatchlist, readWatchlistFresh } from "./utils/watchlistWrite.ts";
 import { SettingsWebviewPanel } from "./ui/settingsWebview.ts";
 import { logger } from "./utils/logger.ts";
-import { canOpenPrompt, emitStatusMessage, isBossKeyActive, maskNumbers, showInfoMessage } from "./utils/feedback.ts";
+import { canOpenPrompt, emitStatusMessage, isBossKeyActive, isMasked, maskNumbers, showInfoMessage } from "./utils/feedback.ts";
 
 export interface WatchlistOpsContext {
   quoteCache: Map<string, MarketItem>;
@@ -575,7 +575,7 @@ export class WatchlistOps {
 
     // 二次确认，防止手滑误删
     const confirm = await vscode.window.showWarningMessage(
-      `确定要从自选中删除 "${targetName || targetSymbol}" 吗？`,
+      maskNumbers(`确定要从自选中删除 "${targetName || targetSymbol}" 吗？`),
       { modal: true },
       "删除",
       "取消"
@@ -798,7 +798,7 @@ export class WatchlistOps {
     ];
 
     const pickedCond = await vscode.window.showQuickPick(conditionOptions, {
-      title: `为【${targetName || targetSymbol}】设置预警 (${priceHint})`,
+      title: maskNumbers(`为【${targetName || targetSymbol}】设置预警 (${priceHint})`),
       placeHolder: "选择预警类型",
     });
 
@@ -832,14 +832,14 @@ export class WatchlistOps {
       prompt = maskNumbers(`请输入【${targetName || targetSymbol}】跌破下限价格（需大于 0，现价 ${currentPrice || "--"}）:`);
       defaultValue = existing.below ? String(existing.below) : currentPrice ? String(currentPrice) : "";
     } else if (pickedCond.action === "changePercent") {
-      prompt = `请输入【${targetName || targetSymbol}】单日涨跌幅阈值百分比（如输入 5 表示涨跌超 5% 预警）:`;
+      prompt = maskNumbers(`请输入【${targetName || targetSymbol}】单日涨跌幅阈值百分比（如输入 5 表示涨跌超 5% 预警）:`);
       defaultValue = existing.changePercent ? String(existing.changePercent) : "5";
     }
 
     const inputVal = await vscode.window.showInputBox({
-      title: `设置预警阈值 · ${targetName || targetSymbol}`,
+      title: maskNumbers(`设置预警阈值 · 【${targetName || targetSymbol}】`),
       prompt,
-      value: defaultValue,
+      value: maskNumbers(defaultValue),
       validateInput: (val) => {
         const num = parseFloat(val);
         if (isNaN(num) || num <= 0) {
@@ -962,7 +962,7 @@ export class WatchlistOps {
       (it) => normalizeSymbolKey(it.symbol) === normalizeSymbolKey(targetSymbol!) || it.symbol === targetSymbol
     );
     if (preItemIndex === -1) {
-      void vscode.window.showWarningMessage(`未在分组【${targetGroup}】中找到标的 ${targetSymbol}`);
+      void vscode.window.showWarningMessage(maskNumbers(`未在分组【${targetGroup}】中找到标的 【${targetSymbol}】`));
       return;
     }
 
@@ -972,9 +972,9 @@ export class WatchlistOps {
 
     const pricePrompt = currentPrice && currentPrice > 0 ? maskNumbers(` (当前现价: ${currentPrice})`) : "";
     const costInput = await vscode.window.showInputBox({
-      title: `设置持仓成本 - ${targetName} (${targetSymbol})`,
+      title: maskNumbers(`设置持仓成本 - 【${targetName} (${targetSymbol})】`),
       prompt: `请输入买入成本单价${pricePrompt}，留空或输入 0 则清除持仓`,
-      value: initialCost,
+      value: maskNumbers(initialCost),
       validateInput: (v) => {
         const trimmed = v.trim();
         if (!trimmed) return null;
@@ -1004,7 +1004,7 @@ export class WatchlistOps {
           return { ...fresh, [targetGroup!]: groupList };
         });
         if (result === undefined) {
-          void vscode.window.showWarningMessage(`未在分组【${targetGroup}】中找到标的 ${targetSymbol}`);
+          void vscode.window.showWarningMessage(maskNumbers(`未在分组【${targetGroup}】中找到标的 【${targetSymbol}】`));
           return;
         }
         this.rebuildTree(result);
@@ -1020,9 +1020,9 @@ export class WatchlistOps {
     if (!Number.isFinite(costVal) || costVal <= 0) return;
 
     const sharesInput = await vscode.window.showInputBox({
-      title: `设置持仓数量 - ${targetName} (${targetSymbol})`,
+      title: maskNumbers(`设置持仓数量 - 【${targetName} (${targetSymbol})】`),
       prompt: `请输入持仓数量 / 股数 / 币数`,
-      value: initialShares || "100",
+      value: maskNumbers(initialShares || "100"),
       validateInput: (v) => {
         const trimmed = v.trim();
         if (!trimmed) return "持仓数量不能为空";
@@ -1049,7 +1049,7 @@ export class WatchlistOps {
         return { ...fresh, [targetGroup!]: groupList };
       });
       if (result === undefined) {
-        void vscode.window.showWarningMessage(`未在分组【${targetGroup}】中找到标的 ${targetSymbol}`);
+        void vscode.window.showWarningMessage(maskNumbers(`未在分组【${targetGroup}】中找到标的 【${targetSymbol}】`));
         return;
       }
       this.rebuildTree(result);
@@ -1203,10 +1203,13 @@ export class WatchlistOps {
       currentName = picked.name;
     }
 
+    const masked = isMasked();
     const input = await vscode.window.showInputBox({
-      title: `设置标的展示简称 / 别名: ${currentName} (${targetSymbol})`,
-      prompt: "输入要在侧边栏和状态栏优先展示的简短别名（如“茅台”、“红利低波”）；留空清空别名并恢复默认",
-      value: currentAlias || "",
+      title: maskNumbers(`设置标的展示简称 / 别名: 【${currentName} (${targetSymbol})】`),
+      prompt: masked
+        ? "当前显示模式下不预填现有别名；输入新别名即可修改，留空表示不修改"
+        : "输入要在侧边栏和状态栏优先展示的简短别名（如“茅台”、“红利低波”）；留空清空别名并恢复默认",
+      value: masked ? "" : currentAlias || "",
       placeHolder: "例如：茅台",
       validateInput: (value) => {
         const trimmed = value.trim();
@@ -1228,6 +1231,9 @@ export class WatchlistOps {
     if (idx === -1) return;
 
     const trimmed = input.trim();
+    // 脱敏态不预填真实别名，留空只能解释为「不修改」：按常规语义清空会直接抹掉用户数据
+    if (masked && !trimmed) return;
+
     const currentItem = list[idx]!;
     if (trimmed) {
       list[idx] = { ...currentItem, alias: trimmed };

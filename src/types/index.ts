@@ -21,6 +21,24 @@ export const MARKET_CLOSING_SECTIONS = ["fund", "aShare", "hkStock", "usStock"] 
 export type MarketClosingSection = (typeof MARKET_CLOSING_SECTIONS)[number];
 
 /**
+ * 「7×24 不休市板块子集」的唯一定义点：MARKET_CLOSING_SECTIONS 在 MARKET_SECTIONS 中的补集。
+ *
+ * 此前各调用点手写 `"binance" | "alpha"` 内联联合，新增 7×24 板块时 typecheck 不会变红，
+ * 只会在运行时静默漏项（代理挂起 / 跳过逻辑拿不到该板块）。这里从两个既有真相源派生，
+ * 不引入第三份手写清单。
+ */
+export type Market24hSection = Exclude<MarketSection, MarketClosingSection>;
+export const MARKET_24H_SECTIONS: readonly Market24hSection[] = MARKET_SECTIONS.filter(
+  (section): section is Market24hSection =>
+    !(MARKET_CLOSING_SECTIONS as readonly MarketSection[]).includes(section)
+);
+
+/** 判定某板块是否为 7×24 市场（代理挂起 / 不合成休市键等分支的统一入口）。 */
+export function isMarket24hSection(section: MarketSection | undefined): section is Market24hSection {
+  return section !== undefined && (MARKET_24H_SECTIONS as readonly MarketSection[]).includes(section);
+}
+
+/**
  * 所有板块共有的身份与基础行情字段。
  *
  * 可选数值位一律显式允许 `undefined`：解析层（§5.5）对「上游未供数」的语义就是产出
@@ -167,7 +185,41 @@ export const GROUP_SORT_MODES = [
 /** 分组排序模式 */
 export type GroupSortMode = (typeof GROUP_SORT_MODES)[number];
 
-export interface MarketLensConfig {
+/**
+ * 板块级配置的公共形态：7×24 板块（Binance / Alpha）只有这一层。
+ *
+ * 用 type 而非 interface：设置面板按动态字段名写入板块配置（`extension.ts` 的 `onDidUpdateSetting`），
+ * 需要对象类型可赋给 `Record<string, unknown>`，而 interface 不具备隐式索引签名。
+ */
+export type SectionBaseConfig = {
+  enabled: boolean;
+  networkMode: "proxy" | "direct";
+  proxyUrl: string;
+  statusBar: boolean;
+};
+
+/** 有休市概念的板块：在公共形态上多一个休市开关（§5.3）。 */
+export type ClosingSectionConfig = SectionBaseConfig & {
+  stopOnMarketClosed: boolean;
+};
+
+/**
+ * 分板块配置：由两个板块子集派生，新增板块时 `MarketLensConfig` 必须同步提供该键，
+ * 漏写即 typecheck 红（此前是六行手写字段，新增板块不报错、只会运行时拿到 `undefined`）。
+ */
+export type SectionConfigMap = {
+  [K in MarketClosingSection]: ClosingSectionConfig;
+} & {
+  [K in Market24hSection]: SectionBaseConfig;
+};
+
+/** 板块开关的最小形态：状态栏 / 持仓提取只关心 enabled 与 statusBar。 */
+export type SectionToggle = { enabled?: boolean; statusBar?: boolean };
+
+/** 由 `MARKET_SECTIONS` 派生的板块开关选项：新增板块无需改本类型。 */
+export type SectionToggleOptions = { [K in MarketSection]?: SectionToggle };
+
+export interface MarketLensConfig extends SectionConfigMap {
   // ── 全局设置 ──
   autoRefresh: boolean;
   refreshInterval: number;
@@ -185,14 +237,6 @@ export interface MarketLensConfig {
   autoCollapseClosedGroups?: boolean;
   proxyPort?: number;
   proxyUrl?: string;
-
-  // ── 分板块独立设置 ──
-  fund:    { enabled: boolean; networkMode: "proxy" | "direct"; proxyUrl: string; stopOnMarketClosed: boolean; statusBar: boolean };
-  aShare:  { enabled: boolean; networkMode: "proxy" | "direct"; proxyUrl: string; stopOnMarketClosed: boolean; statusBar: boolean };
-  hkStock: { enabled: boolean; networkMode: "proxy" | "direct"; proxyUrl: string; stopOnMarketClosed: boolean; statusBar: boolean };
-  usStock: { enabled: boolean; networkMode: "proxy" | "direct"; proxyUrl: string; stopOnMarketClosed: boolean; statusBar: boolean };
-  binance: { enabled: boolean; networkMode: "proxy" | "direct"; proxyUrl: string; statusBar: boolean };
-  alpha:   { enabled: boolean; networkMode: "proxy" | "direct"; proxyUrl: string; statusBar: boolean };
 
   // ── 自选列表 ──
   watchlist: WatchlistConfig;
