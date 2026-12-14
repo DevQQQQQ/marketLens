@@ -371,7 +371,7 @@ function createProxyConnectTunnel(
 /**
  * 依据响应头的 Content-Encoding 对原始报文进行透明解压（支持 gzip / deflate / br）
  */
-function decompressBufferIfNeeded(buffer: Buffer, contentEncoding?: string): Buffer {
+export function decompressBufferIfNeeded(buffer: Buffer, contentEncoding?: string): Buffer {
   if (!contentEncoding || buffer.length === 0) {
     return buffer;
   }

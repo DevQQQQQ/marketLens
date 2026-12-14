@@ -93,7 +93,7 @@ export interface FundPanoramaData {
   readonly topTurnover: readonly PanoramaRankCardItem[];
 }
 
-function formatAmount(amountYuan: number): string {
+export function formatAmount(amountYuan: number): string {
   const sign = amountYuan < 0 ? "-" : "";
   const abs = Math.abs(amountYuan);
   if (abs >= 1e12) {

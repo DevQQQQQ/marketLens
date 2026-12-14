@@ -6,6 +6,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { setCustomHttpExecutor } from "../src/services/network.ts";
+import { formatAmount } from "../src/services/panoramaService.ts";
 import {
   migrateLegacyBinanceGroup,
   MIGRATION_BINANCE_GROUP_KEY,
@@ -436,4 +437,17 @@ void test("migrateLegacyColorScheme - 老用户未显式配置时保留绿涨红
   } finally {
     (vscode.workspace as any).getConfiguration = origGetConfig;
   }
+});
+
+// ── formatAmount: 市值分级格式化（万亿/亿/万/整数 + 负数） ──────────────────────
+
+void test("formatAmount - 万亿 / 亿 / 万 / 整数四个量级分级", () => {
+  assert.strictEqual(formatAmount(1_234_567_890_000), "1.23万亿", ">= 1e12 应走万亿级");
+  assert.strictEqual(formatAmount(-2_500_000_000_000), "-2.50万亿", "负数万亿级必须带符号");
+  assert.strictEqual(formatAmount(35_000_000_000), "350.0亿", ">= 1e8 应走亿级");
+  assert.strictEqual(formatAmount(50_000_000), "5000万", ">= 1e4 应走万级（整数精度）");
+  assert.strictEqual(formatAmount(15_000), "2万", "恰在万级边界的四舍五入");
+  assert.strictEqual(formatAmount(500), "500", "< 1e4 应返回整数");
+  assert.strictEqual(formatAmount(0), "0", "零值必须返回 0");
+  assert.strictEqual(formatAmount(-1500), "-1500", "负数小数级必须带符号");
 });

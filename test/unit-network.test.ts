@@ -3,6 +3,7 @@
 import assert from "node:assert";
 import test from "node:test";
 import http from "node:http";
+import zlib from "node:zlib";
 
 import {
   resetProxyCache,
@@ -14,6 +15,8 @@ import {
   getProxyStatus,
   getIsGatewayProxyActive,
   testGatewayTransparentProxy,
+  parseProxy,
+  decompressBufferIfNeeded,
 } from "../src/services/network.ts";
 import { DEFAULT_PROXY_PORT, DEFAULT_PROXY_URL } from "../src/utils/proxyUrl.ts";
 
@@ -352,5 +355,123 @@ void test("network - 3xx 重定向至非 http/https 协议时必须拒绝", asyn
     );
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+// ── decompressBufferIfNeeded: 三种解压格式 + 异常降级 catch ─────────────────────
+
+void test("decompressBufferIfNeeded - gzip / x-gzip / deflate / br 四种格式透明解压", () => {
+  const payload = Buffer.from('{"status":"ok","price":90000}');
+
+  // gzip（小写）
+  assert.deepStrictEqual(
+    decompressBufferIfNeeded(zlib.gzipSync(payload), "gzip"),
+    payload,
+    "gzip 解压必须还原原始内容"
+  );
+  // x-gzip（某些代理返回的别名）
+  assert.deepStrictEqual(
+    decompressBufferIfNeeded(zlib.gzipSync(payload), "x-gzip"),
+    payload,
+    "x-gzip 别名必须与 gzip 同等处理"
+  );
+  // 大小写 + trim 容错
+  assert.deepStrictEqual(
+    decompressBufferIfNeeded(zlib.gzipSync(payload), " GZIP "),
+    payload,
+    "Content-Encoding 必须先 toLowerCase 再 trim"
+  );
+  // deflate
+  assert.deepStrictEqual(
+    decompressBufferIfNeeded(zlib.deflateSync(payload), "deflate"),
+    payload,
+    "deflate 解压必须还原原始内容"
+  );
+  // brotli
+  assert.deepStrictEqual(
+    decompressBufferIfNeeded(zlib.brotliCompressSync(payload), "br"),
+    payload,
+    "brotli 解压必须还原原始内容"
+  );
+});
+
+void test("decompressBufferIfNeeded - 空 encoding / 空 buffer / 未知格式 边界不崩溃", () => {
+  const buf = Buffer.from("hello");
+  // 无 content-encoding header 时原样返回
+  assert.strictEqual(decompressBufferIfNeeded(buf, undefined), buf);
+  assert.strictEqual(decompressBufferIfNeeded(buf, ""), buf);
+  // 空 buffer 时原样返回（不抛异常）
+  assert.strictEqual(decompressBufferIfNeeded(Buffer.alloc(0), "gzip").length, 0);
+  // 未知 encoding 不触发解压，原样返回原始 buffer（zlib 不会抛，但必须走到底部 return buffer）
+  assert.strictEqual(
+    decompressBufferIfNeeded(buf, "zstd"),
+    buf,
+    "未知压缩格式必须原样返回，不抛异常也不降级"
+  );
+});
+
+void test("decompressBufferIfNeeded - 解压失败时必须降级为原始 buffer 且不崩溃", () => {
+  // 伪造一个看起来像 gzip 但实际损坏的 buffer，触发 zlib.gunzipSync 抛错
+  const brokenGzip = Buffer.from([0x1f, 0x8b, 0x08, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]);
+  const result = decompressBufferIfNeeded(brokenGzip, "gzip");
+  assert.strictEqual(result, brokenGzip, "损坏的 gzip buffer 必须降级为原始 buffer 不抛异常");
+
+  // 同样测试 deflate 损坏降级
+  const brokenDeflate = Buffer.from([0x78, 0x9c, 0xff, 0xff, 0xff, 0xff]);
+  const result2 = decompressBufferIfNeeded(brokenDeflate, "deflate");
+  assert.strictEqual(result2, brokenDeflate, "损坏的 deflate buffer 必须降级为原始 buffer");
+
+  // brotli 损坏降级
+  const brokenBr = Buffer.from([0xff, 0xff, 0xff, 0xff, 0xff]);
+  const result3 = decompressBufferIfNeeded(brokenBr, "br");
+  assert.strictEqual(result3, brokenBr, "损坏的 brotli buffer 必须降级为原始 buffer");
+});
+
+// ── parseProxy: auth 对象设置 + 异常 fallback ────────────────────────────────────
+
+void test("parseProxy - URL 含 username/password 时必须构造 auth 对象（仅限本地代理，远程明文认证被安全守卫拒绝）", () => {
+  // 远程代理带 auth 被上层安全守卫拒绝（AGENTS.md §5.4 脱敏与隐私），
+  // 只能用本地 loopback 代理测试 auth 解析路径
+  const res = parseProxy("http://user%40domain:pass%20word@127.0.0.1:10808");
+  assert.strictEqual(res.host, "127.0.0.1");
+  assert.strictEqual(res.port, 10808);
+  assert.strictEqual(res.protocol, "http");
+  assert.ok(res.auth, "本地代理带认证信息的 URL 必须产出 auth 对象");
+  assert.strictEqual(res.auth!.username, "user@domain", "username 必须正确 decodeURIComponent");
+  assert.strictEqual(res.auth!.password, "pass word", "password 必须正确 decodeURIComponent");
+});
+
+void test("validateAndNormalizeProxyUrl - 远程 HTTP 代理带 auth 必须被安全守卫拒绝", async () => {
+  // parseProxy 内部先走 validateAndNormalizeProxyUrl，
+  // 远程 http:// 明文传输用户名密码会被拒绝（防中间人窃听）
+  const { validateAndNormalizeProxyUrl } = await import("../src/services/network.ts");
+  assert.throws(
+    () => validateAndNormalizeProxyUrl("http://user:pass@remote.proxy:8080"),
+    /远程 HTTP 代理不支持安全认证/,
+    "远程 HTTP 代理明文 auth 必须被拒绝"
+  );
+});
+
+void test("parseProxy - URL 不含认证信息时 auth 必须为 undefined", () => {
+  const res = parseProxy("http://127.0.0.1:10808");
+  assert.strictEqual(res.host, "127.0.0.1");
+  assert.strictEqual(res.port, 10808);
+  assert.strictEqual(res.protocol, "http");
+  assert.strictEqual(res.auth, undefined);
+});
+
+void test("parseProxy - 异常输入必须安全 fallback 到默认本地代理", () => {
+  // new URL() 会对非法 URL 抛 TypeError（如含控制字符、null 字节等）
+  const edgeCases = [
+    "",
+    "not a url at all",
+    "http://",
+  ];
+  for (const bad of edgeCases) {
+    const res = parseProxy(bad);
+    assert.strictEqual(res.host, "127.0.0.1", `parseProxy(${JSON.stringify(bad)}) 必须 fallback 到 127.0.0.1`);
+    assert.strictEqual(res.port, 10808, `parseProxy(${JSON.stringify(bad)}) 必须 fallback 到默认端口`);
+    assert.strictEqual(res.protocol, "http");
+    assert.strictEqual(res.auth, undefined);
   }
 });
