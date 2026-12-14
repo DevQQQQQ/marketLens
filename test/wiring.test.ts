@@ -1449,6 +1449,87 @@ void test("WatchlistOps - 交互向导边界：持仓取消、无持仓清仓提
   }
 });
 
+void test("WatchlistOps.pinToTop - 无 node 入口必须从全自选 QuickPick 选择标的后置顶", async () => {
+  (vscode as any).__resetMock();
+  const { WatchlistOps } = await import("../src/watchlistOps.ts");
+
+  // 写入初始自选（A股 2 个，按字母序 sh600519 → sh601398）
+  await vscode.workspace.getConfiguration("marketlens").update(
+    "watchlist",
+    {
+      "A股": [
+        { symbol: "sh600519", type: "A_SHARE", name: "贵州茅台" },
+        { symbol: "sh601398", type: "A_SHARE", name: "工商银行" },
+      ],
+    },
+    vscode.ConfigurationTarget.Global
+  );
+
+  const dummyCache = new Map<string, MarketItem>();
+  const ops = new WatchlistOps({ quoteCache: dummyCache, rebuildTree: () => {} });
+
+  // mock QuickPick 返回选中 sh600519（label=贵州茅台）
+  const origQuickPick = vscode.window.showQuickPick;
+  const pickedLabel = "贵州茅台";
+  try {
+    (vscode.window as any).showQuickPick = async (items: any[] | undefined, _opts: any) => {
+      if (!items) return undefined;
+      // 验证 QuickPick 构造的 allItems 包含两个自选标的
+      assert.strictEqual(items.length, 2, "QuickPick 候选数必须等于自选数");
+      const found = items.find((it) => it.label === pickedLabel);
+      assert.ok(found, "QuickPick 必须包含自选标的");
+      return found;
+    };
+
+    // 调用 pinToTop() 无参数——应走 QuickPick 选择分支，不是 node 分支
+    await ops.pinToTop();
+
+    // 验证 sh600519 被置顶到首位
+    const cfg = readConfig().watchlist;
+    assert.strictEqual(cfg["A股"]?.[0]?.symbol, "sh600519", "选中的标的必须置顶到首位");
+    assert.strictEqual(cfg["A股"]?.length, 2, "置顶不能改变自选总数");
+  } finally {
+    (vscode.window as any).showQuickPick = origQuickPick;
+  }
+});
+
+void test("WatchlistOps.pinToTop - 无 node 入口且自选为空时必须静默提示并不崩溃", async () => {
+  (vscode as any).__resetMock();
+  const { WatchlistOps } = await import("../src/watchlistOps.ts");
+
+  // 写入空自选
+  await vscode.workspace.getConfiguration("marketlens").update(
+    "watchlist",
+    {},
+    vscode.ConfigurationTarget.Global
+  );
+
+  const dummyCache = new Map<string, MarketItem>();
+  const ops = new WatchlistOps({ quoteCache: dummyCache, rebuildTree: () => {} });
+
+  let infoMsgShown = false;
+  const origShowInfo = vscode.window.showInformationMessage;
+  try {
+    vscode.window.showInformationMessage = async (msg: string) => {
+      infoMsgShown = true;
+      assert.ok(msg.includes("自选列表为空"), "空自选提示必须明确告知用户");
+      return undefined;
+    };
+
+    // 不抛异常 + 不弹 QuickPick + 不改动配置
+    await ops.pinToTop();
+
+    assert.ok(infoMsgShown, "空自选 pinToTop 必须弹 info 提示");
+    assert.strictEqual(
+      Object.keys(readConfig().watchlist).length,
+      0,
+      "空自选 pinToTop 不得改动配置"
+    );
+  } finally {
+    (vscode.window as any).showInformationMessage = origShowInfo;
+  }
+});
+
 void test("WatchlistOps.setAlias - 无 node 入口、别名长度校验与落盘失败回显", async () => {
   (vscode as any).__resetMock();
   const { WatchlistOps } = await import("../src/watchlistOps.ts");
