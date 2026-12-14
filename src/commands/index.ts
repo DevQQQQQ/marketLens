@@ -136,7 +136,9 @@ export function registerCommands(
 
     // 全量刷新（手动点击无论是否闭市都重新获取最新收盘/盘中数据）
     vscode.commands.registerCommand("marketlens.refresh", () => {
-      void scheduler.refresh(true);
+      void scheduler.refresh(true).catch((err) => {
+        logger.error("手动全量刷新异常", err);
+      });
     }),
 
     // 分类刷新（分组节点 inline 按钮）
@@ -550,7 +552,7 @@ export function registerCommands(
       }
       await checkAndTriggerIpoReminder(
         context.globalState,
-        () => statusBar.isBossKeyActive() || statusBar.isMaskModeActive(),
+        () => isMasked(),
         true
       );
     }),

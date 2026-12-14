@@ -551,8 +551,15 @@ export class AlertManager {
     }
   }
 
+  /** 交互入口的即时脱敏判定：老板键取内存态，简洁展示模式取磁盘配置。 */
+  private isMaskedNow(): boolean {
+    return isDisplayMasked(this.statusBar?.isBossKeyActive() ?? false, readConfig().maskMode ?? false);
+  }
+
   private showBatchAlertQuickPick(events: AlertTriggerEvent[]): void {
-    if (this.statusBar?.isBossKeyActive()) return;
+    // 通知是常驻的：用户可能在简洁展示模式开启之前点过「查看详情」，之后才开启打码再点击。
+    // 因此这里必须重新判定，不能沿用发通知时的 masked 快照。
+    if (this.isMaskedNow()) return;
 
     const pickItems = events.map((e) => {
       const typeLabel =
@@ -580,7 +587,7 @@ export class AlertManager {
     void vscode.window?.showQuickPick(pickItems, {
       placeHolder: `本轮共有 ${events.length} 只标的触发预警（回车可前往管理预警）`,
     }).then((selected) => {
-      if (selected && !this.statusBar?.isBossKeyActive()) {
+      if (selected && !this.isMaskedNow()) {
         void vscode.commands?.executeCommand("marketlens.openSettings");
       }
     });

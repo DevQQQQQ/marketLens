@@ -4,8 +4,8 @@ import { MarketManager } from "./services/marketManager.ts";
 import { WatchlistProvider, GroupItem } from "./ui/watchlistProvider.ts";
 import type { WatchlistTreeElement } from "./ui/watchlistProvider.ts";
 import { StatusBar } from "./ui/statusBar.ts";
-import type { MarketLensConfig, MarketItem, WatchlistConfig, AssetType } from "./types/index.ts";
-import { GLOBAL_STATE_QUOTE_CACHE_KEY } from "./types/index.ts";
+import type { MarketLensConfig, MarketItem, WatchlistConfig, AssetType, MarketSection, Market24hSection, MarketClosingSection, SectionToggleOptions } from "./types/index.ts";
+import { GLOBAL_STATE_QUOTE_CACHE_KEY, MARKET_SECTIONS, MARKET_24H_SECTIONS, isMarket24hSection } from "./types/index.ts";
 import { isFundGroupName, resolveGroupSection } from "./utils/sectionResolve.ts";
 import { extractTargetsFromWatchlist } from "./utils/targetExtract.ts";
 import { extractStatusBarQuotes } from "./utils/statusBarQuotes.ts";
@@ -20,9 +20,29 @@ import { readConfig } from "./utils/config.ts";
 import { computePortfolioSummary, setLiveFxRates, type PortfolioSummary, type LiveFxRates } from "./utils/portfolio.ts";
 import { refreshPortfolioHudIfVisible } from "./ui/portfolioHud.ts";
 import { AlertManager } from "./services/alertManager.ts";
-import { canEmitUserFeedback } from "./utils/maskState.ts";
+import { isDisplayMasked } from "./utils/maskState.ts";
 import { stripProxyCredentials } from "./utils/proxyUrl.ts";
 import { checkAndTriggerIpoReminder } from "./services/ipoService.ts";
+
+/**
+ * 休市板块的开市判定出口：穷尽性由 `Record<MarketClosingSection, …>` 保证，
+ * 新增休市板块必须显式给出开市判定，漏写即 typecheck 红。
+ */
+const CLOSING_SECTION_OPEN_CHECKERS: Record<MarketClosingSection, () => boolean> = {
+  fund: isAShareMarketOpen,
+  aShare: isAShareMarketOpen,
+  hkStock: isHKMarketOpen,
+  usStock: isUSMarketOpen,
+};
+
+/** 由 `MARKET_SECTIONS` 派生的板块开关选项：新增板块自动覆盖，无需逐板块手写。 */
+function buildSectionToggles(config: MarketLensConfig): SectionToggleOptions {
+  const toggles: SectionToggleOptions = {};
+  for (const section of MARKET_SECTIONS) {
+    toggles[section] = config[section];
+  }
+  return toggles;
+}
 
 export interface SchedulerContext {
   marketManager: MarketManager;
@@ -65,6 +85,14 @@ export class RefreshScheduler implements vscode.Disposable {
    * dispose() 是「终点」——此后不得再有任何新定时器被挂出。
    */
   private disposed = false;
+  /**
+   * 暂停标志：stop() 之后为 true，start() 之后复位。
+   *
+   * stop() 只清定时器、不置 disposed，因此一次在飞的 refresh 会在 stop() 之后进入 finally，
+   * 把刚被清掉的 timer 重新挂回来（轮询复活）。dispose() 因先置 disposed 而免疫，
+   * 纯 stop 路径（关闭自动刷新）则需要本标志兜底。
+   */
+  private paused = false;
 
   // 休市与无行情变动自适应降频
   private consecutiveUnchangedCount = 0;
@@ -77,11 +105,11 @@ export class RefreshScheduler implements vscode.Disposable {
   public readonly MAX_BACKOFF_INTERVAL_MS = 60000;
 
   // 代理不可达板块挂起管理
-  private readonly proxySuspendedSections = new Set<"binance" | "alpha">();
-  private readonly consecutiveProxyFailures: Record<"binance" | "alpha", number> = { binance: 0, alpha: 0 };
+  private readonly proxySuspendedSections = new Set<Market24hSection>();
+  private readonly consecutiveProxyFailures: Record<Market24hSection, number> = { binance: 0, alpha: 0 };
   // 挂起必须带 TTL（§5.5 禁止永久黑名单）：代理故障通常是临时的，无限期挂起会让板块在
   // 用户修好代理后仍被永久跳过，除非手动强制刷新。TTL 到期后下一轮自动重新探活。
-  private readonly proxySuspendedAt = new Map<"binance" | "alpha", number>();
+  private readonly proxySuspendedAt = new Map<Market24hSection, number>();
   public readonly PROXY_SUSPENSION_TTL_MS = 10 * 60 * 1000;
 
   // 在线实时汇率低频后台刷新（TTL 内只拉一次；失败也计入 TTL，避免离线时每次刷新都打网）
@@ -152,7 +180,7 @@ export class RefreshScheduler implements vscode.Disposable {
       });
   }
 
-  public isProxySuspended(section: "binance" | "alpha"): boolean {
+  public isProxySuspended(section: Market24hSection): boolean {
     if (!this.proxySuspendedSections.has(section)) {
       return false;
     }
@@ -166,13 +194,13 @@ export class RefreshScheduler implements vscode.Disposable {
   }
 
   /** 挂起是否已过 TTL：过期的挂起在下一次 isProxySuspended 探测时被惰性清除 */
-  private hasProxySuspensionExpired(section: "binance" | "alpha"): boolean {
+  private hasProxySuspensionExpired(section: Market24hSection): boolean {
     const suspendedAt = this.proxySuspendedAt.get(section);
     if (suspendedAt === undefined) return true;
     return Date.now() - suspendedAt >= this.PROXY_SUSPENSION_TTL_MS;
   }
 
-  public setProxySuspended(section: "binance" | "alpha", suspended: boolean): void {
+  public setProxySuspended(section: Market24hSection, suspended: boolean): void {
     if (suspended) {
       this.proxySuspendedSections.add(section);
       this.proxySuspendedAt.set(section, Date.now());
@@ -202,56 +230,25 @@ export class RefreshScheduler implements vscode.Disposable {
     // 但四个板块各算一遍会重复走时区格式化；更重要的是让「日历越界时一律不跳过」
     // 成为调度层的显式决策，可被契约测试直接验证。
     const holidayCalendarReliable = isHolidayCalendarReliable();
-    const skipHK = shouldSkipMarketPolling({
-      stopOnMarketClosed: config.hkStock.stopOnMarketClosed,
-      isMarketOpen: isHKMarketOpen(),
-      hasLoadedInitialQuotes: this.hasLoadedInitialQuotes,
-      forceAll,
-      specificGroupName,
-      holidayCalendarReliable,
-    });
-    const skipUS = shouldSkipMarketPolling({
-      stopOnMarketClosed: config.usStock.stopOnMarketClosed,
-      isMarketOpen: isUSMarketOpen(),
-      hasLoadedInitialQuotes: this.hasLoadedInitialQuotes,
-      forceAll,
-      specificGroupName,
-      holidayCalendarReliable,
-    });
-    const skipFund = shouldSkipMarketPolling({
-      stopOnMarketClosed: config.fund?.stopOnMarketClosed ?? true,
-      isMarketOpen: isAShareMarketOpen(),
-      hasLoadedInitialQuotes: this.hasLoadedInitialQuotes,
-      forceAll,
-      specificGroupName,
-      holidayCalendarReliable,
-    });
-    const skipA = shouldSkipMarketPolling({
-      stopOnMarketClosed: config.aShare.stopOnMarketClosed,
-      isMarketOpen: isAShareMarketOpen(),
-      hasLoadedInitialQuotes: this.hasLoadedInitialQuotes,
-      forceAll,
-      specificGroupName,
-      holidayCalendarReliable,
-    });
-    const skipBinance = !forceAll && !specificGroupName && this.isProxySuspended("binance");
-    const skipAlpha = !forceAll && !specificGroupName && this.isProxySuspended("alpha");
 
-    return extractTargetsFromWatchlist(config.watchlist, {
-      fundEnabled: config.fund?.enabled ?? true,
-      aShareEnabled: config.aShare.enabled,
-      hkStockEnabled: config.hkStock.enabled,
-      usStockEnabled: config.usStock.enabled,
-      binanceEnabled: config.binance.enabled,
-      alphaEnabled: config.alpha.enabled,
-      specificGroupName,
-      skipFund,
-      skipAShare: skipA,
-      skipHKStock: skipHK,
-      skipUSStock: skipUS,
-      skipBinance,
-      skipAlpha,
-    });
+    // 板块开关与跳过判定按 MARKET_SECTIONS 派生：新增板块自动纳入，无需逐板块手写
+    const enabled: Partial<Record<MarketSection, boolean>> = {};
+    const skip: Partial<Record<MarketSection, boolean>> = {};
+    for (const section of MARKET_SECTIONS) {
+      enabled[section] = config[section]?.enabled ?? true;
+      skip[section] = isMarket24hSection(section)
+        ? !forceAll && !specificGroupName && this.isProxySuspended(section)
+        : shouldSkipMarketPolling({
+            stopOnMarketClosed: config[section]?.stopOnMarketClosed ?? true,
+            isMarketOpen: CLOSING_SECTION_OPEN_CHECKERS[section](),
+            hasLoadedInitialQuotes: this.hasLoadedInitialQuotes,
+            forceAll,
+            specificGroupName,
+            holidayCalendarReliable,
+          });
+    }
+
+    return extractTargetsFromWatchlist(config.watchlist, { enabled, skip, specificGroupName });
   }
 
   public saveToQuoteCache(q: MarketItem, updateTimestamp: boolean = true): void {
@@ -428,23 +425,22 @@ export class RefreshScheduler implements vscode.Disposable {
     const activeWatchlist = customWatchlist || currentCfg.watchlist;
     this.treeProvider.setAlerts(currentCfg.alerts || {});
     pruneQuoteCache(activeWatchlist, this.quoteCache);
+    const enabledSections: Partial<Record<MarketSection, boolean>> = {};
+    for (const section of MARKET_SECTIONS) {
+      enabledSections[section] = currentCfg[section]?.enabled ?? true;
+    }
+    const proxyUrlHints: Partial<Record<string, string>> = {};
+    for (const section of MARKET_24H_SECTIONS) {
+      proxyUrlHints[section] = currentCfg[section].proxyUrl || undefined;
+    }
+
     this.treeProvider.buildTree(
       activeWatchlist,
       this.quoteCache,
-      {
-        fund: currentCfg.fund?.enabled ?? true,
-        aShare: currentCfg.aShare.enabled,
-        hkStock: currentCfg.hkStock.enabled,
-        usStock: currentCfg.usStock.enabled,
-        binance: currentCfg.binance.enabled,
-        alpha: currentCfg.alpha.enabled,
-      },
+      enabledSections,
       currentCfg.autoCollapseClosedGroups ?? true,
       this.proxySuspendedSections,
-      {
-        binance: currentCfg.binance.proxyUrl || undefined,
-        alpha: currentCfg.alpha.proxyUrl || undefined,
-      }
+      proxyUrlHints
     );
   }
 
@@ -459,12 +455,7 @@ export class RefreshScheduler implements vscode.Disposable {
     const filterOptions = {
       statusBarEnabled: isStatusBarActive,
       autoCollapseClosedGroups: config.autoCollapseClosedGroups ?? true,
-      fund: config.fund,
-      aShare: config.aShare,
-      hkStock: config.hkStock,
-      usStock: config.usStock,
-      binance: config.binance,
-      alpha: config.alpha,
+      ...buildSectionToggles(config),
     };
 
     const statusBarQuotes = extractStatusBarQuotes(config.watchlist, this.quoteCache, filterOptions);
@@ -491,12 +482,7 @@ export class RefreshScheduler implements vscode.Disposable {
     const portfolioQuotes = extractHoldingQuotes(config.watchlist, this.quoteCache, {
       autoCollapseClosedGroups: config.autoCollapseClosedGroups ?? true,
       now: new Date(),
-      fund: config.fund,
-      aShare: config.aShare,
-      hkStock: config.hkStock,
-      usStock: config.usStock,
-      binance: config.binance,
-      alpha: config.alpha,
+      ...buildSectionToggles(config),
       forPortfolio: true,
     });
     const summary = portfolioQuotes.length > 0
@@ -516,12 +502,7 @@ export class RefreshScheduler implements vscode.Disposable {
     this.maybeRefreshFxRates();
     const config = readConfig();
     const holdings = extractHoldingQuotes(config.watchlist, this.quoteCache, {
-      fund: config.fund,
-      aShare: config.aShare,
-      hkStock: config.hkStock,
-      usStock: config.usStock,
-      binance: config.binance,
-      alpha: config.alpha,
+      ...buildSectionToggles(config),
       forPortfolio: true,
     });
     return computePortfolioSummary(holdings, config.portfolio?.baseCurrency ?? "CNY");
@@ -572,7 +553,7 @@ export class RefreshScheduler implements vscode.Disposable {
           this.retryTimer = setTimeout(() => {
             this.retryTimer = undefined;
             this.retryIsForce = false;
-            void this.refresh(true, customWatchlist);
+            this.runRefresh(true, customWatchlist);
           }, this.RETRY_DELAY_MS);
         }
       }
@@ -768,7 +749,7 @@ export class RefreshScheduler implements vscode.Disposable {
       if (this.globalState) {
         void checkAndTriggerIpoReminder(
           this.globalState,
-          () => this.statusBar.isBossKeyActive() || Boolean(this.statusBar.isMaskModeActive?.())
+          () => isDisplayMasked(this.statusBar.isBossKeyActive(), Boolean(this.statusBar.isMaskModeActive?.()))
         ).catch((err) => {
           logger.debug("[scheduler] IPO check error", err);
         });
@@ -778,21 +759,7 @@ export class RefreshScheduler implements vscode.Disposable {
       // 静默降级：仅写日志到 OutputChannel，绝不弹窗打断用户编码
       logger.error("全量刷新失败", err);
     } finally {
-      this.isRefreshing = false;
-      // 在飞轮询期间排队的强制刷新：当前轮结束立即补跑，绝不丢失 forceAll / 清挂起 / 清失效抑制意图
-      if (this.pendingForceRefresh) {
-        this.pendingForceRefresh = false;
-        if (this.retryTimer !== undefined) {
-          clearTimeout(this.retryTimer);
-          this.retryTimer = undefined;
-          this.retryIsForce = false;
-        }
-        if (!this.disposed) {
-          void this.refresh(true);
-        }
-      } else if (!this.disposed) {
-        this.scheduleNextTick();
-      }
+      this.finishRefreshCycle(false);
     }
   }
 
@@ -825,7 +792,7 @@ export class RefreshScheduler implements vscode.Disposable {
         group.groupName,
         group.children.map((c) => ({ symbol: c.confSymbol, type: c.item?.type }))
       );
-      const isProxySec = groupSection === "binance" || groupSection === "alpha";
+      const isProxySec = isMarket24hSection(groupSection);
       const wasSuspended = isProxySec && this.isProxySuspended(groupSection);
 
       if (wasSuspended) {
@@ -869,7 +836,7 @@ export class RefreshScheduler implements vscode.Disposable {
               (groupSection === "binance" ? config.binance.proxyUrl : config.alpha.proxyUrl) || "127.0.0.1:10808";
             // 仅在地址携带 userinfo 时剥离凭据，无凭据时保持原有显示格式不变
             const proxyTarget = rawProxyTarget.includes("@") ? stripProxyCredentials(rawProxyTarget) : rawProxyTarget;
-            if (canEmitUserFeedback(this.statusBar.isBossKeyActive()) && !this.statusBar.isMaskModeActive?.()) {
+            if (!isDisplayMasked(this.statusBar.isBossKeyActive(), Boolean(this.statusBar.isMaskModeActive?.()))) {
               void vscode.window.showWarningMessage(
                 `[MarketLens] ${group.groupName} 代理仍不可达（当前配置: ${proxyTarget}），已继续暂停自动轮询。请确认代理软件已启动。`
               );
@@ -905,13 +872,46 @@ export class RefreshScheduler implements vscode.Disposable {
     } catch (err) {
       logger.error(`分组 ${describeForLog(group.groupName)} 刷新失败`, err);
     } finally {
-      this.isRefreshing = false;
-      // 分组刷新不走 refresh() 的调度出口：若定时 tick 在此期间被并发早退消耗，
-      // 必须在这里补挂下一轮，否则自动轮询会永久停摆
-      if (!this.disposed && this.timer === undefined) {
-        this.scheduleNextTick();
-      }
+      this.finishRefreshCycle(true);
     }
+  }
+
+  /**
+   * 统一收口刷新/分组刷新结束后的状态复位与后续调度，避免 pendingForceRefresh 在分组刷新期间被延迟或丢失。
+   */
+  private finishRefreshCycle(onlyScheduleIfTimerMissing: boolean): void {
+    this.isRefreshing = false;
+    if (this.pendingForceRefresh) {
+      this.pendingForceRefresh = false;
+      // 只回收强制刷新的重试定时器：分组刷新排的重试（retryIsForce=false）必须保留，
+      // 否则用户点击的分组刷新会被一次并发强刷静默吞掉。
+      if (this.retryTimer !== undefined && this.retryIsForce) {
+        clearTimeout(this.retryTimer);
+        this.retryTimer = undefined;
+        this.retryIsForce = false;
+      }
+      if (!this.disposed && !this.paused) {
+        this.runRefresh(true);
+      }
+      return;
+    }
+    if (!this.disposed && !this.paused && (!onlyScheduleIfTimerMissing || this.timer === undefined)) {
+      this.scheduleNextTick();
+    }
+  }
+
+  /**
+   * 统一触发 refresh 并兜底异常。
+   *
+   * refresh() 在进入 try 之前（汇率刷新 / readConfig / treeView 可见性）抛错时，既不会走
+   * finally 的 finishRefreshCycle，也不会有人接住 rejection；而定时器路径的 timer 已在此前
+   * 清空，于是自动轮询永久停摆且无任何提示。这里补上「记录日志 + 重新挂载下一轮」。
+   */
+  private runRefresh(forceRefreshAll = false, customWatchlist?: WatchlistConfig): void {
+    void this.refresh(forceRefreshAll, customWatchlist).catch((err) => {
+      logger.error("刷新调度异常，已重新挂载下一轮轮询", err);
+      this.finishRefreshCycle(false);
+    });
   }
 
   // ── 定时器生命周期 ──────────────────────────────────────────────
@@ -921,7 +921,7 @@ export class RefreshScheduler implements vscode.Disposable {
       clearTimeout(this.timer);
       this.timer = undefined;
     }
-    if (this.disposed) {
+    if (this.disposed || this.paused) {
       return;
     }
     const config = readConfig();
@@ -949,7 +949,7 @@ export class RefreshScheduler implements vscode.Disposable {
 
     this.timer = setTimeout(() => {
       this.timer = undefined;
-      void this.refresh();
+      this.runRefresh();
     }, delay);
   }
 
@@ -961,12 +961,13 @@ export class RefreshScheduler implements vscode.Disposable {
     // 与 dispose() 对称：允许「停用后重新启用」的合法路径撤销终止标志
     this.disposed = false;
     this.stop();
+    this.paused = false;
     this.consecutiveUnchangedCount = 0;
     this.isThrottled = false;
     this.consecutiveNetworkFailures = 0;
     this.clearProxySuspensions();
     // 首次启动时无条件强制刷新一次，确保即使处于闭市/休市/周末也能看到最新收盘数据
-    void this.refresh(true);
+    this.runRefresh(true);
   }
 
   public stop(): void {
@@ -979,6 +980,9 @@ export class RefreshScheduler implements vscode.Disposable {
       this.retryTimer = undefined;
     }
     this.retryCount = 0;
+    this.retryIsForce = false;
+    this.pendingForceRefresh = false;
+    this.paused = true;
     this.isThrottled = false;
     this.consecutiveUnchangedCount = 0;
     this.consecutiveNetworkFailures = 0;

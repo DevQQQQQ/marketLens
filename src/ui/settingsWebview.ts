@@ -19,7 +19,7 @@ import {
   DEFAULT_GROUP_NAMES,
 } from "../utils/config.ts";
 import { exportSettingsToFile, importSettingsFromFile } from "../utils/backupHelper.ts";
-import { isBossKeyActive, isMasked, maskIfNeeded, showInfoMessage } from "../utils/feedback.ts";
+import { isMasked, maskIfNeeded, showInfoMessage } from "../utils/feedback.ts";
 
 const GLOBAL_CONFIG_KEYS = [
   "proxyPort",
@@ -244,6 +244,7 @@ export class SettingsWebviewPanel {
       {
         enableScripts: true,
         retainContextWhenHidden: true,
+        localResourceRoots: [],
       }
     );
 
@@ -562,9 +563,9 @@ export class SettingsWebviewPanel {
   }
 
   public static async restoreDefaults(): Promise<boolean> {
-    // 守卫下沉（AGENTS.md §5.4）：本方法可由命令面板直达，老板键激活时
+    // 守卫下沉（AGENTS.md §5.4）：本方法可由命令面板直达，简洁展示模式与老板键激活时
     // 既不能弹出 modal 确认框（文案自曝插件名），也不能执行破坏性重置。
-    if (isBossKeyActive()) {
+    if (isMasked()) {
       return false;
     }
     const confirm = await vscode.window.showWarningMessage(
@@ -608,8 +609,8 @@ export class SettingsWebviewPanel {
   }
 
   public static async clearWatchlist(): Promise<boolean> {
-    // 同 restoreDefaults：命令面板可直达，老板键激活时必须静默拒绝（modal 文案自曝插件名，且属破坏性操作）
-    if (isBossKeyActive()) {
+    // 同 restoreDefaults：命令面板可直达，简洁展示模式与老板键激活时必须静默拒绝（modal 文案自曝插件名，且属破坏性操作）
+    if (isMasked()) {
       return false;
     }
     const confirm = await vscode.window.showWarningMessage(

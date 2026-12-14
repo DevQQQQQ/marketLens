@@ -408,8 +408,12 @@ export class StatusBar implements vscode.Disposable {
   setMaskMode(enabled: boolean): void {
     this.maskMode = enabled;
     // 这里是 maskMode 的唯一写入口（命令 / 设置面板 / 配置变更最终都落到这里）：
-    // 脱敏激活时必须同步收掉已打开的总账 HUD，否则真实财务数据会残留在屏幕上。
-    if (this.maskMode) closePortfolioHud();
+    // 脱敏激活时必须同步收掉已打开的总账 HUD 与行情中心，否则真实财务数据会残留在屏幕上。
+    // 行情中心没有任何脱敏渲染能力（面板打开后数据不会随 maskMode 重绘），只能整块关闭。
+    if (this.maskMode) {
+      closePortfolioHud();
+      MarketPanoramaWebviewPanel.closeIfVisible();
+    }
     this.render();
     if (this.maskMode) {
       // 模式 B：摸鱼伪装模式下一票否决彻底隐藏持仓盈亏状态栏条目

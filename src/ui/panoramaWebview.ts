@@ -68,6 +68,7 @@ export class MarketPanoramaWebviewPanel {
       {
         enableScripts: true,
         retainContextWhenHidden: true,
+        localResourceRoots: [],
       }
     );
 

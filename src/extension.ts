@@ -5,7 +5,7 @@ import { WatchlistProvider } from "./ui/watchlistProvider.ts";
 import { AlertHistoryProvider } from "./ui/alertHistoryProvider.ts";
 import { StatusBar } from "./ui/statusBar.ts";
 import { logger } from "./utils/logger.ts";
-import { shouldAutoExitBossKey } from "./utils/maskState.ts";
+import { isDisplayMasked, shouldAutoExitBossKey } from "./utils/maskState.ts";
 import { setMaskSnapshotSource } from "./utils/feedback.ts";
 import { resetProxyCache, validateAndNormalizeProxyUrl } from "./services/network.ts";
 import { DEFAULT_PROXY_PORT, DEFAULT_PROXY_URL, ProxyUrlValidationError } from "./utils/proxyUrl.ts";
@@ -160,7 +160,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       }
 
       treeProvider.beginCollapseSession();
-      void scheduler.refresh(true);
+      void scheduler.refresh(true).catch((err) => {
+        logger.error("自选看板可见性触发的强制刷新异常", err);
+      });
     })
   );
 
@@ -499,7 +501,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   // 启动阶段异步触发今日打新与申购检测（符合窗口期且当天未提醒时主动弹窗）
   void checkAndTriggerIpoReminder(
     context.globalState,
-    () => statusBar.isBossKeyActive() || statusBar.isMaskModeActive()
+    () => isDisplayMasked(statusBar.isBossKeyActive(), statusBar.isMaskModeActive())
   ).catch((err) => {
     logger.debug("[extension] initial IPO check error", err);
   });
@@ -512,6 +514,8 @@ export function deactivate(): void {
     clearTimeout(_configDebounceTimer);
     _configDebounceTimer = undefined;
   }
+
+  SettingsWebviewPanel.currentPanel?.dispose();
 
   // 三个静态注入位必须全部复位：activate 会重新注入，遗留旧实例会让 deactivate 之后的
   // 任何 webview 回调继续持有上一轮的 statusBar/config/quoteCache 引用。
