@@ -6,6 +6,7 @@ import { isDisplayMasked } from "../utils/maskState.ts";
 import { emitStatusMessage } from "../utils/feedback.ts";
 import { logger } from "../utils/logger.ts";
 import { readConfig } from "../utils/config.ts";
+import { isItemMarketClosed } from "../utils/marketClosed.ts";
 
 /**
  * 告警领域对状态栏的最小能力要求。领域层只声明「需要什么」，不依赖 `ui/statusBar` 的具体实现，
@@ -18,6 +19,26 @@ export interface AlertStatusBarPort {
 
 /** 默认预警冷却时间（分钟） */
 export const DEFAULT_ALERT_COOLDOWN_MINUTES = 15;
+
+/**
+ * 解析自动冷却分钟数：显式 `0` 表示「关闭冷却」，非法/缺失回落默认值。
+ * 评估链路与通知/手动静音链路必须共用本出口，禁止再用 `|| 15` 把 0 当假值吞掉（P3-2）。
+ */
+export function resolveAlertCooldownMinutes(config: Partial<MarketLensConfig>): number {
+  const raw = config.alertCooldownMinutes;
+  return typeof raw === "number" && Number.isFinite(raw) && raw >= 0
+    ? raw
+    : DEFAULT_ALERT_COOLDOWN_MINUTES;
+}
+
+/**
+ * 通知浮窗「静音 X 分钟」按钮使用的手动静音时长：
+ * 自动冷却设为 0（关闭冷却）时手动静音仍回退默认 15 分钟，避免出现「静音 0 分钟」的无效按钮。
+ */
+function resolveManualMuteMinutes(config: Partial<MarketLensConfig>): number {
+  const minutes = resolveAlertCooldownMinutes(config);
+  return minutes > 0 ? minutes : DEFAULT_ALERT_COOLDOWN_MINUTES;
+}
 export const GLOBAL_STATE_TODAY_ALERTS_KEY = "marketlens.todayAlerts.v1";
 const MAX_TODAY_ALERT_HISTORY = 100;
 
@@ -264,18 +285,18 @@ export class AlertManager {
     }
 
     // 用户显式设 0 表示「关闭冷却」：`||` 会把 0 当成假值静默回落默认 15 分钟，必须用显式数值判定（P3-2）
-    const rawCooldown = config.alertCooldownMinutes;
-    const cooldownMinutes =
-      typeof rawCooldown === "number" && Number.isFinite(rawCooldown) && rawCooldown >= 0
-        ? rawCooldown
-        : DEFAULT_ALERT_COOLDOWN_MINUTES;
+    const cooldownMinutes = resolveAlertCooldownMinutes(config);
     const cooldownMs = cooldownMinutes * 60 * 1000;
     const now = Date.now();
+    const nowDate = new Date(now);
     const aShareToday = this.getShanghaiDateStr(now);
     const triggeredEvents: AlertTriggerEvent[] = [];
 
     for (const q of quotes) {
       if (!q || !q.symbol) continue;
+      // 休市/收盘后行情为陈旧收盘价：不触发预警，也不改冷却、价格样本与涨停跟踪状态。
+      // 口径沿用项目共享休市判定（A 股/港股/美股按各自交易时段，7×24 市场恒不休市）。
+      if (isItemMarketClosed(q, "", nowDate)) continue;
 
       const normSym = normalizeSymbolKey(q.symbol);
       const normId  = q.id ? normalizeSymbolKey(q.id) : undefined;
@@ -492,7 +513,7 @@ export class AlertManager {
   private dispatchBatchAlert(events: AlertTriggerEvent[], config: Partial<MarketLensConfig>): void {
     const masked = isDisplayMasked(this.statusBar?.isBossKeyActive() ?? false, config.maskMode ?? false);
     const mode = config.alertNotificationMode || "notification";
-    const cooldownMins = config.alertCooldownMinutes || DEFAULT_ALERT_COOLDOWN_MINUTES;
+    const cooldownMins = resolveManualMuteMinutes(config);
 
     const summaryParts = events.map((e) => {
       const name = masked ? "****" : (e.item.name || e.item.symbol);
@@ -584,12 +605,14 @@ export class AlertManager {
       };
     });
 
-    void vscode.window?.showQuickPick(pickItems, {
+    void Promise.resolve(vscode.window?.showQuickPick(pickItems, {
       placeHolder: `本轮共有 ${events.length} 只标的触发预警（回车可前往管理预警）`,
-    }).then((selected) => {
+    })).then((selected) => {
       if (selected && !this.isMaskedNow()) {
         void vscode.commands?.executeCommand("marketlens.openSettings");
       }
+    }).catch(() => {
+      // 宿主关闭竞态下 QuickPick 可能 reject：必须收敛，不得冒未处理 Promise（L-7）
     });
   }
 
@@ -647,7 +670,8 @@ export class AlertManager {
 
     // 右下角轻量非模态浮窗通道：脱敏态下完全静音，严防摸鱼露馅
     if (!masked && (mode === "notification" || mode === "both")) {
-      const muteAction = `静音 ${config.alertCooldownMinutes || 15} 分钟`;
+      const muteMinutes = resolveManualMuteMinutes(config);
+      const muteAction = `静音 ${muteMinutes} 分钟`;
       const historyAction = "今日记录";
       const settingsAction = "管理预警";
       const notifyFn = (evt.type === "below" || evt.type === "limitUpBroken")
@@ -661,9 +685,9 @@ export class AlertManager {
         void Promise.resolve(notifyFn(alertMessage, muteAction, historyAction, settingsAction))
           .then((action?: string) => {
             if (action === muteAction) {
-              this.mute(evt.symbolKey, config.alertCooldownMinutes || 15);
+              this.mute(evt.symbolKey, muteMinutes);
               if (!masked) {
-                emitStatusMessage(`$(bell-slash) 已静音 ${displayName} 预警 ${config.alertCooldownMinutes || 15} 分钟`, 3000);
+                emitStatusMessage(`$(bell-slash) 已静音 ${displayName} 预警 ${muteMinutes} 分钟`, 3000);
               }
             } else if (action === historyAction) {
               void vscode.commands?.executeCommand("marketlens.showTodayAlerts");

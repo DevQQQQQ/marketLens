@@ -388,8 +388,10 @@ export function decompressBufferIfNeeded(buffer: Buffer, contentEncoding?: strin
       return zlib.brotliDecompressSync(buffer, opts);
     }
   } catch (err) {
-    // 若特定解压格式异常，优雅降级为原始 Buffer；留痕便于诊断乱码报文（不记录报文内容本身）
-    logger.warn(`[network] Content-Encoding=${encoding} 解压失败，降级使用原始报文`, err);
+    // L-13：解压失败不再降级返回压缩字节——下游解析器会把乱码静默解析为空结果（hadError:false），
+    // 调度器把坏包当成功。改为抛错走调用方既有的失败/重试路径（留痕便于诊断，不记录报文内容本身）。
+    logger.warn(`[network] Content-Encoding=${encoding} 解压失败，按请求失败处理`, err);
+    throw err instanceof Error ? err : new Error(`decompress failed: ${encoding}`);
   }
   return buffer;
 }

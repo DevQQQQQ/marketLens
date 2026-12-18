@@ -243,19 +243,18 @@ export function registerCommands(
       const isHidden = statusBar.toggleBossKey();
 
       if (isHidden) {
-        // 1. 关闭左侧侧边栏（如果处于开启状态）
+        // 1. 树视图打码与设置面板关闭必须先行（M-1）：同步调用提前到任何 await 之前，
+        //    消除 closeSidebar 让出事件循环期间真实自选数据短暂暴露的时序窗口
+        treeProvider.setBossKey(true);
+        alertHistoryProvider?.refresh();
+        SettingsWebviewPanel.currentPanel?.dispose();
+
+        // 2. 关闭左侧侧边栏（如果处于开启状态）
         try {
           await vscode.commands.executeCommand("workbench.action.closeSidebar");
         } catch (err) {
           logger.debug("[toggleBossKey] closeSidebar failed", err);
         }
-
-        // 2. 将自选树视图打码脱敏（激活老板键状态）
-        treeProvider.setBossKey(true);
-        alertHistoryProvider?.refresh();
-
-        // 3. 关闭正在打开的设置 Webview
-        SettingsWebviewPanel.currentPanel?.dispose();
 
         // 4. 专注模式已激活：此处必须保持完全静默。
         // `vscode.window.setStatusBarMessage` 独立于 StatusBar.barItem.hide()，

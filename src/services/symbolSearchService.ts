@@ -1,6 +1,6 @@
 // src/services/symbolSearchService.ts
 import { smartNetworkGet } from "./network.ts";
-import { readConfig } from "../utils/config.ts";
+import { readConfig, SECTION_DEFAULT_GROUP_NAMES } from "../utils/config.ts";
 import { decodeGbk } from "../utils/encoding.ts";
 import { isContractAddress, stripUSExchangeSuffix } from "../utils/symbolIdentity.ts";
 import { logger, describeForLog } from "../utils/logger.ts";
@@ -105,7 +105,7 @@ export function parseSmartboxResponse(rawText: string): SearchResultItem[] {
         name,
         type: "A_SHARE",
         pinyin: pinyin !== "*" ? pinyin : undefined,
-        defaultGroup: isFund ? "基金" : "A股",
+        defaultGroup: isFund ? SECTION_DEFAULT_GROUP_NAMES.fund : SECTION_DEFAULT_GROUP_NAMES.aShare,
         hint: isFund ? `场内基金/ETF (${fullSymbol})` : `A股 (${fullSymbol})`,
       });
       continue;
@@ -124,7 +124,7 @@ export function parseSmartboxResponse(rawText: string): SearchResultItem[] {
         name,
         type: "HK_STOCK",
         pinyin: pinyin !== "*" ? pinyin : undefined,
-        defaultGroup: "港股",
+        defaultGroup: SECTION_DEFAULT_GROUP_NAMES.hkStock,
         hint: `港股 (${fullSymbol})`,
       });
       continue;
@@ -142,7 +142,7 @@ export function parseSmartboxResponse(rawText: string): SearchResultItem[] {
         name,
         type: "US_STOCK",
         pinyin: pinyin !== "*" ? pinyin : undefined,
-        defaultGroup: "美股",
+        defaultGroup: SECTION_DEFAULT_GROUP_NAMES.usStock,
         hint: `美股 (${ticker})`,
       });
       continue;

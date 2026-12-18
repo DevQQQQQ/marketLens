@@ -851,7 +851,13 @@ void test("P0-3 回归 - 伪装态状态栏 tooltip 不得自曝插件名与模�
   assert.ok(!/MarketLens|简洁展示|专注|老板键|Alt\+/i.test(MASKED_TOOLTIP_TEXT));
 });
 
-void test("P1 回归 - 预警冷却以绝对到期时刻计量，到期自动回收", async () => {
+void test("P1 回归 - 预警冷却以绝对到期时刻计量，到期自动回收", async (t) => {
+  // 预警只在对应市场开市时评估：固定在 2026-12-16（周三）10:00 北京时间，避免测试随真实时段漂移。
+  const mockTimers = t.mock.timers as unknown as {
+    enable(opts?: { apis?: Array<"setTimeout" | "setInterval" | "setImmediate" | "Date">; now?: number }): void;
+    tick(ms: number): void;
+  };
+  mockTimers.enable({ apis: ["Date"], now: Date.UTC(2026, 11, 16, 2, 0, 0) });
   (vscode as any).__resetMock();
   const { AlertManager } = await import("../src/services/alertManager.ts");
 
@@ -867,7 +873,6 @@ void test("P1 回归 - 预警冷却以绝对到期时刻计量，到期自动回
   } as any;
 
   try {
-    const realNow = Date.now;
     const events1 = manager.checkQuotes([quote], config);
     assert.strictEqual(events1.length, 1, "首次突破阈值必须触发");
     assert.strictEqual(manager.isMuted("sh600519", "above"), true, "触发后进入冷却");
@@ -876,15 +881,11 @@ void test("P1 回归 - 预警冷却以绝对到期时刻计量，到期自动回
     const events2 = manager.checkQuotes([quote], config);
     assert.strictEqual(events2.length, 0, "冷却期内不得轰炸");
 
-    // 前进到超过冷却窗口：冷却键应被到期回收，并可重新触发
-    Date.now = () => realNow() + 16 * 60 * 1000;
-    try {
-      assert.strictEqual(manager.isMuted("sh600519", "above"), false, "超期后静音状态必须自动失效");
-      const events3 = manager.checkQuotes([quote], config);
-      assert.strictEqual(events3.length, 1, "冷却到期后应重新允许触发");
-    } finally {
-      Date.now = realNow;
-    }
+    // 前进到超过冷却窗口（10:16 仍在 A 股交易时段内）：冷却键应被到期回收，并可重新触发
+    mockTimers.tick(16 * 60 * 1000);
+    assert.strictEqual(manager.isMuted("sh600519", "above"), false, "超期后静音状态必须自动失效");
+    const events3 = manager.checkQuotes([quote], config);
+    assert.strictEqual(events3.length, 1, "冷却到期后应重新允许触发");
 
     // 手动静音同样按配置时长写入绝对到期时刻
     manager.resetCooldown();
@@ -1867,4 +1868,3 @@ void test("I-1 回归 - importSettingsFromFile 写盘中途失败时必须回滚
     (vscode.window as any).showWarningMessage = originalShowWarning;
   }
 });
-

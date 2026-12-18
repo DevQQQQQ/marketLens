@@ -71,7 +71,7 @@
 	"configuration.watchlist.description": "Watchlist configuration, organized by group.",
 	"configuration.alerts.description": "Price alert dictionary per symbol (breakout, breakdown and intraday volatility thresholds).",
 	"configuration.alertNotificationMode.description": "How price alerts are presented when a threshold is touched.",
-	"configuration.alertCooldownMinutes.description": "Mute cooldown in minutes for consecutive alerts on the same symbol.",
+	"configuration.alertCooldownMinutes.description": "Mute cooldown in minutes for consecutive alerts on the same symbol (0 disables the cooldown).",
 	"configuration.autoVolatilityAlert.description": "Out-of-the-box volatility monitoring: automatically monitors A-share limit-up/limit-down-open and intraday rapid moves (default ±3%, DEX 5m ±10%) even without per-symbol rules.",
 	"command.showTodayAlerts": "MarketLens: View Today's Alert History",
 	"command.checkTodayIpo": "MarketLens: Check Today's IPO & Subscription Calendar",

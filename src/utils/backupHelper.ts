@@ -358,7 +358,7 @@ export function validateBackupData(raw: unknown): ValidationResult {
           : undefined,
       alertCooldownMinutes:
         typeof settingsCandidate.alertCooldownMinutes === "number" && Number.isFinite(settingsCandidate.alertCooldownMinutes)
-          ? Math.min(1440, Math.max(1, Math.round(settingsCandidate.alertCooldownMinutes)))
+          ? Math.min(1440, Math.max(0, Math.round(settingsCandidate.alertCooldownMinutes)))
           : undefined,
       autoVolatilityAlert: typeof settingsCandidate.autoVolatilityAlert === "boolean" ? settingsCandidate.autoVolatilityAlert : undefined,
       ipoReminder:

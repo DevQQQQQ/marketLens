@@ -2,6 +2,7 @@
 // 注意：此处必须显式携带 .ts 扩展名 —— 本模块处于 node:test 类型剥离运行时的加载链路上，
 // 与 src/services/alertManager.ts 保持同一约定；esbuild 打包同样兼容该写法。
 import { inferAShareExchange, isContractAddress } from "./symbolIdentity.ts";
+import { SECTION_DEFAULT_GROUP_NAMES } from "./config.ts";
 export { isContractAddress };
 
 export interface ParsedItemInput {
@@ -68,7 +69,7 @@ export function validateAndParseInput(input: string): { error?: string; parsed?:
       parsed: {
         symbol: `safetrade:${market}`,
         type: "CRYPTO",
-        defaultGroup: "加密货币",
+        defaultGroup: SECTION_DEFAULT_GROUP_NAMES.binance,
         hint: `SafeTrade 矿币/代币 (${market.toUpperCase()})`,
       },
     };
@@ -82,7 +83,7 @@ export function validateAndParseInput(input: string): { error?: string; parsed?:
       parsed: {
         symbol: `safetrade:${market}`,
         type: "CRYPTO",
-        defaultGroup: "加密货币",
+        defaultGroup: SECTION_DEFAULT_GROUP_NAMES.binance,
         hint: `SafeTrade 矿币/代币 (${market.toUpperCase()})`,
       },
     };
@@ -100,7 +101,7 @@ export function validateAndParseInput(input: string): { error?: string; parsed?:
       parsed: {
         symbol: trimmed,
         type: "ALPHA_TOKEN",
-        defaultGroup: "Alpha",
+        defaultGroup: SECTION_DEFAULT_GROUP_NAMES.alpha,
         hint: "链上 DEX / Alpha 合约",
       },
     };
@@ -114,7 +115,7 @@ export function validateAndParseInput(input: string): { error?: string; parsed?:
       parsed: {
         symbol: `hk${code}`,
         type: "HK_STOCK",
-        defaultGroup: "港股",
+        defaultGroup: SECTION_DEFAULT_GROUP_NAMES.hkStock,
         hint: `港股代码 (hk${code})`,
       },
     };
@@ -124,7 +125,7 @@ export function validateAndParseInput(input: string): { error?: string; parsed?:
       parsed: {
         symbol: `hk${trimmed}`,
         type: "HK_STOCK",
-        defaultGroup: "港股",
+        defaultGroup: SECTION_DEFAULT_GROUP_NAMES.hkStock,
         hint: `港股代码 (hk${trimmed})`,
       },
     };
@@ -147,7 +148,7 @@ export function validateAndParseInput(input: string): { error?: string; parsed?:
       parsed: {
         symbol: fullSymbol,
         type: "A_SHARE",
-        defaultGroup: "A股",
+        defaultGroup: SECTION_DEFAULT_GROUP_NAMES.aShare,
         hint: isFund ? `场内基金/ETF (${fullSymbol})` : `A股代码 (${fullSymbol})`,
       },
     };
@@ -160,7 +161,7 @@ export function validateAndParseInput(input: string): { error?: string; parsed?:
       parsed: {
         symbol: sym,
         type: "US_STOCK",
-        defaultGroup: "美股",
+        defaultGroup: SECTION_DEFAULT_GROUP_NAMES.usStock,
         hint: `美股指数 (${sym})`,
       },
     };
@@ -174,7 +175,7 @@ export function validateAndParseInput(input: string): { error?: string; parsed?:
       parsed: {
         symbol: sym,
         type: "US_STOCK",
-        defaultGroup: "美股",
+        defaultGroup: SECTION_DEFAULT_GROUP_NAMES.usStock,
         hint: `美股资产 (${sym})`,
       },
     };
@@ -188,7 +189,7 @@ export function validateAndParseInput(input: string): { error?: string; parsed?:
       parsed: {
         symbol: sym,
         type: "US_STOCK",
-        defaultGroup: "美股",
+        defaultGroup: SECTION_DEFAULT_GROUP_NAMES.usStock,
         hint: `美股资产 (${sym})`,
       },
     };
@@ -202,7 +203,7 @@ export function validateAndParseInput(input: string): { error?: string; parsed?:
       parsed: {
         symbol: sym,
         type: "US_STOCK",
-        defaultGroup: "美股",
+        defaultGroup: SECTION_DEFAULT_GROUP_NAMES.usStock,
         hint: `美股代码 (${sym})`,
       },
     };
@@ -236,7 +237,7 @@ export function validateAndParseInput(input: string): { error?: string; parsed?:
         parsed: {
           symbol: cleanUpper,
           type: "CRYPTO",
-          defaultGroup: "加密货币",
+          defaultGroup: SECTION_DEFAULT_GROUP_NAMES.binance,
           hint: `加密货币币对 (${cleanUpper})`,
         },
       };
@@ -255,9 +256,9 @@ export function validateAndParseInput(input: string): { error?: string; parsed?:
         parsed: {
           symbol: `${cleanUpper}USDT`,
           type: "CRYPTO",
-          defaultGroup: "加密货币",
+          defaultGroup: SECTION_DEFAULT_GROUP_NAMES.binance,
           hint: `主流加密货币 (${cleanUpper})，已自动适配为 ${cleanUpper}USDT；亦可作为美股`,
-          alternativeGroup: "美股",
+          alternativeGroup: SECTION_DEFAULT_GROUP_NAMES.usStock,
           alternativeType: "US_STOCK",
         },
       };
@@ -267,9 +268,9 @@ export function validateAndParseInput(input: string): { error?: string; parsed?:
       parsed: {
         symbol: cleanUpper,
         type: "US_STOCK",
-        defaultGroup: "美股",
+        defaultGroup: SECTION_DEFAULT_GROUP_NAMES.usStock,
         hint: `美股代码 (${cleanUpper})，亦可作为加密币加入加密货币`,
-        alternativeGroup: "加密货币",
+        alternativeGroup: SECTION_DEFAULT_GROUP_NAMES.binance,
         alternativeType: "CRYPTO",
       },
     };

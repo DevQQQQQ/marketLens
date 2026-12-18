@@ -4,7 +4,8 @@ import type { MarketItem, PriceAlertItem, WatchlistConfig, WatchConfigItem, Asse
 import { resolveItemDisplayName } from "./utils/displayName.ts";
 import { batchReorderWatchlist, type ReorderItemDescriptor } from "./utils/reorder.ts";
 import { isSameSymbol, normalizeSymbolKey } from "./utils/symbolIdentity.ts";
-import { applyAlertRuleDelta, sanitizeAlerts } from "./utils/configSanitize.ts";
+import { applyAlertRuleDelta } from "./utils/configSanitize.ts";
+import { mutateAlerts } from "./utils/alertsWrite.ts";
 import { validateAndParseInput, type ParsedItemInput } from "./utils/inputValidator.ts";
 import { searchSymbols } from "./services/symbolSearchService.ts";
 import { readConfig, SECTION_DEFAULT_GROUP_NAMES } from "./utils/config.ts";
@@ -35,6 +36,19 @@ interface AddItemQuickPick extends vscode.QuickPick<AddItemQuickPickItem> {
   _validateInput?: (v: string) => string | undefined;
 }
 
+/**
+ * 预警阈值输入校验（M-2）：必须拒绝 `Infinity` / `1e999` 等非有限数——
+ * 旧版只查 `isNaN || <= 0` 会放行，随后 `normalizeAlertRule` 的 `positiveFinite`
+ * 把整条规则判为非法并静默删除该标的全部预警，UI 却提示设置成功。
+ */
+export function validateAlertThresholdInput(val: string): string | null {
+  const num = parseFloat(val);
+  if (!Number.isFinite(num) || num <= 0) {
+    return "请输入大于 0 的有效正数";
+  }
+  return null;
+}
+
 export class WatchlistOps {
   private readonly quoteCache: Map<string, MarketItem>;
   private readonly rebuildTree: (customWatchlist?: WatchlistConfig) => void;
@@ -63,22 +77,15 @@ export class WatchlistOps {
       return;
     }
 
-    const cfg = readConfig();
-    const newWatchlist = batchReorderWatchlist(
-      cfg.watchlist,
-      itemsToMove,
-      targetGroup,
-      targetSymbol
-    );
-
-    if (!newWatchlist) {
-      return;
-    }
-
+    // 串行「读→改→写」共享链（M-5）：以磁盘现值为基准重排，链上未落盘的并发写不会被旧快照覆盖
     try {
-      await vscode.workspace
-        .getConfiguration("marketlens")
-        .update("watchlist", newWatchlist, vscode.ConfigurationTarget.Global);
+      const newWatchlist = await mutateWatchlist(
+        (fresh) => batchReorderWatchlist(fresh, itemsToMove, targetGroup, targetSymbol) ?? undefined
+      );
+
+      if (!newWatchlist) {
+        return;
+      }
 
       this.rebuildTree(newWatchlist);
       SettingsWebviewPanel.syncSettings();
@@ -178,7 +185,7 @@ export class WatchlistOps {
                   continue;
                 }
                 const icon =
-                  item.defaultGroup === "基金"
+                  item.defaultGroup === SECTION_DEFAULT_GROUP_NAMES.fund
                     ? "$(credit-card)"
                     : item.type === "HK_STOCK"
                     ? "$(globe)"
@@ -279,12 +286,16 @@ export class WatchlistOps {
     if (detected.alternativeGroup && !validGroups.includes(detected.alternativeGroup)) {
       validGroups.push(detected.alternativeGroup);
     }
-    // 特殊兼容：若是 ETF/场内基金，允许在“基金”和“A股”之间选择
-    if (detected.type === "A_SHARE" && detected.defaultGroup === "基金" && !validGroups.includes("A股")) {
-      validGroups.push("A股");
+    // 特殊兼容：若是 ETF/场内基金，允许在“基金”和“A股”之间选择（分组名一律从 §5.3 真相源派生，禁止手写字面量）
+    if (
+      detected.type === "A_SHARE" &&
+      detected.defaultGroup === SECTION_DEFAULT_GROUP_NAMES.fund &&
+      !validGroups.includes(SECTION_DEFAULT_GROUP_NAMES.aShare)
+    ) {
+      validGroups.push(SECTION_DEFAULT_GROUP_NAMES.aShare);
     }
     if (validGroups.length === 0) {
-      validGroups.push(detected.defaultGroup || "A股");
+      validGroups.push(detected.defaultGroup || SECTION_DEFAULT_GROUP_NAMES.aShare);
     }
 
     let targetGroup = validGroups[0]!;
@@ -642,42 +653,26 @@ export class WatchlistOps {
     }
 
     if (!stillExists) {
-      // 清理孤儿预警规则（P1-2）：以磁盘现值为基准消毒后删除，绝不使用确认框之前的旧快照
-      // 整幅覆盖——那会抹掉确认框停留期间在设置面板新增的预警规则。
-      const diskAlerts = sanitizeAlerts(
-        vscode.workspace.getConfiguration("marketlens").get("alerts", {})
+      // 清理孤儿预警规则（P1-2 / M-4）：走 applyAlertRuleDelta 统一增量出口 + mutateAlerts 共享串行链，
+      // 以磁盘现值为基准回收规范键与全部历史别名键（isSameSymbol，含裸码 `600519` vs `sh600519`），
+      // 绝不使用确认框之前的旧快照整幅覆盖——那会抹掉确认框停留期间在设置面板新增的预警规则。
+      const rawIds = [targetSymbol, node?.item?.id, node?.item?.symbol].filter(
+        (v): v is string => typeof v === "string" && v !== ""
       );
-      const currentAlerts = { ...diskAlerts };
-      const keysToDelete = new Set<string>();
-      if (targetSymbol) {
-        keysToDelete.add(targetSymbol);
-        keysToDelete.add(targetSymbol.toLowerCase());
-        keysToDelete.add(normalizeSymbolKey(targetSymbol));
-      }
-      if (node?.item?.id) {
-        keysToDelete.add(node.item.id);
-        keysToDelete.add(node.item.id.toLowerCase());
-        keysToDelete.add(normalizeSymbolKey(node.item.id));
-      }
-      if (node?.item?.symbol) {
-        keysToDelete.add(node.item.symbol);
-        keysToDelete.add(node.item.symbol.toLowerCase());
-        keysToDelete.add(normalizeSymbolKey(node.item.symbol));
-      }
-
-      let alertModified = false;
-      for (const k of keysToDelete) {
-        if (k && k in currentAlerts) {
-          delete currentAlerts[k];
-          alertModified = true;
+      const mergedAlerts = await mutateAlerts((diskAlerts) => {
+        let next = diskAlerts;
+        for (const id of rawIds) {
+          const merged = applyAlertRuleDelta(next, id, null);
+          if (merged) {
+            next = merged;
+          }
         }
-      }
+        // 只有确实剔除了键才落盘，避免无谓写入
+        return Object.keys(next).length < Object.keys(diskAlerts).length ? next : undefined;
+      });
 
-      if (alertModified) {
-        await vscode.workspace
-          .getConfiguration("marketlens")
-          .update("alerts", currentAlerts, vscode.ConfigurationTarget.Global);
-        this.treeProvider?.setAlerts(currentAlerts);
+      if (mergedAlerts) {
+        this.treeProvider?.setAlerts(mergedAlerts);
       }
 
       // 清理缓存（支持原生代码、小写、无符号及 normalizeSymbolKey 规范化键）
@@ -805,18 +800,14 @@ export class WatchlistOps {
     if (!pickedCond) return;
 
     if (pickedCond.action === "clear") {
-      // 走增量契约出口：以磁盘为基合并并清理同标的全部别名键，禁止整份镜像回写
-      const merged = applyAlertRuleDelta(readConfig().alerts || {}, normKey, null);
-      if (!merged) {
-        return;
-      }
+      // 走增量契约出口：mutateAlerts 共享串行链内以磁盘现值为基合并并清理同标的全部别名键，禁止整份镜像回写
       try {
-        await vscode.workspace
-          .getConfiguration("marketlens")
-          .update("alerts", merged, vscode.ConfigurationTarget.Global);
-        this.rebuildTree();
-        SettingsWebviewPanel.syncSettings();
-        emitStatusMessage(maskNumbers(`$(bell-slash) 已清除【${targetName || targetSymbol}】的所有预警`), 3000);
+        const merged = await mutateAlerts((diskAlerts) => applyAlertRuleDelta(diskAlerts, normKey, null) ?? undefined);
+        if (merged) {
+          this.rebuildTree();
+          SettingsWebviewPanel.syncSettings();
+          emitStatusMessage(maskNumbers(`$(bell-slash) 已清除【${targetName || targetSymbol}】的所有预警`), 3000);
+        }
       } catch (err: unknown) {
         void vscode.window.showErrorMessage(`清除预警失败: ${(err as Error)?.message || String(err)}`);
       }
@@ -840,13 +831,7 @@ export class WatchlistOps {
       title: maskNumbers(`设置预警阈值 · 【${targetName || targetSymbol}】`),
       prompt,
       value: maskNumbers(defaultValue),
-      validateInput: (val) => {
-        const num = parseFloat(val);
-        if (isNaN(num) || num <= 0) {
-          return "请输入大于 0 的有效正数";
-        }
-        return null;
-      },
+      validateInput: validateAlertThresholdInput,
     });
 
     if (!inputVal) return;
@@ -867,16 +852,14 @@ export class WatchlistOps {
       updatedItem.changePercent = numVal;
     }
 
-    // 走增量契约出口：以磁盘为基合并、归一化并收敛别名键，禁止整份镜像回写
-    const merged = applyAlertRuleDelta(readConfig().alerts || {}, normKey, updatedItem);
-    if (!merged) {
-      return;
-    }
-
+    // 走增量契约出口：mutateAlerts 共享串行链内以磁盘现值为基合并、归一化并收敛别名键，禁止整份镜像回写
     try {
-      await vscode.workspace
-        .getConfiguration("marketlens")
-        .update("alerts", merged, vscode.ConfigurationTarget.Global);
+      const merged = await mutateAlerts(
+        (diskAlerts) => applyAlertRuleDelta(diskAlerts, normKey, updatedItem) ?? undefined
+      );
+      if (!merged) {
+        return;
+      }
       this.rebuildTree();
       SettingsWebviewPanel.syncSettings();
       emitStatusMessage(
@@ -1090,43 +1073,44 @@ export class WatchlistOps {
       { group: SECTION_DEFAULT_GROUP_NAMES.binance, symbol: "BTCUSDT", name: "比特币", type: "CRYPTO" },
     ];
 
-    const cfg = readConfig();
-    const watchlist: WatchlistConfig = {};
-    for (const [k, v] of Object.entries(cfg.watchlist)) {
-      watchlist[k] = [...(v || [])];
-    }
-
+    // 串行「读→改→写」共享链（M-5）：以磁盘现值为基准追加，杜绝旧快照整幅写回
     let addedCount = 0;
-    for (const item of COMMON_INDICES) {
-      const list = watchlist[item.group] || [];
-      const exists = list.some(
-        (it) => normalizeSymbolKey(it.symbol) === normalizeSymbolKey(item.symbol)
-      );
-      if (!exists) {
-        list.push({
-          symbol: item.symbol,
-          name: item.name,
-          type: item.type,
-        });
-        watchlist[item.group] = list;
-        addedCount++;
-      }
-    }
-
-    if (addedCount === 0) {
-      showInfoMessage("常用大盘指数已全部在自选列表中，无需重复添加");
-      return;
-    }
-
     try {
-      await vscode.workspace
-        .getConfiguration("marketlens")
-        .update("watchlist", watchlist, vscode.ConfigurationTarget.Global);
-      this.rebuildTree(watchlist);
+      const updated = await mutateWatchlist((fresh) => {
+        const watchlist: WatchlistConfig = {};
+        for (const [k, v] of Object.entries(fresh)) {
+          watchlist[k] = [...(v || [])];
+        }
+
+        addedCount = 0;
+        for (const item of COMMON_INDICES) {
+          const list = watchlist[item.group] || [];
+          const exists = list.some(
+            (it) => normalizeSymbolKey(it.symbol) === normalizeSymbolKey(item.symbol)
+          );
+          if (!exists) {
+            list.push({
+              symbol: item.symbol,
+              name: item.name,
+              type: item.type,
+            });
+            watchlist[item.group] = list;
+            addedCount++;
+          }
+        }
+        return addedCount === 0 ? undefined : watchlist;
+      });
+
+      if (!updated || addedCount === 0) {
+        showInfoMessage("常用大盘指数已全部在自选列表中，无需重复添加");
+        return;
+      }
+
+      this.rebuildTree(updated);
       SettingsWebviewPanel.syncSettings();
       try {
         if (this.refresh) {
-          await this.refresh(true, watchlist);
+          await this.refresh(true, updated);
         } else {
           await vscode.commands.executeCommand("marketlens.refresh");
         }
@@ -1222,35 +1206,42 @@ export class WatchlistOps {
 
     if (input === undefined) return;
 
-    const cfg = readConfig();
-    const updated = { ...cfg.watchlist };
-    const list = updated[targetGroup] ? [...updated[targetGroup]!] : [];
-    const idx = list.findIndex(
-      (it) => it.symbol === targetSymbol || normalizeSymbolKey(it.symbol) === normalizeSymbolKey(targetSymbol!)
-    );
-    if (idx === -1) return;
-
     const trimmed = input.trim();
     // 脱敏态不预填真实别名，留空只能解释为「不修改」：按常规语义清空会直接抹掉用户数据
     if (masked && !trimmed) return;
 
-    const currentItem = list[idx]!;
-    if (trimmed) {
-      list[idx] = { ...currentItem, alias: trimmed };
-    } else {
-      const cloned = { ...currentItem };
-      delete cloned.alias;
-      list[idx] = cloned;
-    }
-    updated[targetGroup] = list;
-
+    // 串行「读→改→写」共享链（M-5）：InputBox 交互窗口可能很长，必须在链内以磁盘现值为基准
+    // 定位并修改，杜绝旧快照把交互期间的并发落盘（如面板改持仓）整幅覆盖（P1-1 lost update）。
+    const grp = targetGroup;
+    const sym = targetSymbol;
     try {
-      await vscode.workspace.getConfiguration("marketlens").update("watchlist", updated, vscode.ConfigurationTarget.Global);
+      const updated = await mutateWatchlist((fresh) => {
+        const next = { ...fresh };
+        const list = next[grp] ? [...next[grp]!] : [];
+        const idx = list.findIndex(
+          (it) => it.symbol === sym || normalizeSymbolKey(it.symbol) === normalizeSymbolKey(sym)
+        );
+        if (idx === -1) return undefined;
+
+        const currentItem = list[idx]!;
+        if (trimmed) {
+          list[idx] = { ...currentItem, alias: trimmed };
+        } else {
+          const cloned = { ...currentItem };
+          delete cloned.alias;
+          list[idx] = cloned;
+        }
+        next[grp] = list;
+        return next;
+      });
+
+      if (!updated) return;
+
       this.rebuildTree(updated);
       SettingsWebviewPanel.syncSettings();
 
       const tip = trimmed ? `已设置别名为 “${trimmed}”` : "已清空别名并恢复默认";
-      emitStatusMessage(maskNumbers(`$(check) ${targetSymbol} ${tip}`), 3000);
+      emitStatusMessage(maskNumbers(`$(check) ${sym} ${tip}`), 3000);
     } catch (err: unknown) {
       void vscode.window.showErrorMessage(`设置别名失败: ${(err as Error)?.message || String(err)}`);
     }

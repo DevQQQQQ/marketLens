@@ -2,7 +2,7 @@
 	"name": "marketlens",
 	"displayName": "%displayName%",
 	"description": "%description%",
-	"version": "1.4.5",
+	"version": "1.4.6",
 	"publisher": "devqqqqq",
 	"repository": {
 		"type": "git",
@@ -871,7 +871,7 @@
 				"marketlens.alertCooldownMinutes": {
 					"type": "number",
 					"default": 15,
-					"minimum": 1,
+					"minimum": 0,
 					"maximum": 1440,
 					"order": 72,
 					"description": "%configuration.alertCooldownMinutes.description%"
@@ -943,21 +943,34 @@
 		"check:vsix": "node scripts/check-vsix.js",
 		"release": "node scripts/release.js",
 		"git": "node scripts/release.js",
-		"lint": "eslint src test --ext ts",
+		"lint": "eslint src test",
 		"typecheck": "tsc --noEmit && tsc -p tsconfig.test.json --noEmit",
 		"pretest": "node scripts/setup-mock-vscode.js",
 		"pretest:coverage": "node scripts/setup-mock-vscode.js",
 		"test": "node --experimental-strip-types --no-warnings --test \"test/**/*.test.ts\"",
-		"test:coverage": "node --experimental-strip-types --no-warnings --test --experimental-test-coverage --test-coverage-lines=80 --test-coverage-branches=65 --test-coverage-functions=75 \"test/**/*.test.ts\""
+		"test:coverage": "node --experimental-strip-types --no-warnings --test --experimental-test-coverage --test-coverage-lines=80 --test-coverage-branches=65 --test-coverage-functions=75 \"test/**/*.test.ts\"",
+		"compile:test-electron": "tsc -p tsconfig.electron.json",
+		"test:electron": "npm run build && npm run compile:test-electron && node ./out/test-electron/runTest.js"
 	},
 	"devDependencies": {
+		"@types/mocha": "^10.0.10",
 		"@types/node": "~18.19.0",
 		"@types/vscode": "~1.85.0",
-		"@typescript-eslint/eslint-plugin": "^8.72.0",
-		"@typescript-eslint/parser": "^8.72.0",
+		"@vscode/test-electron": "^3.1.0",
 		"@vscode/vsce": "^4.0.0",
 		"esbuild": "^0.28.2",
-		"eslint": "^8.56.0",
-		"typescript": "^5.3.3"
+		"eslint": "^9.39.5",
+		"mocha": "^12.0.3",
+		"typescript": "^5.3.3",
+		"typescript-eslint": "^8.76.0"
+	},
+	"overrides": {
+		"@vscode/vsce": {
+			"minimatch": "^11.0.8"
+		},
+		"mocha": {
+			"glob": "^14.0.9",
+			"minimatch": "^11.0.17"
+		}
 	}
 }

@@ -1,9 +1,41 @@
 // src/utils/marketClosed.ts
+import type { AssetType } from "../types/index.ts";
 import { isAShareMarketOpen, isHKMarketOpen, isUSMarketOpen } from "./marketHours.ts";
 import { isFundGroupName, resolveItemAssetType } from "./sectionResolve.ts";
 
 /**
- * 判断指定标的所属的市场当前是否处于休市状态（用于休市折叠与状态栏过滤）
+ * 各资产底层类型对应的休市判定（穷尽映射）。
+ *
+ * 新增 `AssetType` 时若忘记接线，`Record<AssetType, …>` 会让 typecheck 直接报错，
+ * 避免休市门控 / 状态栏新鲜度判定静默漏掉新板块。7×24 市场恒不休市。
+ */
+const ASSET_TYPE_CLOSED_CHECKERS: Record<AssetType, (now: Date) => boolean> = {
+  A_SHARE: (now) => !isAShareMarketOpen(now),
+  HK_STOCK: (now) => !isHKMarketOpen(now),
+  US_STOCK: (now) => !isUSMarketOpen(now),
+  CRYPTO: () => false,
+  BSC_TOKEN: () => false,
+  ALPHA_TOKEN: () => false,
+};
+
+/** 按资产底层类型判定当前是否休市（共享唯一口径，禁止在各 UI/服务另写 type switch） */
+export function isAssetTypeMarketClosed(assetType: AssetType, now: Date = new Date()): boolean {
+  const checker = ASSET_TYPE_CLOSED_CHECKERS[assetType];
+  // 运行时边界守卫：脏数据/旧缓存可能带来未知 type，未知类型按「不休市」处理（与 isItemMarketClosed 原口径一致），
+  // 不允许因查表得到 undefined 而抛 TypeError 打断整轮刷新或预警评估。
+  if (!checker) {
+    return false;
+  }
+  return checker(now);
+}
+
+/** 按资产底层类型判定当前是否开市（isAssetTypeMarketClosed 的取反出口） */
+export function isAssetTypeMarketOpen(assetType: AssetType, now: Date = new Date()): boolean {
+  return !isAssetTypeMarketClosed(assetType, now);
+}
+
+/**
+ * 判断指定标的所属的市场当前是否处于休市状态（用于休市折叠、状态栏过滤与预警门控）
  */
 export function isItemMarketClosed(
   item: { symbol?: string; type?: string },
@@ -14,16 +46,10 @@ export function isItemMarketClosed(
     return !isAShareMarketOpen(now);
   }
   const assetType = resolveItemAssetType(item, groupName);
-  if (assetType === "A_SHARE") {
-    return !isAShareMarketOpen(now);
+  if (!assetType) {
+    return false;
   }
-  if (assetType === "HK_STOCK") {
-    return !isHKMarketOpen(now);
-  }
-  if (assetType === "US_STOCK") {
-    return !isUSMarketOpen(now);
-  }
-  return false;
+  return isAssetTypeMarketClosed(assetType, now);
 }
 
 /**

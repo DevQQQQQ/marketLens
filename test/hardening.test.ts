@@ -6,6 +6,7 @@ import assert from "node:assert";
 import test from "node:test";
 import fs from "node:fs";
 import path from "node:path";
+import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import * as vscode from "vscode";
 
@@ -69,6 +70,11 @@ void test("R2026-12-P1-3 coerceConfigValue - 数值/枚举/布尔/代理地址�
   assert.deepStrictEqual(coerceConfigValue("refreshInterval", "abc"), { ok: false }, "字符串不得写入数值键");
   assert.deepStrictEqual(coerceConfigValue("refreshInterval", Number.NaN), { ok: false });
   assert.deepStrictEqual(coerceConfigValue("refreshInterval", Infinity), { ok: false });
+  // 预警冷却：0 是合法值（关闭冷却），不得被当成假值或下界收敛成 1；越界仍按 [0,1440] 收敛
+  assert.deepStrictEqual(coerceConfigValue("alertCooldownMinutes", 0), { ok: true, value: 0 }, "0 必须保留为关闭冷却");
+  assert.deepStrictEqual(coerceConfigValue("alertCooldownMinutes", -5), { ok: true, value: 0 }, "下界收敛到 0");
+  assert.deepStrictEqual(coerceConfigValue("alertCooldownMinutes", 99999), { ok: true, value: 1440 }, "上界收敛到 1440");
+  assert.deepStrictEqual(coerceConfigValue("alertCooldownMinutes", "abc"), { ok: false }, "字符串不得写入数值键");
 
   assert.deepStrictEqual(coerceConfigValue("colorScheme", "redUpGreenDown"), { ok: true, value: "redUpGreenDown" });
   assert.deepStrictEqual(coerceConfigValue("colorScheme", "__proto__"), { ok: false });
@@ -685,6 +691,42 @@ void test("R2026-12-P2-11 CI 在打包前执行 sync-version:check，拦截版�
     ci.indexOf("npm run sync-version:check") < ci.indexOf("npm run package"),
     "必须在 prepackage 静默改写 CHANGELOG 之前拦截"
   );
+});
+
+void test("CI 与发布流水线的 Node 版本统一读取 .nvmrc（单一来源），且 .nvmrc 不进入 VSIX", () => {
+  const nvmrc = read(".nvmrc").trim();
+  assert.match(nvmrc, /^\d+\.\d+\.\d+$/, ".nvmrc 必须是 setup-node 支持的 nvm 格式单行精确版本号 x.y.z");
+  assert.ok(!/\r|\n/.test(nvmrc), ".nvmrc 只能有一行版本号");
+
+  for (const workflow of [".github/workflows/ci.yml", ".github/workflows/release.yml"]) {
+    const src = read(workflow);
+    const setupBlocks = src.split(/uses:\s*actions\/setup-node@/).slice(1);
+    assert.ok(setupBlocks.length > 0, `${workflow} 必须包含 actions/setup-node`);
+    for (const block of setupBlocks) {
+      const step = block.slice(0, block.search(/\n\s*-\s+name:/));
+      assert.ok(step.includes("node-version-file: .nvmrc"), `${workflow} 的 setup-node 必须通过 node-version-file 读取 .nvmrc`);
+      assert.ok(!/\bnode-version:/.test(step), `${workflow} 不得再硬编码 node-version，避免与 .nvmrc 漂移`);
+    }
+  }
+  assert.strictEqual(
+    read(".github/workflows/ci.yml").split("node-version-file: .nvmrc").length - 1,
+    2,
+    "ci.yml 的 ci 与 test-electron 两个 job 都必须读取 .nvmrc"
+  );
+  assert.strictEqual(
+    read(".github/workflows/release.yml").split("node-version-file: .nvmrc").length - 1,
+    1,
+    "release.yml 的 release job 必须读取 .nvmrc"
+  );
+
+  const vscodeignore = read(".vscodeignore");
+  assert.ok(
+    vscodeignore.split(/\r?\n/).some((line) => line.trim() === ".nvmrc"),
+    ".vscodeignore 必须排除 .nvmrc，避免开发配置被打入 VSIX"
+  );
+  const { findForbiddenEntries } = createRequire(import.meta.url)("../scripts/check-vsix.js");
+  const violations: string[] = findForbiddenEntries(["extension/.nvmrc"]);
+  assert.strictEqual(violations.length, 1, "check-vsix 必须拦截被误打入的 .nvmrc");
 });
 
 // ── 设置面板与调度器恢复契约 ───────────────────────────────────────

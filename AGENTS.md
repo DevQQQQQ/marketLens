@@ -67,7 +67,7 @@
 - 网络请求统一经过 `src/services/network.ts`；禁止在其他模块直接调用 axios。
 - 新增依赖前先确认 Node/平台 API 能否满足需求；依赖变更要单独评估安全、锁文件和产物影响。
 - 生产依赖应保持精简；新增依赖或升级构建工具主版本，不要与普通功能改动混在同一个提交。
-- TypeScript 严格检查和现有 ESLint Promise 规则不得随意关闭。`noUncheckedIndexedAccess` 当前未开启；新增数组/报文字段下标访问必须主动检查边界。
+- TypeScript 严格检查和现有 ESLint Promise 规则不得随意关闭。`noUncheckedIndexedAccess` 已在生产 `tsconfig.json` 开启（`tsconfig.test.json` 例外关闭）；新增数组/报文字段下标访问仍必须主动检查边界。
 - 值导入遵循项目现有 `.ts` 后缀约定；`import type` 依照现有代码风格。
 - 不要假设仓库里存在未确认的文件、函数、脚本或 npm 命令。先搜索核实。
 

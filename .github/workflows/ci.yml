@@ -15,12 +15,13 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      # 与本地门禁运行时严格同源（24.22.1 自带 npm 11.19.1）。
-      # 本地升 Node 补丁版时必须同步 ci.yml 与 release.yml 两处，否则「本地绿、远端红」的分叉面重新打开。
-      - name: Setup Node.js 24.22.1
+      # 与本地门禁运行时同源：版本由仓库根 .nvmrc 单一维护（当前 26.15.0，自带 npm 11.21.3）。
+      # setup-node 的 node-version-file 只支持 nvm 格式（纯版本号），.nvmrc 必须保持单行 `x.y.z`。
+      # 本地 `nvm use`（Windows nvm-windows 不自动读 .nvmrc）与 CI 都读同一份文件；升级时只改 .nvmrc。
+      - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 24.22.1
+          node-version-file: .nvmrc
           cache: 'npm'
 
       - name: Install dependencies
@@ -57,4 +58,49 @@ jobs:
           name: marketlens-vsix
           path: "*.vsix"
           retention-days: 7
+
+  # 真实宿主冒烟测试：在官方 VS Code (Electron) 里激活扩展并执行最小命令链路。
+  # mock 测试覆盖逻辑分支，但 TreeView 折叠 / 状态栏 / Webview 转义 / 老板键等强宿主特性
+  # 只有真实 Electron 宿主才能暴露 API 差异（见 docs/项目全面体检报告.md 演进规划）。
+  test-electron:
+    name: Electron smoke (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # 缓存真实宿主 VS Code 下载产物（@vscode/test-electron 默认落在 .vscode-test）。
+      # 该目录里是 VS Code (Electron) 本体，其版本由 @vscode/test-electron 决定，
+      # 与 Node 运行时版本无关，故 key 只绑定 OS + 锁文件哈希，不绑定 Node 版本。
+      # 命中后 @vscode/test-electron 会校验已下载 VS Code 版本，不符则自动重新下载。
+      # 前缀 vscode-test-v1 供将来手动失效（如切换下载源或 VS Code 大版本）。
+      - name: Cache VS Code (electron)
+        uses: actions/cache@v4
+        with:
+          path: .vscode-test
+          key: vscode-test-v1-${{ matrix.os }}-${{ hashFiles('package-lock.json') }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      # Linux 无显示服务器，必须用 xvfb 提供虚拟显示才能拉起 Electron GUI。
+      # Windows/macOS 的 runner 自带显示能力，无需 xvfb。
+      - name: Run electron smoke tests (Linux via xvfb)
+        if: runner.os == 'Linux'
+        run: xvfb-run -a npm run test:electron
+
+      - name: Run electron smoke tests (Windows/macOS)
+        if: runner.os != 'Linux'
+        run: npm run test:electron
 

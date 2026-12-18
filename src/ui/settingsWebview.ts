@@ -7,7 +7,8 @@ import { logger, describeForLog } from "../utils/logger.ts";
 import type { MarketItem, WatchlistConfig, GroupSortMode } from "../types/index.ts";
 import { resolveItemDisplayName } from "../utils/displayName.ts";
 import { normalizeSymbolKey, stripMarketPrefix } from "../utils/symbolIdentity.ts";
-import { sanitizeAlerts, applyAlertRuleDelta, isDangerousConfigKey } from "../utils/configSanitize.ts";
+import { applyAlertRuleDelta, isDangerousConfigKey, sanitizeWatchlist } from "../utils/configSanitize.ts";
+import { mutateAlerts } from "../utils/alertsWrite.ts";
 import { mutateWatchlist } from "../utils/watchlistWrite.ts";
 import {
   readConfig,
@@ -88,7 +89,7 @@ export const NUMERIC_CONFIG_RANGES: Readonly<Record<string, readonly [number, nu
   "statusBar.holdingInterval": [1, 60],
   "statusBar.carouselInterval": [1, 60],
   "statusBar.inlineMax": [1, 5],
-  alertCooldownMinutes: [1, 1440],
+  alertCooldownMinutes: [0, 1440],
 };
 
 /** 枚举型配置的合法字面量，与 package.json 的 enum 对齐 */
@@ -219,8 +220,6 @@ export class SettingsWebviewPanel {
   private _disposables: vscode.Disposable[] = [];
   // alerts 增量写入串行链：onDidReceiveMessage 不等待上一条 async 处理器完成，
   // 两条快速预警消息会在 await cfg.update 处交错，后读磁盘缺前一条规则导致后写覆盖前写
-  private _alertWriteChain: Promise<void> = Promise.resolve();
-
   public static createOrShow(_extensionUri: vscode.Uri, version?: string) {
     const column = vscode.window.activeTextEditor
       ? vscode.window.activeTextEditor.viewColumn
@@ -425,27 +424,29 @@ export class SettingsWebviewPanel {
             // alerts 只能按标的增量写入：以**磁盘现值**为基准合并单个标的，
             // 绝不接受前端整幅镜像回写——那会让后端快照在防抖窗口内覆盖用户未落盘的编辑，
             // 并让同一标的的历史别名键永久并存（AGENTS.md §5.2 配置与状态流）。
-            // 读盘→合并→落盘整段进入串行链，杜绝并发消息在 await 处交错互相覆盖。
-            this._alertWriteChain = this._alertWriteChain.then(async () => {
-              const cfg = vscode.workspace.getConfiguration("marketlens");
-              const diskAlerts = sanitizeAlerts(cfg.get("alerts", {}));
-              const merged = applyAlertRuleDelta(diskAlerts, message.key, message.rule);
-              if (!merged) {
-                // 预警键即标的身份，属于 §5.4「自选内容不得写入日志」范围：只记不可逆标签
-                logger.warn(`[SettingsWebview] 拒绝非法预警标的键: ${describeForLog(String(message.key))}`);
-                return;
+            // 读盘→合并→落盘整段走模块级共享串行链 mutateAlerts（M-4：与 watchlistOps 同一条链），
+            // 杜绝跨文件并发写盘在 await 处交错互相覆盖。
+            try {
+              const merged = await mutateAlerts((diskAlerts) => {
+                const next = applyAlertRuleDelta(diskAlerts, message.key, message.rule);
+                if (!next) {
+                  // 预警键即标的身份，属于 §5.4「自选内容不得写入日志」范围：只记不可逆标签
+                  logger.warn(`[SettingsWebview] 拒绝非法预警标的键: ${describeForLog(String(message.key))}`);
+                  return undefined;
+                }
+                try {
+                  SettingsWebviewPanel.onDidUpdateSetting?.("alerts", next);
+                } catch (err) {
+                  logger.warn("[SettingsWebview] notify alert delta failed", err);
+                }
+                return next;
+              });
+              if (merged) {
+                this.sendCurrentSettings();
               }
-              try {
-                SettingsWebviewPanel.onDidUpdateSetting?.("alerts", merged);
-              } catch (err) {
-                logger.warn("[SettingsWebview] notify alert delta failed", err);
-              }
-              await cfg.update("alerts", merged, vscode.ConfigurationTarget.Global);
-              this.sendCurrentSettings();
-            }).catch((err) => {
+            } catch (err) {
               logger.warn("[SettingsWebview] alert delta write failed", err);
-            });
-            await this._alertWriteChain;
+            }
             break;
           }
           case "clearAllAlerts": {
@@ -456,20 +457,20 @@ export class SettingsWebviewPanel {
               "取消"
             );
             if (confirm === "确认清空") {
-              this._alertWriteChain = this._alertWriteChain.then(async () => {
-                try {
-                  SettingsWebviewPanel.onDidUpdateSetting?.("alerts", {});
-                } catch (err) {
-                  logger.warn("[SettingsWebview] notify clearAllAlerts failed", err);
-                }
-                const cfg = vscode.workspace.getConfiguration("marketlens");
-                await cfg.update("alerts", {}, vscode.ConfigurationTarget.Global);
+              try {
+                await mutateAlerts(() => {
+                  try {
+                    SettingsWebviewPanel.onDidUpdateSetting?.("alerts", {});
+                  } catch (err) {
+                    logger.warn("[SettingsWebview] notify clearAllAlerts failed", err);
+                  }
+                  return {};
+                });
                 this.sendCurrentSettings();
                 showInfoMessage("✅ 已清空所有价格预警规则");
-              }).catch((err) => {
+              } catch (err) {
                 logger.warn("[SettingsWebview] clearAllAlerts write failed", err);
-              });
-              await this._alertWriteChain;
+              }
             }
             break;
           }
@@ -624,7 +625,9 @@ export class SettingsWebviewPanel {
     }
 
     const cfg = vscode.workspace.getConfiguration("marketlens");
-    const currentWatchlist = cfg.get<WatchlistConfig>("watchlist", {});
+    // L-10：组名读取必须走消毒出口——手改 settings.json 混入 `__proto__` 组时，
+    // 裸 Object.keys + 赋值会命中原型 setter，导致该组漏清空
+    const currentWatchlist = sanitizeWatchlist(cfg.get("watchlist", {}));
     const emptyWatchlist: WatchlistConfig = {};
     for (const group of Object.keys(currentWatchlist)) {
       emptyWatchlist[group] = [];

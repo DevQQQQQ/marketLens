@@ -12,7 +12,10 @@ esbuild.js
 .trae/**
 .screenshots/**
 test/**
+test-electron/**
+out/**
 .eslintrc.json
+eslint.config.mjs
 .github/**
 node_modules/**
 RELEASE.md
@@ -27,7 +30,9 @@ package-lock.json
 AUDIT*
 .gitattributes
 tsconfig.test.json
+tsconfig.electron.json
 
 .CHANGELOG.full.bak
 README.en.md
 pnpm-lock.yaml
+.nvmrc

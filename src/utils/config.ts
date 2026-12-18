@@ -78,7 +78,10 @@ export function readConfig(): MarketLensConfig {
   const isCustomPort = portInspect?.globalValue !== undefined || portInspect?.workspaceValue !== undefined;
   const isCustomUrl = urlInspect?.globalValue !== undefined || urlInspect?.workspaceValue !== undefined;
 
-  let proxyPort = cfg.get<number>("proxyPort", DEFAULT_PROXY_PORT);
+  // L-9：手改 settings.json 可塞入非数值/越界值，读取侧统一收敛
+  //（区间与 settingsWebview.NUMERIC_CONFIG_RANGES 对齐：proxyPort [1,65535]）
+  const rawProxyPort = cfg.get<unknown>("proxyPort", DEFAULT_PROXY_PORT);
+  let proxyPort = clampNumeric(rawProxyPort, 1, 65535, DEFAULT_PROXY_PORT);
   let globalProxy = cfg.get<string>("proxyUrl") || `http://127.0.0.1:${proxyPort}`;
 
   // 若用户未主动在 VS Code 设置中显式配置自定义代理端口与地址，自适应读取操作系统代理环境变量
@@ -89,7 +92,7 @@ export function readConfig(): MarketLensConfig {
       try {
         const u = new URL(sysProxy);
         if (u.port) {
-          proxyPort = parseInt(u.port, 10);
+          proxyPort = clampNumeric(parseInt(u.port, 10), 1, 65535, proxyPort);
         }
       } catch (err) {
         logger.debug("[config] parse sysProxy URL failed", err);
@@ -119,7 +122,7 @@ export function readConfig(): MarketLensConfig {
 
   return {
     autoRefresh:     cfg.get<boolean>("autoRefresh", true),
-    refreshInterval: cfg.get<number>("refreshInterval", 5000),
+    refreshInterval: clampNumeric(cfg.get<unknown>("refreshInterval", 5000), 1000, 300000, 5000),
     maskMode:        cfg.get<boolean>("maskMode", false),
     colorNeutral:    cfg.get<boolean>("colorNeutral", false),
     colorScheme:     cfg.get<string>("colorScheme", "redUpGreenDown") === "greenUpRedDown" ? "greenUpRedDown" : "redUpGreenDown",
@@ -151,7 +154,7 @@ export function readConfig(): MarketLensConfig {
     watchlist: sanitizeWatchlist(cfg.get("watchlist", {})),
     alerts: sanitizeAlerts(cfg.get("alerts", {})),
     alertNotificationMode: cfg.get<"notification" | "statusBarOnly" | "both">("alertNotificationMode", "notification"),
-    alertCooldownMinutes: cfg.get<number>("alertCooldownMinutes", 15),
+    alertCooldownMinutes: clampNumeric(cfg.get<unknown>("alertCooldownMinutes", 15), 0, 1440, 15),
     autoVolatilityAlert: cfg.get<boolean>("autoVolatilityAlert", true),
 
     ipoReminder: {
@@ -167,6 +170,17 @@ export function readConfig(): MarketLensConfig {
       sidebarSummaryEnabled: cfg.get<boolean>("portfolio.sidebarSummaryEnabled", true),
     },
   };
+}
+
+/**
+ * L-9：数值配置读取侧统一收敛——手改 settings.json 可塞入字符串/NaN/Infinity/越界值，
+ * 非有限数一律回落 fallback，合法数值四舍五入并夹取到 [min, max]。
+ * 区间必须与 settingsWebview.NUMERIC_CONFIG_RANGES（即 package.json schema）对齐。
+ */
+export function clampNumeric(raw: unknown, min: number, max: number, fallback: number): number {
+  return typeof raw === "number" && Number.isFinite(raw)
+    ? Math.min(max, Math.max(min, Math.round(raw)))
+    : fallback;
 }
 
 /**

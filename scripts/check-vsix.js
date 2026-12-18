@@ -16,6 +16,7 @@ const FORBIDDEN_FILE_NAMES = new Set([
 	'npm-shrinkwrap.json',
 	'bun.lockb',
 	'.npmrc',
+	'.nvmrc',
 	'.env',
 ]);
 
@@ -23,11 +24,14 @@ const FORBIDDEN_DIRS = new Set([
 	'src',
 	'test',
 	'tests',
+	'test-electron',
+	'out',
 	'scripts',
 	'docs',
 	'node_modules',
 	'.git',
 	'.vscode',
+	'.vscode-test',
 	'site',
 ]);
 
@@ -79,7 +83,7 @@ function findForbiddenEntries(entryNames) {
 		const baseName = segments[segments.length - 1] ?? '';
 
 		if (FORBIDDEN_FILE_NAMES.has(baseName.toLowerCase())) {
-			violations.push(`${rawName}（锁文件/凭据文件不得进入安装包）`);
+			violations.push(`${rawName}（锁文件/凭据/开发配置不得进入安装包）`);
 			continue;
 		}
 

@@ -144,7 +144,7 @@ export function getSettingsWebviewHtml(
 		alphaNetworkMode: initialData.alphaNetworkMode || 'proxy',
 		alerts: initialData.alerts || {},
 		alertNotificationMode: initialData.alertNotificationMode || 'notification',
-		alertCooldownMinutes: initialData.alertCooldownMinutes || 15,
+		alertCooldownMinutes: initialData.alertCooldownMinutes !== undefined ? initialData.alertCooldownMinutes : 15,
 		autoVolatilityAlert: initialData.autoVolatilityAlert !== undefined ? initialData.autoVolatilityAlert : true,
 		ipoReminderEnabled: initialData.ipoReminderEnabled !== undefined ? initialData.ipoReminderEnabled : true,
 		ipoReminderIncludeAShare:
@@ -739,9 +739,9 @@ export function getSettingsWebviewHtml(
         <div class="card">
           <div class="card-info">
             <div class="card-title">预警静默冷却间隔 (分钟)</div>
-            <div class="card-desc">同一标的触发预警后的冷静期（防止在关键点位来回震荡造成连续提示轰炸）。默认 15 分钟。</div>
+            <div class="card-desc">同一标的触发预警后的冷静期（防止在关键点位来回震荡造成连续提示轰炸）。默认 15 分钟，设为 0 关闭冷却。</div>
           </div>
-          <input type="number" id="alertCooldownMinutes" value="${d.alertCooldownMinutes}" min="1" max="1440" style="width: 80px; text-align: center; font-family: monospace; font-size: 13px; font-weight: 500; padding: 6px 8px; border-radius: 4px; background: var(--input-bg); color: var(--input-fg); border: 1px solid var(--border);">
+          <input type="number" id="alertCooldownMinutes" value="${d.alertCooldownMinutes}" min="0" max="1440" style="width: 80px; text-align: center; font-family: monospace; font-size: 13px; font-weight: 500; padding: 6px 8px; border-radius: 4px; background: var(--input-bg); color: var(--input-fg); border: 1px solid var(--border);">
         </div>
 
         <div class="card">
@@ -1711,10 +1711,10 @@ export function getSettingsWebviewHtml(
       });
       on('alertCooldownMinutes', 'change', function() {
         var val = parseInt(this.value, 10);
-        if (isNaN(val) || val < 1) val = 15;
+        if (isNaN(val) || val < 0) val = 15;
         this.value = val;
         sendUpdate('alertCooldownMinutes', val);
-        showToast('⚡ 预警冷却时间已更新为 ' + val + ' 分钟');
+        showToast(val === 0 ? '⚡ 已关闭预警冷却' : '⚡ 预警冷却时间已更新为 ' + val + ' 分钟');
       });
       on('autoVolatilityAlert', 'change', function() {
         sendUpdate('autoVolatilityAlert', this.checked);

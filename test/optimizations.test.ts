@@ -180,11 +180,15 @@ void test("OPT-7 testGatewayTransparentProxy - 并发首轮探测共享同一在
   }
 });
 
-void test("OPT-7 解压失败降级必须留告警，不得静默吞掉（源码契约）", () => {
+void test("OPT-7 解压失败必须留告警并抛错走重试路径（源码契约，L-13）", () => {
   const src = read("src/services/network.ts");
   assert.ok(
-    src.includes("解压失败，降级使用原始报文"),
-    "Content-Encoding 解压失败的降级路径必须写入 logger.warn"
+    src.includes("解压失败，按请求失败处理"),
+    "Content-Encoding 解压失败路径必须写入 logger.warn"
+  );
+  assert.ok(
+    !src.includes("降级使用原始报文"),
+    "解压失败不得再降级返回压缩字节（下游会把乱码当成功空结果）"
   );
 });
 

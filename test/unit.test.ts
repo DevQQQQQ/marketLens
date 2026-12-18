@@ -2251,13 +2251,16 @@ void test("scripts/check-vsix - 锁文件、源码目录与 source map 必须被
   const violations: string[] = findForbiddenEntries([
     "extension/pnpm-lock.yaml",
     "extension/package-lock.json",
+    "extension/.nvmrc",
     "extension/src/extension.ts",
     "extension/test/unit.test.ts",
+    "extension/test-electron/suite/activation.test.js",
+    "extension/out/test-electron/runTest.js",
     "extension/scripts/build.js",
     "extension/docs/项目全面体检报告.md",
     "extension/dist/extension.js.map",
   ]);
-  assert.strictEqual(violations.length, 7, `7 条非发布资产必须全部被识别，实际：${violations.join(" | ")}`);
+  assert.strictEqual(violations.length, 10, `10 条非发布资产必须全部被识别，实际：${violations.join(" | ")}`);
 
   // 3. 解析器：合成 zip 的中央目录必须能读出全部条目名
   const buildStoreZip = (names: string[]): Buffer => {
@@ -4042,7 +4045,13 @@ void test("R2026-12-P1-3 回归 - 备份校验把代理地址收敛到共享规�
   assert.strictEqual(validateBackupData({ colorScheme: "rainbow" }).data?.settings.colorScheme, undefined);
 });
 
-void test("R2026-12-P2-5 回归 - 预警浮窗 reject 与分组排序回调 reject 一律收敛为日志", async () => {
+void test("R2026-12-P2-5 回归 - 预警浮窗 reject 与分组排序回调 reject 一律收敛为日志", async (t) => {
+  // 预警只在对应市场开市时评估：固定在 2026-12-16（周三）10:00 北京时间，避免测试随真实时段漂移。
+  const mockTimers = t.mock.timers as unknown as {
+    enable(opts?: { apis?: Array<"setTimeout" | "setInterval" | "setImmediate" | "Date">; now?: number }): void;
+    tick(ms: number): void;
+  };
+  mockTimers.enable({ apis: ["Date"], now: Date.UTC(2026, 11, 16, 2, 0, 0) });
   const vscode = await import("vscode");
   const originalInfo = vscode.window.showInformationMessage;
   const originalWarn = vscode.window.showWarningMessage;
@@ -4247,7 +4256,8 @@ void test("RefreshScheduler - 代理板块连续失败自动挂起、轮询跳�
   const mockMarketManager: any = {
     clearInvalidCache: () => {},
     pruneInvalidCaches: () => {},
-    pollAll: async () => ({ quotes: [], failedTencentSections: [], failedCryptoSections: [] }),
+    // 失败场景必须通过通道级失败清单（failedCryptoSections）表达，调度器不再凭「没有报价」猜测代理不可达
+    pollAll: async () => ({ quotes: [], failedTencentSections: [], failedCryptoSections: ["Binance"] }),
   };
 
   let lastRebuildSuspended: Set<string> | undefined;
@@ -4324,7 +4334,8 @@ void test("RefreshScheduler - 代理板块连续失败自动挂起、轮询跳�
     assert.deepStrictEqual(resumedTargets.cryptos, ["BTCUSDT"], "解除挂起后正常恢复 cryptos 轮询");
 
     // 6. 老板键激活状态下 refreshGroup 失败必须完全静默（AGENTS.md §5.4 守卫）
-    mockMarketManager.pollAll = async () => ({ quotes: [], failedTencentSections: [], failedCryptoSections: [] });
+    // 必须真实模拟通道失败，否则这里「没有警告」只是因为没有走到告警分支，断言形同虚设
+    mockMarketManager.pollAll = async () => ({ quotes: [], failedTencentSections: [], failedCryptoSections: ["Binance"] });
     let warningText = "";
     const origShowWarning = (vscode.window as any).showWarningMessage;
     (vscode.window as any).showWarningMessage = (msg: string) => {
@@ -4357,6 +4368,38 @@ void test("RefreshScheduler - 代理板块连续失败自动挂起、轮询跳�
     } finally {
       (vscode.window as any).showWarningMessage = origShowWarning;
     }
+
+    // 8. 回归（P2）：空行情但通道无网络失败时不得误判代理不可达（自选全是失效/被抑制标的时会返回空行情）
+    // 8.1 先恢复成功态，确保起点未挂起
+    mockMarketManager.pollAll = async () => ({
+      quotes: [
+        { id: "BTCUSDT", symbol: "BTCUSDT", name: "BTC", type: "CRYPTO", price: 68000, changePercent: 2.1 }
+      ],
+      failedTencentSections: [],
+      failedCryptoSections: [],
+    });
+    await scheduler.refreshGroup(binanceGroupItem);
+    assert.strictEqual(scheduler.isProxySuspended("binance"), false, "恢复成功态后不应处于挂起");
+
+    // 8.2 全量刷新连续多轮空行情且无通道失败：不得累计失败计数或挂起
+    mockMarketManager.pollAll = async () => ({ quotes: [], failedTencentSections: [], failedCryptoSections: [] });
+    for (let i = 0; i < 3; i++) {
+      await scheduler.refresh(false);
+    }
+    assert.strictEqual(scheduler.isProxySuspended("binance"), false, "空行情且无通道失败时连续刷新不得挂起 Binance");
+
+    // 8.3 分组刷新空行情且无通道失败：不得挂起也不得弹代理离线警告
+    let falseAlarm = "";
+    (vscode.window as any).showWarningMessage = (msg: string) => {
+      falseAlarm += String(msg || "");
+    };
+    try {
+      await scheduler.refreshGroup(binanceGroupItem);
+      assert.strictEqual(scheduler.isProxySuspended("binance"), false, "空行情且无通道失败时 refreshGroup 不得挂起板块");
+      assert.strictEqual(falseAlarm, "", "空行情且无通道失败时不得误报代理离线");
+    } finally {
+      (vscode.window as any).showWarningMessage = origShowWarning;
+    }
   } finally {
     scheduler.dispose();
     await cfg.update("watchlist", origWatchlist, vscode.ConfigurationTarget.Global);
@@ -4364,7 +4407,7 @@ void test("RefreshScheduler - 代理板块连续失败自动挂起、轮询跳�
   }
 });
 
-void test("T1-1 ~ T1-5: 第一梯队能力回归 - 预警风暴合并、别名优先级、精简模式、独立展示开关与数据新鲜度", async () => {
+void test("T1-1 ~ T1-5: 第一梯队能力回归 - 预警风暴合并、别名优先级、精简模式、独立展示开关与数据新鲜度", async (t) => {
   const vscode = await import("vscode");
   const { StatusBar } = await import("../src/ui/statusBar.ts");
   const { StockItem } = await import("../src/ui/watchlistProvider.ts");
@@ -4483,6 +4526,10 @@ void test("T1-1 ~ T1-5: 第一梯队能力回归 - 预警风暴合并、别名�
   // ==========================================
   // 5. T1-1: 预警风暴合并 (Batch Alert Merging)
   // ==========================================
+  // 预警只在对应市场开市时评估：前四段用真实时钟校验新鲜度，这里再把时钟固定在 2026-12-16（周三）10:00 北京时间。
+  (t.mock.timers as unknown as {
+    enable(opts?: { apis?: Array<"setTimeout" | "setInterval" | "setImmediate" | "Date">; now?: number }): void;
+  }).enable({ apis: ["Date"], now: Date.UTC(2026, 11, 16, 2, 0, 0) });
   const alertMgr = new AlertManager();
   const stormQuotes: MarketItem[] = [
     { id: "sh600519", symbol: "sh600519", name: "贵州茅台", price: 2000, changePercent: 5.5, type: "A_SHARE" },
@@ -5257,8 +5304,6 @@ void test("P3 回归 - 分布直方图窄画布下 gap 钳到非负，柱子不�
   }
   assert.ok(xs.every((x) => x >= 0), "柱子 x 坐标不得为负");
 });
-
-
 
 
 

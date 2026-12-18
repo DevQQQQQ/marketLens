@@ -4,7 +4,7 @@ import assert from "node:assert";
 import test from "node:test";
 import * as vscode from "vscode";
 
-import { AlertManager } from "../src/services/alertManager.ts";
+import { AlertManager, DEFAULT_ALERT_COOLDOWN_MINUTES, resolveAlertCooldownMinutes } from "../src/services/alertManager.ts";
 import { sanitizeAlerts, applyAlertRuleDelta } from "../src/utils/configSanitize.ts";
 import { getSettingsWebviewHtml } from "../src/ui/settingsHtml.ts";
 
@@ -13,7 +13,24 @@ import { getSettingsWebviewHtml } from "../src/ui/settingsHtml.ts";
 vscode.commands.registerCommand("marketlens.showTodayAlerts", () => undefined);
 vscode.commands.registerCommand("marketlens.openSettings", () => undefined);
 
-void test("AlertManager - 价格上限突破预警 (above > threshold)", () => {
+// 预警只在对应市场开市时评估：把时钟固定在 2026-12-16（周三）盘中，避免测试随真实日期/时段漂移。
+// A 股：10:00 北京时间；美股：10:00 美东时间（冬令时 EST）。
+const A_SHARE_OPEN_TS = Date.UTC(2026, 11, 16, 2, 0, 0);
+const US_OPEN_TS = Date.UTC(2026, 11, 16, 15, 0, 0);
+
+function mockClock(t: { mock: { timers: unknown } }, now: number): { tick(ms: number): void; setTime(ms: number): void } {
+  // Node 20.4+ 的 MockTimers.enable 才支持对象形式 { apis }；@types/node 18 只声明了数组形式 enable(timers?)。
+  const mockTimers = t.mock.timers as unknown as {
+    enable(opts?: { apis?: Array<"setTimeout" | "setInterval" | "setImmediate" | "Date">; now?: number }): void;
+    tick(ms: number): void;
+    setTime(ms: number): void;
+  };
+  mockTimers.enable({ apis: ["Date"], now });
+  return mockTimers;
+}
+
+void test("AlertManager - 价格上限突破预警 (above > threshold)", (t) => {
+  mockClock(t, A_SHARE_OPEN_TS);
   const manager = new AlertManager();
   const config: any = {
     alerts: {
@@ -72,7 +89,8 @@ void test("AlertManager - 价格下限跌破预警 (below < threshold)", () => {
   assert.strictEqual(noEvents.length, 0);
 });
 
-void test("AlertManager - 单日剧烈涨跌幅绝对值预警 (|%| >= threshold)", () => {
+void test("AlertManager - 单日剧烈涨跌幅绝对值预警 (|%| >= threshold)", (t) => {
+  mockClock(t, US_OPEN_TS);
   const manager = new AlertManager();
   const config: any = {
     alerts: {
@@ -110,7 +128,8 @@ void test("AlertManager - 单日剧烈涨跌幅绝对值预警 (|%| >= threshold
   assert.strictEqual(normalEvents.length, 0);
 });
 
-void test("AlertManager - 冷却防轰炸机制与静音拦截", () => {
+void test("AlertManager - 冷却防轰炸机制与静音拦截", (t) => {
+  mockClock(t, A_SHARE_OPEN_TS);
   const manager = new AlertManager();
   const config: any = {
     alerts: {
@@ -143,7 +162,8 @@ void test("AlertManager - 冷却防轰炸机制与静音拦截", () => {
   assert.strictEqual(muted.length, 0, "手动静音后不触发");
 });
 
-void test("AlertManager - 老板键激活状态一票否决与静音守卫", () => {
+void test("AlertManager - 老板键激活状态一票否决与静音守卫", (t) => {
+  mockClock(t, A_SHARE_OPEN_TS);
   let isBossActive = true;
   const mockStatusBar: any = {
     isBossKeyActive: () => isBossActive,
@@ -172,7 +192,8 @@ void test("AlertManager - 老板键激活状态一票否决与静音守卫", () 
   assert.strictEqual(resumed.length, 1, "老板键退出后正常响应");
 });
 
-void test("AlertManager - 状态栏与通知通道联动分发", () => {
+void test("AlertManager - 状态栏与通知通道联动分发", (t) => {
+  mockClock(t, A_SHARE_OPEN_TS);
   let flashedText = "";
   const mockStatusBar: any = {
     isBossKeyActive: () => false,
@@ -212,7 +233,8 @@ void test("AlertManager - 状态栏与通知通道联动分发", () => {
   assert.strictEqual(flashedText, "", "简洁展示模式下状态栏闪光必须完全静默，避免顶掉伪装文本");
 });
 
-void test("AlertManager - 禁用开关与空配置容错保护", () => {
+void test("AlertManager - 禁用开关与空配置容错保护", (t) => {
+  mockClock(t, A_SHARE_OPEN_TS);
   const manager = new AlertManager();
 
   // 规则被禁用 enabled: false
@@ -251,7 +273,8 @@ void test("AlertManager - 币对斜杠 (SOL/USDT vs SOLUSDT) 跨格式匹配预�
   assert.strictEqual(events[0].currentValue, 100);
 });
 
-void test("AlertManager 异动提醒 - 封板、炸板与滑动窗口短时急拉/跳水契约测试", async () => {
+void test("AlertManager 异动提醒 - 封板、炸板与滑动窗口短时急拉/跳水契约测试", async (t) => {
+  mockClock(t, A_SHARE_OPEN_TS);
   const { AlertManager } = await import("../src/services/alertManager.ts");
   const am = new AlertManager();
 
@@ -364,7 +387,8 @@ void test("P2 回归 - SettingsHtml 预警矩阵包含短时异动列与 alert-r
   assert.ok(html.includes("colspan=\"8\""), "必须使用 8 列跨列");
 });
 
-void test("AlertManager - 开箱异动监控、DEX自定义<5%阈值生效及今日预警记录持久化", () => {
+void test("AlertManager - 开箱异动监控、DEX自定义<5%阈值生效及今日预警记录持久化", (t) => {
+  mockClock(t, A_SHARE_OPEN_TS);
   const storage = new Map<string, any>();
   const mockState: any = {
     get: (k: string) => storage.get(k),
@@ -430,7 +454,8 @@ void test("AlertManager - 开箱异动监控、DEX自定义<5%阈值生效及今
   assert.strictEqual(restoredMgr.getTodayAlertHistory().length, 2, "新实例应从 globalState 恢复今日预警记录");
 });
 
-void test("AlertHistoryProvider - 常驻今日预警侧边栏渲染、回调刷新与脱敏守卫", async () => {
+void test("AlertHistoryProvider - 常驻今日预警侧边栏渲染、回调刷新与脱敏守卫", async (t) => {
+  mockClock(t, A_SHARE_OPEN_TS);
   const { AlertHistoryProvider } = await import("../src/ui/alertHistoryProvider.ts");
 
   let masked = false;
@@ -482,7 +507,8 @@ void test("AlertHistoryProvider - 常驻今日预警侧边栏渲染、回调刷�
   provider.dispose();
 });
 
-void test("AlertManager - 规范化静音键可静音历史无前缀规则", () => {
+void test("AlertManager - 规范化静音键可静音历史无前缀规则", (t) => {
+  mockClock(t, A_SHARE_OPEN_TS);
   const manager = new AlertManager();
   const config: any = {
     alerts: {
@@ -500,4 +526,240 @@ void test("AlertManager - 规范化静音键可静音历史无前缀规则", () 
   manager.mute("sh600519", 15);
   const triggered = manager.checkQuotes(quotes, config);
   assert.strictEqual(triggered.length, 0, "按规范化代码静音后，历史无前缀规则同样不得触发");
+});
+
+// 2026-12-16（周三）17:20 北京时间：A 股已收盘（15:05 后），美股也未开市（04:20 ET，盘前未开始）。
+const STOCK_CLOSED_TS = Date.UTC(2026, 11, 16, 9, 20, 0);
+// 2026-12-17（周四）10:00 北京时间：A 股盘中，美股仍为 21:00 ET（isUSMarketOpen=false）。
+const NEXT_A_SHARE_OPEN_TS = Date.UTC(2026, 11, 17, 2, 0, 0);
+
+void test("AlertManager - 休市/收盘后陈旧收盘价不触发股票预警且不消耗冷却，7×24 加密资产不受影响", (t) => {
+  const clock = mockClock(t, STOCK_CLOSED_TS);
+  const manager = new AlertManager();
+  const config: any = {
+    alerts: {
+      sh600519: { symbol: "sh600519", name: "贵州茅台", above: 1800, enabled: true },
+      usAAPL: { symbol: "usAAPL", name: "苹果", above: 200, enabled: true },
+      btcusdt: { symbol: "BTCUSDT", name: "比特币", above: 90000, enabled: true },
+    },
+    alertNotificationMode: "statusBarOnly",
+    alertCooldownMinutes: 15,
+    autoVolatilityAlert: false,
+  };
+  const quotes: any[] = [
+    { id: "sh600519", symbol: "sh600519", name: "贵州茅台", type: "A_SHARE", price: 1900, changePercent: 2.0 },
+    { id: "usAAPL", symbol: "usAAPL", name: "苹果", type: "US_STOCK", price: 220, changePercent: 1.0 },
+    { id: "BTCUSDT", symbol: "BTCUSDT", name: "比特币", type: "CRYPTO", price: 100000, changePercent: 3.0 },
+  ];
+
+  // 收盘后首次评估（等价于关闭 stopOnMarketClosed 的轮询或手动强制刷新）：只允许 7×24 标的触发
+  const closedEvents = manager.checkQuotes(quotes, config);
+  assert.strictEqual(closedEvents.length, 1, "休市期间仅 7×24 加密资产可触发预警");
+  assert.strictEqual(closedEvents[0]!.symbolKey, "btcusdt");
+  assert.strictEqual(manager.isMuted("sh600519", "above"), false, "休市评估不得写入 A 股冷却");
+  assert.strictEqual(manager.isMuted("usAAPL", "above"), false, "休市评估不得写入美股冷却");
+
+  // 超过冷却周期后再次刷新：陈旧收盘价仍不得按冷却周期重复触发
+  clock.tick(20 * 60 * 1000);
+  const repeatEvents = manager.checkQuotes(quotes, config);
+  assert.strictEqual(repeatEvents.length, 1, "休市期间反复刷新仍只允许 7×24 标的触发");
+  assert.strictEqual(repeatEvents[0]!.symbolKey, "btcusdt");
+  assert.strictEqual(manager.isMuted("sh600519", "above"), false);
+  assert.strictEqual(manager.isMuted("usAAPL", "above"), false);
+
+  // 次日 A 股开盘：同一报价立即触发（证明休市期间没有消耗冷却）
+  clock.setTime(NEXT_A_SHARE_OPEN_TS);
+  const openEvents = manager.checkQuotes(quotes, config);
+  assert.ok(openEvents.some((e) => e.symbolKey === "sh600519" && e.type === "above"), "A 股开盘后应正常触发");
+  assert.ok(!openEvents.some((e) => e.symbolKey === "usAAPL"), "同一时刻美股仍休市，不得触发美股预警");
+});
+
+void test("AlertManager - 午间休市不触发炸板也不改写封板跟踪状态，午后开盘仍可正常判定", (t) => {
+  // 2026-12-16 10:00 / 12:00 / 13:05 北京时间（A 股上午盘 / 午间休市 / 下午盘）
+  const clock = mockClock(t, A_SHARE_OPEN_TS);
+  const manager = new AlertManager();
+  const config: any = {
+    alerts: {
+      sh600519: { symbol: "sh600519", name: "贵州茅台", enabled: true },
+    },
+    alertNotificationMode: "statusBarOnly",
+    alertCooldownMinutes: 15,
+    autoVolatilityAlert: false,
+  };
+  const baseQuote: any = {
+    id: "sh600519",
+    symbol: "sh600519",
+    name: "贵州茅台",
+    type: "A_SHARE",
+    limitUp: 10,
+    changePercent: 1.0,
+  };
+
+  // 上午封板：记录封板状态并触发封板提醒
+  const limitUpEvents = manager.checkQuotes([{ ...baseQuote, price: 10 }], config);
+  assert.strictEqual(limitUpEvents.length, 1);
+  assert.strictEqual(limitUpEvents[0]!.type, "limitUp");
+
+  // 午间休市（11:30–13:00）收到陈旧/异常回落报价：不得触发炸板，也不得删除封板状态
+  clock.setTime(Date.UTC(2026, 11, 16, 4, 0, 0));
+  const lunchEvents = manager.checkQuotes([{ ...baseQuote, price: 9.5 }], config);
+  assert.strictEqual(lunchEvents.length, 0, "午间休市不得触发炸板预警");
+
+  // 午后开盘仍低于涨停价：封板状态未被休市评估破坏，应正常触发炸板
+  clock.setTime(Date.UTC(2026, 11, 16, 5, 5, 0));
+  const brokenEvents = manager.checkQuotes([{ ...baseQuote, price: 9.5 }], config);
+  assert.strictEqual(brokenEvents.length, 1);
+  assert.strictEqual(brokenEvents[0]!.type, "limitUpBroken");
+});
+
+void test("P3 回归 - alertCooldownMinutes=0 表示关闭自动冷却，手动静音按钮回退默认时长", async (t) => {
+  mockClock(t, A_SHARE_OPEN_TS);
+  // 1. 解析出口：0 保留为 0，非法/缺失回落默认值（禁止用 `|| 15` 吞掉 0）
+  assert.strictEqual(resolveAlertCooldownMinutes({ alertCooldownMinutes: 0 }), 0);
+  assert.strictEqual(resolveAlertCooldownMinutes({ alertCooldownMinutes: 30 }), 30);
+  assert.strictEqual(resolveAlertCooldownMinutes({}), DEFAULT_ALERT_COOLDOWN_MINUTES);
+  assert.strictEqual(resolveAlertCooldownMinutes({ alertCooldownMinutes: -1 }), DEFAULT_ALERT_COOLDOWN_MINUTES);
+  assert.strictEqual(resolveAlertCooldownMinutes({ alertCooldownMinutes: Number.NaN }), DEFAULT_ALERT_COOLDOWN_MINUTES);
+  assert.strictEqual(resolveAlertCooldownMinutes({ alertCooldownMinutes: Number.POSITIVE_INFINITY }), DEFAULT_ALERT_COOLDOWN_MINUTES);
+
+  const manager = new AlertManager();
+  const config: any = {
+    alerts: { sh600519: { symbol: "sh600519", name: "贵州茅台", above: 1800, enabled: true } },
+    alertNotificationMode: "statusBarOnly",
+    alertCooldownMinutes: 0,
+    autoVolatilityAlert: false,
+  };
+  const quote: any = { id: "sh600519", symbol: "sh600519", name: "贵州茅台", type: "A_SHARE", price: 1850, changePercent: 2.0 };
+
+  // 2. 关闭冷却：连续评估均须触发，且不残留有效冷却
+  assert.strictEqual(manager.checkQuotes([quote], config).length, 1, "冷却为 0 时首次评估必须触发");
+  assert.strictEqual(manager.isMuted("sh600519", "above"), false, "冷却为 0 时不得进入静音态");
+  assert.strictEqual(manager.checkQuotes([quote], config).length, 1, "冷却为 0 时连续评估必须每次都触发");
+
+  // 3. 通知按钮文案：冷却为 0 时手动静音回退默认 15 分钟，不能出现「静音 0 分钟」
+  const originalInfo = vscode.window.showInformationMessage;
+  let capturedActions: string[] = [];
+  (vscode.window as any).showInformationMessage = async (_msg: string, ...actions: string[]) => {
+    capturedActions = actions;
+    return undefined;
+  };
+  try {
+    const notifyManager = new AlertManager();
+    notifyManager.checkQuotes([quote], { ...config, alertNotificationMode: "notification" });
+    assert.ok(
+      capturedActions.includes(`静音 ${DEFAULT_ALERT_COOLDOWN_MINUTES} 分钟`),
+      `冷却为 0 时手动静音按钮应回退默认时长，实际：${capturedActions.join(" | ")}`
+    );
+    assert.ok(!capturedActions.some((a) => /静音 0 分钟/.test(a)), "不得出现无效的「静音 0 分钟」按钮");
+  } finally {
+    (vscode.window as any).showInformationMessage = originalInfo;
+  }
+});
+
+void test("RefreshScheduler 集成 - 收盘后强制刷新（即使 stopOnMarketClosed=false）不触发股票预警，7×24 标的仍触发", async (t) => {
+  const clock = mockClock(t, STOCK_CLOSED_TS);
+  const { RefreshScheduler } = await import("../src/scheduler.ts");
+  const cfg = vscode.workspace.getConfiguration("marketlens");
+  const origWatchlist = cfg.get("watchlist");
+  const origAlerts = cfg.get("alerts");
+  const origMode = cfg.get("alertNotificationMode");
+  const origAuto = cfg.get("autoVolatilityAlert");
+  const origAShare = cfg.get("aShare");
+  const origBinance = cfg.get("binance");
+  const origMask = cfg.get("maskMode");
+
+  const flashed: string[] = [];
+  const statusBar: any = {
+    isBossKeyActive: () => false,
+    isMaskModeActive: () => false,
+    setQuotes: () => {},
+    setHoldings: () => {},
+    setNetworkBackoff: () => {},
+    setTencentStatus: () => {},
+    setCryptoStatus: () => {},
+    setPortfolioSummary: () => {},
+    setCarouselConfig: () => {},
+    flashAlert: (text: string) => {
+      flashed.push(String(text || ""));
+    },
+    show: () => {},
+    hide: () => {},
+  };
+  const treeProvider: any = {
+    isEmpty: () => false,
+    applyQuotes: () => {},
+    buildTree: () => {},
+    setAlerts: () => {},
+    setPortfolioSummary: () => {},
+  };
+  const scheduler = new RefreshScheduler({
+    marketManager: {
+      clearInvalidCache: () => {},
+      pruneInvalidCaches: () => {},
+      pollAll: async () => ({
+        quotes: [
+          { id: "sh600519", symbol: "sh600519", name: "贵州茅台", type: "A_SHARE", price: 1900, changePercent: 2.0 },
+          { id: "BTCUSDT", symbol: "BTCUSDT", name: "比特币", type: "CRYPTO", price: 100000, changePercent: 3.0 },
+        ],
+        failedTencentSections: [],
+        failedCryptoSections: [],
+      }),
+    } as never,
+    treeProvider: treeProvider as never,
+    statusBar: statusBar as never,
+    treeView: { visible: true } as never,
+  });
+
+  try {
+    await cfg.update(
+      "watchlist",
+      {
+        "A股": [{ symbol: "sh600519", name: "贵州茅台", type: "A_SHARE" }],
+        "Binance": [{ symbol: "BTCUSDT", name: "比特币", type: "CRYPTO" }],
+      },
+      vscode.ConfigurationTarget.Global
+    );
+    // 显式关闭「休市停止轮询」：手动强制刷新同样会越过该开关，这正是陈旧收盘价反复触发预警的路径
+    await cfg.update("aShare", { enabled: true, networkMode: "direct", stopOnMarketClosed: false }, vscode.ConfigurationTarget.Global);
+    await cfg.update("binance", { enabled: true, networkMode: "direct" }, vscode.ConfigurationTarget.Global);
+    await cfg.update(
+      "alerts",
+      {
+        sh600519: { symbol: "sh600519", name: "贵州茅台", above: 1800, enabled: true },
+        btcusdt: { symbol: "BTCUSDT", name: "比特币", above: 90000, enabled: true },
+      },
+      vscode.ConfigurationTarget.Global
+    );
+    await cfg.update("alertNotificationMode", "statusBarOnly", vscode.ConfigurationTarget.Global);
+    await cfg.update("autoVolatilityAlert", false, vscode.ConfigurationTarget.Global);
+    await cfg.update("maskMode", false, vscode.ConfigurationTarget.Global);
+
+    // 1. 收盘后强制刷新：仅 7×24 标的触发，A 股陈旧收盘价被市场门控拦截
+    await scheduler.refresh(true);
+    assert.strictEqual(flashed.length, 1, `收盘后只允许 7×24 标的触发，实际：${flashed.join(" | ")}`);
+    assert.ok(flashed[0]!.includes("比特币"), "7×24 标的应正常触发预警");
+    assert.ok(
+      !flashed.some((text) => text.includes("贵州茅台") || text.includes("sh600519")),
+      "收盘后陈旧 A 股报价不得触发预警"
+    );
+
+    // 2. 超过冷却周期后再次强制刷新：仍不得按冷却周期重复触发 A 股预警
+    clock.tick(20 * 60 * 1000);
+    flashed.length = 0;
+    await scheduler.refresh(true);
+    assert.strictEqual(flashed.length, 1, `冷却周期后仍只允许 7×24 标的触发，实际：${flashed.join(" | ")}`);
+    assert.ok(
+      !flashed.some((text) => text.includes("贵州茅台") || text.includes("sh600519")),
+      "收盘后反复刷新不得按冷却周期重复触发股票预警"
+    );
+  } finally {
+    scheduler.dispose();
+    await cfg.update("watchlist", origWatchlist, vscode.ConfigurationTarget.Global);
+    await cfg.update("alerts", origAlerts, vscode.ConfigurationTarget.Global);
+    await cfg.update("alertNotificationMode", origMode, vscode.ConfigurationTarget.Global);
+    await cfg.update("autoVolatilityAlert", origAuto, vscode.ConfigurationTarget.Global);
+    await cfg.update("aShare", origAShare, vscode.ConfigurationTarget.Global);
+    await cfg.update("binance", origBinance, vscode.ConfigurationTarget.Global);
+    await cfg.update("maskMode", origMask, vscode.ConfigurationTarget.Global);
+  }
 });

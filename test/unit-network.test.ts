@@ -410,21 +410,27 @@ void test("decompressBufferIfNeeded - 空 encoding / 空 buffer / 未知格式 �
   );
 });
 
-void test("decompressBufferIfNeeded - 解压失败时必须降级为原始 buffer 且不崩溃", () => {
+void test("decompressBufferIfNeeded - 损坏报文必须抛错走重试路径，不得降级返回压缩字节（L-13）", () => {
   // 伪造一个看起来像 gzip 但实际损坏的 buffer，触发 zlib.gunzipSync 抛错
   const brokenGzip = Buffer.from([0x1f, 0x8b, 0x08, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]);
-  const result = decompressBufferIfNeeded(brokenGzip, "gzip");
-  assert.strictEqual(result, brokenGzip, "损坏的 gzip buffer 必须降级为原始 buffer 不抛异常");
+  assert.throws(
+    () => decompressBufferIfNeeded(brokenGzip, "gzip"),
+    "损坏的 gzip buffer 必须抛错，让调用方进入失败/重试路径而不是拿到乱码"
+  );
 
-  // 同样测试 deflate 损坏降级
+  // 同样测试 deflate 损坏抛错
   const brokenDeflate = Buffer.from([0x78, 0x9c, 0xff, 0xff, 0xff, 0xff]);
-  const result2 = decompressBufferIfNeeded(brokenDeflate, "deflate");
-  assert.strictEqual(result2, brokenDeflate, "损坏的 deflate buffer 必须降级为原始 buffer");
+  assert.throws(
+    () => decompressBufferIfNeeded(brokenDeflate, "deflate"),
+    "损坏的 deflate buffer 必须抛错"
+  );
 
-  // brotli 损坏降级
+  // brotli 损坏抛错
   const brokenBr = Buffer.from([0xff, 0xff, 0xff, 0xff, 0xff]);
-  const result3 = decompressBufferIfNeeded(brokenBr, "br");
-  assert.strictEqual(result3, brokenBr, "损坏的 brotli buffer 必须降级为原始 buffer");
+  assert.throws(
+    () => decompressBufferIfNeeded(brokenBr, "br"),
+    "损坏的 brotli buffer 必须抛错"
+  );
 });
 
 // ── parseProxy: auth 对象设置 + 异常 fallback ────────────────────────────────────
@@ -461,17 +467,40 @@ void test("parseProxy - URL 不含认证信息时 auth 必须为 undefined", () 
 });
 
 void test("parseProxy - 异常输入必须安全 fallback 到默认本地代理", () => {
-  // new URL() 会对非法 URL 抛 TypeError（如含控制字符、null 字节等）
-  const edgeCases = [
-    "",
-    "not a url at all",
-    "http://",
-  ];
-  for (const bad of edgeCases) {
-    const res = parseProxy(bad);
-    assert.strictEqual(res.host, "127.0.0.1", `parseProxy(${JSON.stringify(bad)}) 必须 fallback 到 127.0.0.1`);
-    assert.strictEqual(res.port, 10808, `parseProxy(${JSON.stringify(bad)}) 必须 fallback 到默认端口`);
-    assert.strictEqual(res.protocol, "http");
-    assert.strictEqual(res.auth, undefined);
+  // 该用例验证「无可用代理配置时回退默认本地代理」，必须隔离宿主环境变量与探测缓存：
+  // validateAndNormalizeProxyUrl("") 会读取 HTTP(S)_PROXY/ALL_PROXY 与 cachedWorkingPort，
+  // 开发者本机或 CI 若注入了代理环境变量，结果会随环境漂移（如 127.0.0.1:6783）。
+  const proxyEnvKeys = ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"] as const;
+  const savedEnv = new Map<string, string | undefined>();
+  for (const key of proxyEnvKeys) {
+    savedEnv.set(key, process.env[key]);
+    delete process.env[key];
+  }
+  resetProxyCache();
+
+  try {
+    // new URL() 会对非法 URL 抛 TypeError（如含控制字符、null 字节等）
+    const edgeCases = [
+      "",
+      "not a url at all",
+      "http://",
+    ];
+    for (const bad of edgeCases) {
+      const res = parseProxy(bad);
+      assert.strictEqual(res.host, "127.0.0.1", `parseProxy(${JSON.stringify(bad)}) 必须 fallback 到 127.0.0.1`);
+      assert.strictEqual(res.port, 10808, `parseProxy(${JSON.stringify(bad)}) 必须 fallback 到默认端口`);
+      assert.strictEqual(res.protocol, "http");
+      assert.strictEqual(res.auth, undefined);
+    }
+  } finally {
+    for (const key of proxyEnvKeys) {
+      const value = savedEnv.get(key);
+      if (value === undefined) {
+        delete process.env[key];
+      } else {
+        process.env[key] = value;
+      }
+    }
+    resetProxyCache();
   }
 });

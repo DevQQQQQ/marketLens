@@ -3,7 +3,7 @@
 // 适用于行情轮询中确认失效（下架/400/无流动性池）的标的，避免每轮请求风暴；
 // TTL 过期自动恢复探测，防止永久黑名单。
 
-import { logger } from "./logger.ts";
+import { logger, describeForLog } from "./logger.ts";
 
 export interface InvalidSymbolCacheOptions {
   /** TTL 毫秒数，默认 10 分钟 */
@@ -82,7 +82,7 @@ export class InvalidSymbolCache {
     // 清零失败计数：TTL 过期恢复后从 0 开始累计，避免残留计数使单次失败立即再抑制
     this.failureCounts.delete(key);
     logger.warn(
-      `${this.serviceTag}标的 ${describeBrief(raw)} 在行情源不可用或已下架，已加入临时抑制黑名单(${Math.round(this.ttlMs / 60000)}分钟)`
+      `${this.serviceTag}标的 ${describeForLog(raw)} 在行情源不可用或已下架，已加入临时抑制黑名单(${Math.round(this.ttlMs / 60000)}分钟)`
     );
   }
 
@@ -111,9 +111,4 @@ export class InvalidSymbolCache {
       if (!activeSet.has(key)) this.failureCounts.delete(key);
     }
   }
-}
-
-function describeBrief(raw: string): string {
-  if (raw.length > 16) return `${raw.slice(0, 6)}…${raw.slice(-4)}`;
-  return raw;
 }

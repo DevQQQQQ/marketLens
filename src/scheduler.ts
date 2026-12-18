@@ -607,8 +607,13 @@ export class RefreshScheduler implements vscode.Disposable {
         // 必须按数据源判定，不能只看 type==="CRYPTO"：SafeTrade 也产出 type "CRYPTO"，
         // 当 Binance 挂掉而 SafeTrade 正常时，只看 type 会把 Binance 的失败计数清零，
         // 导致代理故障永远不会被识别为挂起（两个板块共用同一代理，却各自判定健康度）。
+        //
+        // 失败信号必须取 pollAll 返回的通道级失败（failedCryptoSections），不能只看「有没有 Binance 报价」：
+        // 自选全部是下架/失效被临时抑制的标的时，服务返回空行情但 hadNetworkError=false，
+        // 旧逻辑会连续两轮把「无有效标的」误判为代理不可达并挂起板块。
         const hasCrypto = quotes.some((q) => q.dataSource === "Binance");
-        if (hasCrypto) {
+        const binanceNetworkFailed = !hasCrypto && failedCryptoSections.includes("Binance");
+        if (!binanceNetworkFailed) {
           this.consecutiveProxyFailures.binance = 0;
           if (this.proxySuspendedSections.delete("binance")) {
             this.proxySuspendedAt.delete("binance");
@@ -627,7 +632,8 @@ export class RefreshScheduler implements vscode.Disposable {
 
       if (targets.bscTokens.length > 0) {
         const hasAlpha = quotes.some((q) => q.type === "ALPHA_TOKEN" || q.type === "BSC_TOKEN");
-        if (hasAlpha) {
+        const alphaNetworkFailed = !hasAlpha && failedCryptoSections.includes("Alpha");
+        if (!alphaNetworkFailed) {
           this.consecutiveProxyFailures.alpha = 0;
           if (this.proxySuspendedSections.delete("alpha")) {
             this.proxySuspendedAt.delete("alpha");
@@ -801,7 +807,7 @@ export class RefreshScheduler implements vscode.Disposable {
       }
 
       const targets = this.extractTargets(config, group.groupName, true);
-      const { quotes } = await this.marketManager.pollAll(
+      const { quotes, failedCryptoSections } = await this.marketManager.pollAll(
         targets,
         { mode: config.aShare.networkMode, proxyUrl: config.aShare.proxyUrl },
         { mode: config.hkStock.networkMode, proxyUrl: config.hkStock.proxyUrl },
@@ -826,8 +832,12 @@ export class RefreshScheduler implements vscode.Disposable {
             ? q.type === "CRYPTO"
             : (q.type === "ALPHA_TOKEN" || q.type === "BSC_TOKEN")
         );
+        // 与全量刷新同口径：只有通道级网络失败才视为代理不可达；
+        // 空行情也可能只是自选全部处于失效抑制期（hadNetworkError=false），不得据此挂起板块。
+        const failedSectionName = groupSection === "binance" ? "Binance" : "Alpha";
+        const sectionNetworkFailed = failedCryptoSections.includes(failedSectionName);
 
-        if (expectedCount > 0 && matchedQuotes.length === 0) {
+        if (expectedCount > 0 && matchedQuotes.length === 0 && sectionNetworkFailed) {
           const secMode = groupSection === "binance" ? config.binance.networkMode : config.alpha.networkMode;
           if (secMode !== "direct") {
             this.setProxySuspended(groupSection, true);
@@ -842,7 +852,8 @@ export class RefreshScheduler implements vscode.Disposable {
               );
             }
           }
-        } else if (wasSuspended && matchedQuotes.length > 0) {
+        } else if (wasSuspended && (matchedQuotes.length > 0 || !sectionNetworkFailed)) {
+          // 成功拿到行情，或网络本身可达（空行情源于失效标的被抑制）都应解除挂起
           restoredFromSuspension = true;
         }
       }

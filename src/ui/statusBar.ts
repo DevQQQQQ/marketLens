@@ -8,7 +8,8 @@ import type { HoldingItemQuote } from "../utils/holdingQuotes.ts";
 import { normalizeSymbolKey } from "../utils/symbolIdentity.ts";
 import { escapeMarkdownInline, toMarkdownCodeSpan, currencyPrefix, currencySuffix } from "../utils/format.ts";
 import { isDisplayMasked } from "../utils/maskState.ts";
-import { isAShareMarketOpen, isHKMarketOpen, isUSMarketOpen, getHolidayCalendarStatus, getUSSession, getUSSessionLabel } from "../utils/marketHours.ts";
+import { getHolidayCalendarStatus, getUSSession, getUSSessionLabel } from "../utils/marketHours.ts";
+import { isAssetTypeMarketOpen } from "../utils/marketClosed.ts";
 import { closePortfolioHud } from "./portfolioHud.ts";
 import { MarketPanoramaWebviewPanel } from "./panoramaWebview.ts";
 import {
@@ -21,6 +22,14 @@ import {
   type HoldingCurrencyBucket,
   type PortfolioSummary,
 } from "../utils/portfolio.ts";
+
+/**
+ * 盈亏展示符号（L-15）：|v| < 0.005 时 toFixed(2) 会舍入为 0.00，
+ * 负值也归一为 "+" 号，避免 "-0.00" 的负零显示伪影。
+ */
+function roundedSign(v: number): "+" | "-" {
+  return v < 0 && Math.abs(v) >= 0.005 ? "-" : "+";
+}
 
 // ────────────────────────────────────────────────────────────────
 //  常量与工具函数
@@ -96,13 +105,8 @@ function truncateStatusName(name: string, maxUnits: number = 14): string {
 const STALE_THRESHOLD_MS = 180_000;
 
 function isQuoteMarketOpen(q: MarketItem, now: Date): boolean {
-  if (q.type === "CRYPTO" || q.type === "BSC_TOKEN" || q.type === "ALPHA_TOKEN") {
-    return true;
-  }
-  if (q.type === "A_SHARE") return isAShareMarketOpen(now);
-  if (q.type === "HK_STOCK") return isHKMarketOpen(now);
-  if (q.type === "US_STOCK") return isUSMarketOpen(now);
-  return false;
+  // 休市口径统一委托 marketClosed.ts 的穷尽映射，禁止在 UI 层另写 type switch 造成与预警/树视图漂移
+  return isAssetTypeMarketOpen(q.type, now);
 }
 
 // ────────────────────────────────────────────────────────────────
@@ -793,7 +797,7 @@ export class StatusBar implements vscode.Disposable {
         const bSym = sum.base === "CNY" ? "¥" : "$";
         const mFmt = formatPortfolioAmount(sum.total.marketVal);
         const todayRate = deriveTodayProfitRate(sum.total);
-        const rSign = sum.total.todayProfit >= 0 ? "+" : "-";
+        const rSign = roundedSign(sum.total.todayProfit);
         // 第 0 帧升级为总账后仍保留今日盈亏金额；紧凑模式下让位给宽度
         const todayAmount = this.compactMode
           ? ""
@@ -815,8 +819,8 @@ export class StatusBar implements vscode.Disposable {
       const [primaryCur, primaryData] = entries[0]!;
       const pSym = currencyPrefix(primaryCur);
       const pSuf = currencySuffix(primaryCur);
-      const tSign = primaryData.todayProfit >= 0 ? "+" : "-";
-      const fSign = primaryData.totalProfit >= 0 ? "+" : "-";
+      const tSign = roundedSign(primaryData.todayProfit);
+      const fSign = roundedSign(primaryData.totalProfit);
       const tFmt = formatPortfolioAmount(primaryData.todayProfit);
       const fFmt = formatPortfolioAmount(primaryData.totalProfit);
 
@@ -825,7 +829,7 @@ export class StatusBar implements vscode.Disposable {
         const extras = entries.slice(1).map(([c, d]) => {
           const s = currencyPrefix(c);
           const suf = currencySuffix(c);
-          const sign = d.totalProfit >= 0 ? "+" : "-";
+          const sign = roundedSign(d.totalProfit);
           return `${sign}${s}${formatPortfolioAmount(d.totalProfit)}${suf}`;
         });
         text += ` (${extras.join(", ")})`;
@@ -844,7 +848,7 @@ export class StatusBar implements vscode.Disposable {
       const curSym = currencyPrefix(h.currency);
       const curSuf = currencySuffix(h.currency);
       const profit = (h.price - h.cost) * h.shares;
-      const pSign = profit >= 0 ? "+" : "-";
+      const pSign = roundedSign(profit);
       const pFmt = formatPortfolioAmount(profit);
       const rateText = this.formatHoldingRate(h.cost, h.price, h.shares);
 
@@ -869,14 +873,14 @@ export class StatusBar implements vscode.Disposable {
       const [cur, d] = entries[0]!;
       const s = currencyPrefix(cur);
       const suf = currencySuffix(cur);
-      const tSign = d.todayProfit >= 0 ? "+" : "-";
-      const fSign = d.totalProfit >= 0 ? "+" : "-";
+      const tSign = roundedSign(d.todayProfit);
+      const fSign = roundedSign(d.totalProfit);
       const tFmt = formatPortfolioAmount(d.todayProfit);
       const fFmt = formatPortfolioAmount(d.totalProfit);
       const mFmt = formatPortfolioAmount(d.marketVal);
       const cFmt = formatPortfolioAmount(d.costVal);
       const totalRate = deriveTotalProfitRate(d);
-      const rSign = totalRate >= 0 ? "+" : "-";
+      const rSign = roundedSign(totalRate);
 
       md.appendMarkdown(`| 统计指标 | 数值表现 |\n| :--- | :--- |\n`);
       md.appendMarkdown(`| **今日总盈亏** | **${tSign}${s}${tFmt}${suf}** |\n`);
@@ -888,8 +892,8 @@ export class StatusBar implements vscode.Disposable {
       for (const [cur, d] of entries) {
         const s = currencyPrefix(cur);
         const suf = currencySuffix(cur);
-        const tSign = d.todayProfit >= 0 ? "+" : "-";
-        const fSign = d.totalProfit >= 0 ? "+" : "-";
+        const tSign = roundedSign(d.todayProfit);
+        const fSign = roundedSign(d.totalProfit);
         const tFmt = formatPortfolioAmount(d.todayProfit);
         const fFmt = formatPortfolioAmount(d.totalProfit);
         const mFmt = formatPortfolioAmount(d.marketVal);
@@ -910,10 +914,10 @@ export class StatusBar implements vscode.Disposable {
       const sum = this.portfolioSummary;
       const s = sum.base === "CNY" ? "¥" : "$";
       const baseLabel = sum.base === "CNY" ? "人民币 (¥)" : "美元 ($)";
-      const tSign = sum.total.todayProfit >= 0 ? "+" : "-";
-      const fSign = sum.total.totalProfit >= 0 ? "+" : "-";
+      const tSign = roundedSign(sum.total.todayProfit);
+      const fSign = roundedSign(sum.total.totalProfit);
       const totalRate = deriveTotalProfitRate(sum.total);
-      const rSign = totalRate >= 0 ? "+" : "-";
+      const rSign = roundedSign(totalRate);
       md.appendMarkdown(`**🌐 统一折算总账（基准 ${baseLabel}）**\n\n`);
       md.appendMarkdown(`| 总市值 | 今日盈亏 | 累计浮盈 |\n| :--- | :--- | :--- |\n`);
       md.appendMarkdown(`| ${s}${formatPortfolioAmount(sum.total.marketVal)} | ${tSign}${s}${formatPortfolioAmount(sum.total.todayProfit)} | ${fSign}${s}${formatPortfolioAmount(sum.total.totalProfit)} (${rSign}${Math.abs(totalRate).toFixed(2)}%) |\n\n`);
@@ -927,7 +931,7 @@ export class StatusBar implements vscode.Disposable {
       const s = currencyPrefix(h.currency);
       const suf = currencySuffix(h.currency);
       const profit = (h.price - h.cost) * h.shares;
-      const pSign = profit >= 0 ? "+" : "-";
+      const pSign = roundedSign(profit);
       const pFmt = formatPortfolioAmount(profit);
       const rateText = this.formatHoldingRate(h.cost, h.price, h.shares);
       const currentIndicator = this.holdingIndex === i + 1 ? " 👈" : "";
@@ -953,7 +957,7 @@ export class StatusBar implements vscode.Disposable {
       todayProfit: 0,
       totalProfit: (price - cost) * shares,
     });
-    return `${rate >= 0 ? "+" : "-"}${Math.abs(rate).toFixed(2)}%`;
+    return `${roundedSign(rate)}${Math.abs(rate).toFixed(2)}%`;
   }
 
   private applyHoldingColor(isProfit: boolean, isZero: boolean): void {

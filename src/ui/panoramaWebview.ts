@@ -92,7 +92,7 @@ export class MarketPanoramaWebviewPanel {
     const panel = MarketPanoramaWebviewPanel.currentPanel;
     if (!panel || panel._isDisposed) return;
     panel._colorScheme = colorScheme === "greenUpRedDown" ? "greenUpRedDown" : "redUpGreenDown";
-    void panel._panel.webview.postMessage({ type: "colorScheme", colorScheme: panel._colorScheme });
+    void panel._panel.webview.postMessage({ type: "colorScheme", colorScheme: panel._colorScheme }).then(undefined, () => {});
     if (panel._activeTab === "ashare") {
       void panel.refreshCurrentTab(true);
     }
@@ -178,7 +178,7 @@ export class MarketPanoramaWebviewPanel {
     if (!skipCache) {
       MarketPanoramaWebviewPanel._tabCache.set(tab, { data, fetchedAt: Date.now() });
     }
-    void this._panel.webview.postMessage({ type: tab, data });
+    void this._panel.webview.postMessage({ type: tab, data }).then(undefined, () => {});
   }
 
   public async refreshCurrentTab(force: boolean = false): Promise<void> {
@@ -191,7 +191,7 @@ export class MarketPanoramaWebviewPanel {
       // 只有真正「新鲜」才 postMessage；过期/强制刷新时不要先把旧数据推给 webview，
       // 否则用户会先看到一闪而过的旧图，再被新数据覆盖（旧版先 post 再判 TTL 的缺陷）。
       if (!force && Date.now() - cached.fetchedAt < MarketPanoramaWebviewPanel.TAB_CACHE_TTL_MS) {
-        void this._panel.webview.postMessage({ type: tab, data: cached.data });
+        void this._panel.webview.postMessage({ type: tab, data: cached.data }).then(undefined, () => {});
         return;
       }
     }

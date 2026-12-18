@@ -22,6 +22,7 @@ import {
   sanitizeWatchlist,
   migrateLegacyBinanceGroup,
   migrateLegacyColorScheme,
+  GROUP_SORT_MODES,
 } from "./utils/config.ts";
 import { RefreshScheduler } from "./scheduler.ts";
 import { fetchLiveFxRates } from "./services/fxRateService.ts";
@@ -119,11 +120,18 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   });
 
   // 恢复持久化的各分组排序模式并监听变更
+  // L-11：globalState 残留值必须过 GROUP_SORT_MODES 白名单（与备份导入侧 backupHelper 同口径）
   const savedSortModes = context.globalState.get<Record<string, import("./types").GroupSortMode>>(
     "marketlens.groupSortModes",
     {}
-  );
-  treeProvider.setAllGroupSortModes(savedSortModes);
+  ) ?? {};
+  const validatedSortModes: Record<string, import("./types").GroupSortMode> = {};
+  for (const [group, mode] of Object.entries(savedSortModes)) {
+    if ((GROUP_SORT_MODES as readonly string[]).includes(mode)) {
+      validatedSortModes[group] = mode;
+    }
+  }
+  treeProvider.setAllGroupSortModes(validatedSortModes);
   treeProvider.onGroupSortModeChangeCallback = async () => {
     await context.globalState.update(
       "marketlens.groupSortModes",
@@ -324,7 +332,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       config.alertNotificationMode =
         value === "statusBarOnly" || value === "both" ? value : "notification";
     } else if (key === "alertCooldownMinutes") {
-      config.alertCooldownMinutes = Number(value) || 15;
+      // 显式 0 表示「关闭冷却」：禁止用 `|| 15` 把 0 吞掉，非法输入才回落默认值（P3-2）
+      const minutes = Number(value);
+      config.alertCooldownMinutes = Number.isFinite(minutes) && minutes >= 0 ? minutes : 15;
     } else if (key.startsWith("ipoReminder.")) {
       const sub = key.replace("ipoReminder.", "");
       if (!config.ipoReminder) {

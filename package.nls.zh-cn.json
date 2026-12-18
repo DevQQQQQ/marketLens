@@ -71,7 +71,7 @@
   "configuration.watchlist.description": "自选列表配置，按分组组织",
   "configuration.alerts.description": "【到价预警】各标的价格突破、跌破与涨跌幅预警配置字典",
   "configuration.alertNotificationMode.description": "【到价预警】触碰阈值时的提醒展示形式",
-  "configuration.alertCooldownMinutes.description": "【到价预警】同一标的连续报警的冷却静音时间（分钟）",
+  "configuration.alertCooldownMinutes.description": "【到价预警】同一标的连续报警的冷却静音时间（分钟，设为 0 关闭冷却）",
   "configuration.autoVolatilityAlert.description": "【到价预警】开箱即盯异动监控：无需逐只配置规则，自动监控自选股盘中急拉/跳水（默认 ±3%，DEX 5m 默认 ±10%）与 A 股涨停封板/炸板",
   "command.showTodayAlerts": "MarketLens: 查看今日预警记录",
   "command.checkTodayIpo": "MarketLens: 查看今日申购与打新日历",
