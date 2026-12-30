@@ -342,24 +342,25 @@ void test("AlertManager 异动提醒 - 封板、炸板与滑动窗口短时急�
 });
 
 void test("P1/P2 回归 - sanitizeAlerts 与 applyAlertRuleDelta 支持 rapidMove 字段并过滤非法值", () => {
+  // 键必须是标的身份本身：sanitizeAlerts 会丢弃键与 symbol 不一致的规则（防身份串话）
   const dirty = {
-    validBoth: { symbol: "sh600519", above: 2000, rapidMove: 5.5, enabled: true },
-    validRapidOnly: { symbol: "sz000001", rapidMove: 4.0, enabled: true },
-    invalidRapidNegative: { symbol: "hk00700", rapidMove: -3.0 },
-    invalidRapidZero: { symbol: "usAAPL", rapidMove: 0 },
-    invalidRapidInfinity: { symbol: "btcusdt", rapidMove: Number.POSITIVE_INFINITY },
+    sh600519: { symbol: "sh600519", above: 2000, rapidMove: 5.5, enabled: true },
+    sz000001: { symbol: "sz000001", rapidMove: 4.0, enabled: true },
+    hk00700: { symbol: "hk00700", rapidMove: -3.0 },
+    usAAPL: { symbol: "usAAPL", rapidMove: 0 },
+    btcusdt: { symbol: "btcusdt", rapidMove: Number.POSITIVE_INFINITY },
   };
   const sanitized = sanitizeAlerts(dirty);
-  assert.ok(sanitized["validBoth"], "包含 above 与 rapidMove 的规则必须保留");
-  assert.strictEqual(sanitized["validBoth"]?.above, 2000);
-  assert.strictEqual(sanitized["validBoth"]?.rapidMove, 5.5);
+  assert.ok(sanitized["sh600519"], "包含 above 与 rapidMove 的规则必须保留");
+  assert.strictEqual(sanitized["sh600519"]?.above, 2000);
+  assert.strictEqual(sanitized["sh600519"]?.rapidMove, 5.5);
 
-  assert.ok(sanitized["validRapidOnly"], "仅设置 rapidMove 异动阈值的规则必须被正确保留");
-  assert.strictEqual(sanitized["validRapidOnly"]?.rapidMove, 4.0);
+  assert.ok(sanitized["sz000001"], "仅设置 rapidMove 异动阈值的规则必须被正确保留");
+  assert.strictEqual(sanitized["sz000001"]?.rapidMove, 4.0);
 
-  assert.strictEqual(sanitized["invalidRapidNegative"], undefined, "负数 rapidMove 必须剔除");
-  assert.strictEqual(sanitized["invalidRapidZero"], undefined, "0 阈值 rapidMove 必须剔除");
-  assert.strictEqual(sanitized["invalidRapidInfinity"], undefined, "Infinity 阈值 rapidMove 必须剔除");
+  assert.strictEqual(sanitized["hk00700"], undefined, "负数 rapidMove 必须剔除");
+  assert.strictEqual(sanitized["usAAPL"], undefined, "0 阈值 rapidMove 必须剔除");
+  assert.strictEqual(sanitized["btcusdt"], undefined, "Infinity 阈值 rapidMove 必须剔除");
 
   // 增量合并契约
   const merged = applyAlertRuleDelta(
@@ -584,7 +585,8 @@ void test("AlertManager - 午间休市不触发炸板也不改写封板跟踪状
     },
     alertNotificationMode: "statusBarOnly",
     alertCooldownMinutes: 15,
-    autoVolatilityAlert: false,
+    // 封板/炸板属自动异动监控：关闭 autoVolatilityAlert 时不评估，本用例须开启
+    autoVolatilityAlert: true,
   };
   const baseQuote: any = {
     id: "sh600519",

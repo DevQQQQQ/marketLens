@@ -1,6 +1,6 @@
 // src/utils/statusBarQuotes.ts
 import type { AssetType, MarketSection, SectionToggle, SectionToggleOptions } from "../types";
-import { normalizeSymbolKey, stripMarketPrefix, normalizeAShareCode } from "./symbolIdentity.ts";
+import { normalizeSymbolKey, normalizeAShareCode } from "./symbolIdentity.ts";
 import { ASSET_TYPE_TO_SECTION_MAP, isFundGroupName, resolveItemAssetType } from "./sectionResolve.ts";
 import { isItemMarketClosed } from "./marketClosed.ts";
 import { resolveItemDisplayName } from "./displayName.ts";
@@ -66,7 +66,7 @@ export function extractStatusBarQuotes<
       if (seenSymbols.has(symKey)) continue;
 
       const assetType = resolveItemAssetType(item, groupName);
-      if (isFundGroup) {
+      if (isFundGroup && assetType === "A_SHARE") {
         const fundConf = resolvedSections.fund;
         if (fundConf.enabled === false || fundConf.statusBar === false) {
           continue;
@@ -85,14 +85,10 @@ export function extractStatusBarQuotes<
       seenSymbols.add(symKey);
 
       const normKey = normalizeSymbolKey(item.symbol);
-      const rawTicker = stripMarketPrefix(item.symbol);
-      // 裸 6 位代码兜底：抓取端按带交易所前缀键写缓存（sh600519），导入的裸代码（600519）需补前缀回查
       const aShareFallbackKey = /^\d{6}$/.test(item.symbol.trim()) ? normalizeAShareCode(item.symbol) : "";
       const cached =
         quoteCache.get(normKey) ||
         quoteCache.get(item.symbol) ||
-        quoteCache.get(item.symbol.toLowerCase()) ||
-        quoteCache.get(rawTicker) ||
         (aShareFallbackKey ? quoteCache.get(aShareFallbackKey) : undefined);
 
       const alias = item.alias;

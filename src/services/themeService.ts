@@ -56,6 +56,13 @@ export interface ThemeComparisonRow {
 
 export interface ThemeComparisonData {
   readonly rows: readonly ThemeComparisonRow[];
+  // 抓取失败的侧（网络错误/响应形状非法/无有效数据）；全部成功时缺省。
+  // 用于区分「上游无数据」与「抓取失败」，避免错误全吞后与无数据不可区分。
+  readonly failedSides?: readonly ("aShare" | "usStock")[];
+  readonly errors?: {
+    readonly aShare?: string;
+    readonly usStock?: string;
+  };
 }
 
 /**
@@ -97,63 +104,119 @@ const BOARD_REQUEST_HEADERS = {
   Referer: "https://quote.eastmoney.com/",
 };
 
+// 严格全串数值解析：容忍 number 与纯数字字符串，拒绝 "12abc"、"-"、NaN、Infinity
+function strictNum(v: unknown): number | undefined {
+  if (typeof v === "number") return Number.isFinite(v) ? v : undefined;
+  if (typeof v !== "string") return undefined;
+  const t = v.trim().replace(/,/g, "");
+  if (!/^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$/.test(t)) return undefined;
+  const n = Number(t);
+  return Number.isFinite(n) ? n : undefined;
+}
+
+interface SideResult<T> {
+  readonly map: Map<string, T>;
+  readonly error?: string;
+}
+
 async function fetchBoards(
   definitions: readonly ThemeDefinition[],
   options: CryptoNetworkOptions
-): Promise<Map<string, ThemeBoardQuote>> {
+): Promise<SideResult<ThemeBoardQuote>> {
   const result = new Map<string, ThemeBoardQuote>();
+  const requested = new Set(definitions.map((d) => d.aShareBoardCode));
   const secids = definitions.map((d) => `90.${d.aShareBoardCode}`).join(",");
   const url = `https://push2.eastmoney.com/api/qt/ulist.np/get?fltt=2&invt=2&secids=${secids}&fields=${BOARD_FIELDS}`;
 
   try {
     const resp = await smartNetworkGet<{
-      data?: { diff?: Array<{ f12?: string; f14?: string; f3?: number }> };
-    }>(url, options, { headers: BOARD_REQUEST_HEADERS, timeout: 5000 });
+      data?: { diff?: unknown };
+    }>(url, options, { headers: BOARD_REQUEST_HEADERS, timeout: 12000 });
 
-    for (const item of resp.data?.data?.diff || []) {
-      if (!item.f12 || typeof item.f3 !== "number" || !Number.isFinite(item.f3)) continue;
-      result.set(item.f12, { name: item.f14 || item.f12, change: item.f3 });
+    const diff: unknown = resp.data?.data?.diff;
+    // 东财 diff 有时返回数组、有时返回以序号为键的对象（dict），两种形态都要解析，
+    // 不能因形态差异把整侧置空。
+    let entries: unknown[];
+    if (Array.isArray(diff)) {
+      entries = diff;
+    } else if (diff && typeof diff === "object") {
+      entries = Object.values(diff as Record<string, unknown>);
+    } else {
+      const msg = "A 股板块响应缺少 diff 字段或形状非法";
+      logger.error(`[ThemeService] ${msg}`);
+      return { map: result, error: msg };
+    }
+
+    for (const raw of entries) {
+      // 元素 null/非对象跳过，不整侧崩溃
+      if (!raw || typeof raw !== "object") continue;
+      const item = raw as { f12?: unknown; f14?: unknown; f3?: unknown };
+      const code = typeof item.f12 === "string" ? item.f12.trim() : "";
+      // 身份核对：只接受请求集内的板块代码
+      if (!code || !requested.has(code)) continue;
+      const change = strictNum(item.f3);
+      if (change === undefined) continue;
+      const name = typeof item.f14 === "string" && item.f14.trim() ? item.f14.trim() : code;
+      result.set(code, { name, change });
+    }
+    if (result.size === 0) {
+      const msg = "A 股板块响应无有效数据";
+      logger.error(`[ThemeService] ${msg}`);
+      return { map: result, error: msg };
     }
   } catch (err) {
-    logger.warn(`[ThemeService] A 股板块行情获取失败: ${String((err as Error)?.message || err)}`);
+    const msg = `A 股板块行情获取失败: ${String((err as Error)?.message || err)}`;
+    logger.error(`[ThemeService] ${msg}`);
+    return { map: result, error: msg };
   }
-  return result;
+  return { map: result };
 }
 
 async function fetchUsQuotes(
   definitions: readonly ThemeDefinition[],
   options: CryptoNetworkOptions
-): Promise<Map<string, ThemeUsQuote>> {
+): Promise<SideResult<ThemeUsQuote>> {
   const result = new Map<string, ThemeUsQuote>();
   const symbols = [...new Set(definitions.flatMap((d) => d.usSymbols))];
-  if (symbols.length === 0) return result;
+  if (symbols.length === 0) return { map: result };
+  const requested = new Set(symbols.map((x) => x.toUpperCase()));
 
   const url = `https://qt.gtimg.cn/q=${symbols.map((s) => `s_us${s}`).join(",")}`;
   try {
-    const resp = await smartNetworkGet<ArrayBuffer>(url, options, { responseType: "arraybuffer", timeout: 5000 });
+    const resp = await smartNetworkGet<ArrayBuffer>(url, options, { responseType: "arraybuffer", timeout: 12000 });
     const text = decodeGbk(resp.data);
 
     for (const line of text.split(";")) {
       const match = line.trim().match(/="([^"]+)"/);
       if (!match || !match[1]) continue;
       const p = match[1].split("~");
-      // p[8] 为总市值（亿美元），必须先过长度守卫再用可选解析，禁止 `|| 0` 假兜底
+      // p[8] 为总市值（亿美元），必须先过长度守卫再用可选解析
       if (p.length <= 8) continue;
 
       const rawCode = p[2] || "";
-      const symbol = rawCode.split(".")[0];
-      if (!symbol) continue;
+      const symbol = (rawCode.split(".")[0] || "").toUpperCase();
+      // 身份核对：返回代码必须在请求集内，防止串话/错位入账
+      if (!symbol || !requested.has(symbol)) continue;
+      if (result.has(symbol)) continue;
 
-      const change = Number.parseFloat(p[5] || "");
-      const marketCap = Number.parseFloat(p[8] || "");
-      if (!Number.isFinite(change) || !Number.isFinite(marketCap) || marketCap <= 0) continue;
+      // 严格全串解析："12abc" 一律拒绝，不用 parseFloat 截断入账
+      const change = strictNum(p[5]);
+      const marketCap = strictNum(p[8]);
+      if (change === undefined || marketCap === undefined || marketCap <= 0) continue;
 
       result.set(symbol, { symbol, name: p[1] || symbol, change, marketCap });
     }
+    if (result.size === 0) {
+      const msg = "美股代表股响应无有效数据";
+      logger.error(`[ThemeService] ${msg}`);
+      return { map: result, error: msg };
+    }
   } catch (err) {
-    logger.warn(`[ThemeService] 美股代表股行情获取失败: ${String((err as Error)?.message || err)}`);
+    const msg = `美股代表股行情获取失败: ${String((err as Error)?.message || err)}`;
+    logger.error(`[ThemeService] ${msg}`);
+    return { map: result, error: msg };
   }
-  return result;
+  return { map: result };
 }
 
 export interface ThemeFetchOptions {
@@ -171,5 +234,18 @@ export async function fetchThemeComparison(options: ThemeFetchOptions): Promise<
     fetchBoards(THEME_DEFINITIONS, options.aShare),
     fetchUsQuotes(THEME_DEFINITIONS, options.usStock),
   ]);
-  return { rows: buildThemeRows(THEME_DEFINITIONS, boards, usQuotes) };
+  const rows = buildThemeRows(THEME_DEFINITIONS, boards.map, usQuotes.map);
+  const failedSides: ("aShare" | "usStock")[] = [];
+  if (boards.error) failedSides.push("aShare");
+  if (usQuotes.error) failedSides.push("usStock");
+  if (failedSides.length === 0) return { rows };
+  return {
+    rows,
+    failedSides,
+    errors: {
+      ...(boards.error ? { aShare: boards.error } : {}),
+      ...(usQuotes.error ? { usStock: usQuotes.error } : {}),
+    },
+  };
+
 }

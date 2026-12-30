@@ -117,7 +117,9 @@ void test("R2026-12-P1-3 消毒范围表与 package.json 元数据一致，且�
 void test("R2026-12-P1-3 updateSetting - 内存镜像与磁盘写入消费同一份已消毒值（源码契约）", () => {
   const src = read("src/ui/settingsWebview.ts");
   assert.ok(src.includes("const coerced = coerceConfigValue(message.key, message.value)"));
-  assert.ok(src.includes("onDidUpdateSetting?.(message.key, value)"), "内存侧不得再用未消毒的 message.value");
+  assert.ok(src.includes("let effectiveValue: string | number | boolean = value;"), "effectiveValue 必须源自已消毒的 coerced value");
+  assert.ok(src.includes("onDidUpdateSetting?.(message.key, effectiveValue)"), "内存侧必须消费消毒+规范化后的 effectiveValue，不得再用未消毒的 message.value");
+  assert.ok(!src.includes("onDidUpdateSetting?.(message.key, message.value)"), "内存侧不得直传原始 message.value");
   assert.ok(!/cfg\.update\(message\.key, message\.value/.test(src), "磁盘侧不得再直写原始 message.value");
 });
 
@@ -150,7 +152,10 @@ void test("R2026-12-P1-1 简洁展示模式（maskMode 而非老板键）下导�
 void test("R2026-12-P1-1 备份守卫与 showLogs / 总账浮窗共用 isMasked() 谓词（源码契约）", () => {
   const src = read("src/utils/backupHelper.ts");
   assert.ok(!src.includes("isBossKeyActive"), "不得退回只判老板键的旧谓词");
-  assert.strictEqual((src.match(/if \(isMasked\(\)\)/g) || []).length, 2, "导出与导入两处都要有守卫");
+  // 4 处独立守卫：showBackupError 回显收口、导出入口、导入入口、导入校验后
+  // 弹确认框前的复查（对话框 await 期间脱敏态可能翻转）；另有与 !targetUri /
+  // confirm 复合的 TOCTOU 复查不计入此正则。
+  assert.strictEqual((src.match(/if \(isMasked\(\)\)/g) || []).length, 4, "备份错误回显、导出、导入及导入校验后复查四处都要有守卫");
 });
 
 // ── R2026-12-P1-1：命令入口脱敏口径统一 ──────────────────────────────────────
@@ -421,24 +426,27 @@ void test("R2026-12-P2-6 validateBackupData - 非有限、非正阈值与危险�
   const result = validateBackupData({
     watchlist: { "A股": ["sh600519"] },
     alerts: {
-      good: { symbol: "sh600519", above: 1900, enabled: true },
+      // sanitizeAlerts 以标的身份为键：键必须与 rule.symbol 为同一标的，
+      // 故每条用真实代码作键、隔离各自的非法原因（旧用例以 good/infinity 等
+      // 非标的键承载规则，会被身份校验整批剔除，测不到阈值消毒本身）。
+      sh600519: { symbol: "sh600519", above: 1900, enabled: true },
       // 真实导入路径里 JSON 文本 "1e999" 会被 JSON.parse 解析成 Infinity
-      infinity: { symbol: "sh600519", above: Number.POSITIVE_INFINITY },
-      negative: { symbol: "sh600519", below: -10 },
-      zero: { symbol: "sh600519", above: 0 },
-      noThreshold: { symbol: "sh600519" },
+      sz000001: { symbol: "sz000001", above: Number.POSITIVE_INFINITY },
+      sh600000: { symbol: "sh600000", below: -10 },
+      sz000002: { symbol: "sz000002", above: 0 },
+      sh601318: { symbol: "sh601318" },
       "__proto__": { symbol: "sh600519", above: 100 },
       constructor: { symbol: "sh600519", above: 100 },
     },
   });
   assert.strictEqual(result.valid, true);
   const alerts = result.data?.settings.alerts ?? {};
-  assert.ok(alerts.good, "合法规则必须保留");
-  assert.strictEqual(alerts.good?.above, 1900);
-  assert.strictEqual(alerts.infinity, undefined, "1e999 经 JSON 变 Infinity，必须剔除");
-  assert.strictEqual(alerts.negative, undefined);
-  assert.strictEqual(alerts.zero, undefined);
-  assert.strictEqual(alerts.noThreshold, undefined, "无有效阈值的规则不得写回");
+  assert.ok(alerts.sh600519, "合法规则必须保留");
+  assert.strictEqual(alerts.sh600519?.above, 1900);
+  assert.strictEqual(alerts.sz000001, undefined, "1e999 经 JSON 变 Infinity，必须剔除");
+  assert.strictEqual(alerts.sh600000, undefined);
+  assert.strictEqual(alerts.sz000002, undefined);
+  assert.strictEqual(alerts.sh601318, undefined, "无有效阈值的规则不得写回");
   // 不能直接取 alerts["__proto__"]：普通对象沿原型链会读到 Object.prototype，
   // 必须判自有属性，才能真正验证「危险键没被写进备份数据」。
   assert.strictEqual(Object.prototype.hasOwnProperty.call(alerts, "__proto__"), false);
@@ -601,7 +609,7 @@ void test("R2026-12-P2-7 logger.emit - message 通道清洗 URL，且保留方�
   assert.ok(!lines[0].includes("sh600519"), "dev console 通道同样不得出现明文 URL");
 
   const src = read("src/utils/logger.ts");
-  assert.ok(src.includes("const safeMessage = scrubUrlsForLog(message)"));
+  assert.ok(src.includes("const safeMessage = scrubMessageForLog(message)"), "message 通道必须走 scrubMessageForLog（URL+标的短代码+引号名称的超集清洗，而非仅 scrubUrlsForLog）");
   assert.ok(src.includes("`[MarketLens] ${safeMessage}`"), "OutputChannel 与 console 必须共用同一份已清洗文本");
 });
 
@@ -742,8 +750,8 @@ void test("autoRefresh 开关单一启动入口：禁用即时 stop，启用由 
     "启用时不得在 Webview 即时路径再 start()：落盘后的 flushConfigChange 会统一 start，两处都 start 会连发两次全量强制刷新"
   );
   assert.ok(
-    ext.includes("if (hadNetworkChange || watchlistContentChanged) {"),
-    "flushConfigChange 必须保留网络相关变更的统一重启分支"
+    ext.includes("} else if (hadNetworkChange || watchlistSymbolsChanged) {"),
+    "flushConfigChange 必须保留网络相关变更的统一重启分支（autoRefresh 属网络变更走 hadNetworkChange；纯内容变更不重启打全量网络）"
   );
   const cfg = read("src/utils/config.ts");
   assert.ok(

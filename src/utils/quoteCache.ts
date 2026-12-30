@@ -1,5 +1,5 @@
 // src/utils/quoteCache.ts
-import { normalizeSymbolKey, stripMarketPrefix } from "./symbolIdentity.ts";
+import { normalizeSymbolKey } from "./symbolIdentity.ts";
 
 /**
  * 纯算法函数：基于当前有效自选清单修剪清理 quoteCache 中已失效的历史死缓存（Active-Set Prune）
@@ -37,10 +37,7 @@ export function pruneQuoteCache<T extends { symbol?: string; id?: string }>(
         activeIdentifiers.add(normKey.toLowerCase());
       }
 
-      const rawTicker = stripMarketPrefix(rawSym);
-      if (rawTicker) {
-        activeIdentifiers.add(rawTicker);
-      }
+      // 禁止裸 ticker 活跃标识（身份串话）
 
       if (item.id) {
         const rawId = String(item.id).trim();

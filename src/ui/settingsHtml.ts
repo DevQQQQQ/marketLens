@@ -23,6 +23,7 @@ export interface SettingsFormData {
 	autoRefresh?: boolean;
 	refreshInterval?: number;
 	maskMode?: boolean;
+	masked?: boolean;
 	colorNeutral?: boolean;
 	colorScheme?: 'greenUpRedDown' | 'redUpGreenDown';
 	statusBarEnabled?: boolean;
@@ -75,12 +76,16 @@ export function getSettingsWebviewHtml(
 	cspSource: string = '',
 	initialData: SettingsFormData = {}
 ): string {
-	const defaultPort = initialData.proxyPort || DEFAULT_PROXY_PORT;
-	const defaultProxyUrl = initialData.proxyUrl || `http://127.0.0.1:${defaultPort}`;
+	// 脱敏态下发最小数据：完整 watchlist/alerts/代理地址不得进入 Webview 镜像与 DOM（§5.4）。
+	// 后端 _getCurrentSettingsData 已做同样收敛，这里是纵深防御，防直调方漏收敛。
+	const maskedInitial = !!initialData.maskMode || !!initialData.masked;
+	const defaultPort = maskedInitial ? DEFAULT_PROXY_PORT : initialData.proxyPort || DEFAULT_PROXY_PORT;
+	const defaultProxyUrl = maskedInitial ? '****' : initialData.proxyUrl || `http://127.0.0.1:${defaultPort}`;
 	const d: Required<SettingsFormData> = {
 		autoRefresh: initialData.autoRefresh !== undefined ? initialData.autoRefresh : true,
 		refreshInterval: initialData.refreshInterval || 5000,
 		maskMode: !!initialData.maskMode,
+		masked: maskedInitial,
 		colorNeutral: !!initialData.colorNeutral,
 		colorScheme: initialData.colorScheme || 'redUpGreenDown',
 		statusBarEnabled:
@@ -142,7 +147,7 @@ export function getSettingsWebviewHtml(
 		alphaStatusBar:
 			initialData.alphaStatusBar !== undefined ? initialData.alphaStatusBar : true,
 		alphaNetworkMode: initialData.alphaNetworkMode || 'proxy',
-		alerts: initialData.alerts || {},
+		alerts: maskedInitial ? {} : initialData.alerts || {},
 		alertNotificationMode: initialData.alertNotificationMode || 'notification',
 		alertCooldownMinutes: initialData.alertCooldownMinutes !== undefined ? initialData.alertCooldownMinutes : 15,
 		autoVolatilityAlert: initialData.autoVolatilityAlert !== undefined ? initialData.autoVolatilityAlert : true,
@@ -156,7 +161,7 @@ export function getSettingsWebviewHtml(
 		portfolioBaseCurrency: initialData.portfolioBaseCurrency === 'USD' ? 'USD' : 'CNY',
 		portfolioSidebarSummaryEnabled:
 			initialData.portfolioSidebarSummaryEnabled !== undefined ? initialData.portfolioSidebarSummaryEnabled : true,
-		watchlist: initialData.watchlist || {},
+		watchlist: maskedInitial ? {} : initialData.watchlist || {},
 	};
 
 	return `<!DOCTYPE html>
@@ -1262,8 +1267,8 @@ export function getSettingsWebviewHtml(
       window.switchTab = switchTab;
 
       // ── 到价预警监控数据管理 ──
-      // 设计契约规范：Webview 设置面板内的 maskMode 属于视觉防肩窥遮罩（Anti-shoulder-surfing Visual Masking），
-      // 核心威胁模型为防御近身肉眼偷窥；底层保留完整配置镜像以支持面板双向绑定交互与修改后的原子化回写落盘。
+      // 脱敏契约：maskMode 激活时后端只下发空 alerts/watchlist 与打码代理地址，
+      // 本镜像在脱敏态不持有真实标的/成本/阈值；解除脱敏后由后端重新下发完整数据。
       var currentAlerts = ${safeInlineJson(d.alerts)};
       var currentWatchlist = ${safeInlineJson(d.watchlist)};
       // 防抖定时器必须按 data-key 独立：多行预警各自编辑时，若共用单个模块级变量，
@@ -1273,6 +1278,14 @@ export function getSettingsWebviewHtml(
       // 本地镜像只用于渲染：存在尚未发送出去的编辑时，禁止用后端快照整体替换 currentAlerts，
       // 否则用户正在输入的阈值会被一次回推抹掉（AGENTS.md §5.2）。
       var dirtyAlertKeys = {};
+      // 普通控件的未提交编辑保护：input 后未 change 的控件，后端快照不得覆盖
+      var dirtyControlIds = {};
+      document.addEventListener('input', function(e) {
+        if (e.target && e.target.id) dirtyControlIds[e.target.id] = true;
+      });
+      document.addEventListener('change', function(e) {
+        if (e.target && e.target.id) delete dirtyControlIds[e.target.id];
+      });
       function markAlertDirty(key) { if (key) dirtyAlertKeys[key] = true; }
       function clearAlertDirty(key) { if (key) delete dirtyAlertKeys[key]; }
       function hasAlertDirty() {
@@ -1311,7 +1324,9 @@ export function getSettingsWebviewHtml(
           var grpName = groupKeys[i];
           var list = watchlist[grpName];
           if (Array.isArray(list) && list.length > 0) {
-            html += '<tr class="alert-grp-row"><td colspan="8">分组: ' + escapeHtml(grpName) + ' (' + list.length + ' 个标的)' + (isMasked ? ' <span style="font-size: 11px; opacity: 0.7;">[已脱敏]</span>' : '') + '</td></tr>';
+            html += isMasked
+              ? '<tr class="alert-grp-row"><td colspan="8">分组: **** <span style="font-size: 11px; opacity: 0.7;">[已脱敏]</span></td></tr>'
+              : '<tr class="alert-grp-row"><td colspan="8">分组: ' + escapeHtml(grpName) + ' (' + list.length + ' 个标的)</td></tr>';
             for (var j = 0; j < list.length; j++) {
               var item = list[j];
               var sym = (typeof item === 'string') ? item : (item.symbol || item.code || '');
@@ -1333,9 +1348,14 @@ export function getSettingsWebviewHtml(
               var nameEsc = escapeHtml(name);
 
               var displayName = isMasked ? '***' : nameEsc;
-              var displaySym = isMasked ? (symEsc.length > 3 ? symEsc[0] + '***' + symEsc.slice(-1) : '***') : symEsc;
+              var displaySym = isMasked ? '***' : symEsc;
+              // 脱敏态 DOM 属性也不得留真实 key/symbol/group/name（旁观者可从元素检查读出）
+              var rowKey = isMasked ? '****' : keyEsc;
+              var rowSym = isMasked ? '****' : symEsc;
+              var rowGroup = isMasked ? '****' : escapeHtml(grpName);
+              var rowName = isMasked ? '****' : nameEsc;
 
-              html += '<tr data-key="' + keyEsc + '" data-symbol="' + symEsc + '" data-group="' + escapeHtml(grpName) + '" data-name="' + nameEsc + '">'
+              html += '<tr data-key="' + rowKey + '" data-symbol="' + rowSym + '" data-group="' + rowGroup + '" data-name="' + rowName + '">'
                 + '<td>'
                 + '<div style="font-weight: 500; font-size: 13px;">' + displayName + '</div>'
                 + '<div style="font-size: 11px; color: var(--desc-fg); font-family: monospace;">' + displaySym + '</div>'
@@ -1346,7 +1366,7 @@ export function getSettingsWebviewHtml(
                 + '<td><input type="' + (isMasked ? 'text' : 'number') + '" step="any" class="alert-input alert-below" aria-label="低于目标价" placeholder="未设置" value="' + (isMasked && belowVal !== '' ? '***' : escapeHtml(belowVal)) + '" ' + (isMasked ? 'disabled' : '') + '></td>'
                 + '<td><input type="' + (isMasked ? 'text' : 'number') + '" step="any" class="alert-input alert-pct" aria-label="单日波动幅度" placeholder="未设置" value="' + (isMasked && pctVal !== '' ? '***' : escapeHtml(pctVal)) + '" ' + (isMasked ? 'disabled' : '') + '></td>'
                 + '<td><input type="' + (isMasked ? 'text' : 'number') + '" step="any" min="0" class="alert-input alert-rapid" aria-label="短时异动幅度" placeholder="默认3.0%" value="' + (isMasked && rapidVal !== '' ? '***' : escapeHtml(rapidVal)) + '" ' + (isMasked ? 'disabled' : '') + '></td>'
-                + '<td style="text-align: center;"><label class="switch"><input type="checkbox" class="alert-enabled" role="switch" aria-label="' + displayName + ' 预警开关" aria-checked="' + (isEnabled ? 'true' : 'false') + '" ' + (isEnabled ? 'checked' : '') + '><span class="slider"></span></label></td>'
+                + '<td style="text-align: center;"><label class="switch"><input type="checkbox" class="alert-enabled" role="switch" aria-label="' + displayName + ' 预警开关" aria-checked="' + (isEnabled ? 'true' : 'false') + '" ' + (isEnabled ? 'checked' : '') + (isMasked ? ' disabled' : '') + '><span class="slider"></span></label></td>'
                 + '</tr>';
               totalCount++;
             }
@@ -1363,10 +1383,12 @@ export function getSettingsWebviewHtml(
         var activeClass = null;
         var activeSelStart = null;
         var activeSelEnd = null;
+        var activeValue = null;
         if (activeEl && tbody.contains(activeEl)) {
           var trParent = activeEl.closest('tr');
           if (trParent) {
             activeKey = trParent.getAttribute('data-key');
+            activeValue = activeEl.value;
             if (activeEl.classList.contains('alert-above')) activeClass = 'alert-above';
             else if (activeEl.classList.contains('alert-below')) activeClass = 'alert-below';
             else if (activeEl.classList.contains('alert-pct')) activeClass = 'alert-pct';
@@ -1390,6 +1412,8 @@ export function getSettingsWebviewHtml(
           if (targetTr) {
             var targetInput = targetTr.querySelector('.' + activeClass);
             if (targetInput) {
+              // 正在编辑的值优先于后端快照，避免重渲染把未提交输入抹掉
+              if (activeValue !== null && !targetInput.disabled) targetInput.value = activeValue;
               targetInput.focus();
               if (activeSelStart !== null && targetInput.setSelectionRange) {
                 try {
@@ -1468,6 +1492,7 @@ export function getSettingsWebviewHtml(
         var rows = tbody.querySelectorAll('tr[data-key]');
         for (var i = 0; i < rows.length; i++) {
           (function(tr) {
+            var key = tr.getAttribute('data-key');
             var alertInputs = tr.querySelectorAll('.alert-above, .alert-below, .alert-pct, .alert-rapid');
             for (var k = 0; k < alertInputs.length; k++) {
               alertInputs[k].addEventListener('input', function() {
@@ -1673,7 +1698,15 @@ export function getSettingsWebviewHtml(
       on('maskMode', 'change', function() {
         sendUpdate('maskMode', this.checked);
         showToast(this.checked ? '🕶️ 伪装摸鱼模式已开启' : '👁️ 伪装摸鱼模式已关闭');
+        if (this.checked) {
+          // 立即清掉本地完整镜像，不等后端快照回来才收敛
+          currentAlerts = {};
+          currentWatchlist = {};
+          dirtyAlertKeys = {};
+        }
         renderAlertTable(currentWatchlist, currentAlerts);
+        // 解除脱敏后本地镜像是空的，必须向后端重新拉取完整数据
+        setTimeout(function() { postCmd('getSettings'); }, 120);
       });
       on('colorNeutral', 'change', function() {
         sendUpdate('colorNeutral', this.checked);
@@ -1857,8 +1890,16 @@ export function getSettingsWebviewHtml(
           var d = msg.data;
           if (!d) return;
 
-          function setChecked(id, val) { var el = document.getElementById(id); if (el) el.checked = !!val; }
-          function setValue(id, val)   { var el = document.getElementById(id); if (el) el.value = (val !== undefined && val !== null) ? val : ''; }
+          function setChecked(id, val) {
+            var el = document.getElementById(id);
+            if (el && document.activeElement !== el) el.checked = !!val;
+          }
+          function setValue(id, val) {
+            var el = document.getElementById(id);
+            if (!el) return;
+            if (document.activeElement === el || dirtyControlIds[id]) return;
+            el.value = (val !== undefined && val !== null) ? val : '';
+          }
 
           setChecked('autoRefresh',      d.autoRefresh);
           setValue('refreshInterval',    d.refreshInterval);
@@ -1875,7 +1916,7 @@ export function getSettingsWebviewHtml(
           var portVal = d.proxyPort || ${DEFAULT_PROXY_PORT};
           setValue('globalProxyPort', portVal);
           var portInput = document.getElementById('globalProxyPort');
-          if (portInput) {
+          if (portInput && document.activeElement !== portInput && !dirtyControlIds['globalProxyPort']) {
             portInput.setAttribute('data-last-valid', String(portVal));
           }
 
@@ -1953,6 +1994,12 @@ export function getSettingsWebviewHtml(
           setChecked('ipoReminder.includeHkShare', d.ipoReminderIncludeHkShare !== false);
           setValue('portfolioBaseCurrency', d.portfolioBaseCurrency === 'USD' ? 'USD' : 'CNY');
           setChecked('portfolioSidebarSummaryEnabled', d.portfolioSidebarSummaryEnabled !== false);
+          if (d.masked) {
+            // 脱敏快照到达即清本地镜像，不保留此前完整数据
+            currentAlerts = {};
+            currentWatchlist = {};
+            dirtyAlertKeys = {};
+          }
           if (d.alerts !== undefined && !hasAlertDirty()) currentAlerts = d.alerts || {};
           if (d.watchlist !== undefined) currentWatchlist = d.watchlist || {};
           renderAlertTable(currentWatchlist, currentAlerts);

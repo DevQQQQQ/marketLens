@@ -13,6 +13,10 @@ import {
   GLOBAL_STATE_LAST_IPO_REMIND_KEY,
 } from "../src/services/ipoService.ts";
 import { setCustomHttpExecutor } from "../src/services/network.ts";
+import { setMaskSnapshotSource } from "../src/utils/feedback.ts";
+
+// feedback 出口在扩展注入前默认脱敏（fail-safe）；本文件测非脱敏文案，须显式注入未脱敏快照
+setMaskSnapshotSource(() => ({ bossKeyActive: false, maskMode: false }));
 
 void test("ipoService - 港股 HTML 表格解析与有效申购期判定", () => {
   const sampleHtml = `

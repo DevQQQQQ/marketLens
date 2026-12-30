@@ -30,6 +30,7 @@ import { isAShareMarketOpen, isHKMarketOpen, isUSMarketOpen, isAShareHoliday, is
 import { validateAndNormalizeProxyUrl, parseProxy, resetProxyCache, DEFAULT_REQUEST_TIMEOUT_MS, SYSTEM_PROXY_FALLBACK_TIMEOUT_MS, QUICK_PROXY_PROBE_TIMEOUT_MS, PORT_PROBE_TIMEOUT_MS, setCustomHttpExecutor } from "../src/services/network.ts";
 import { getSystemProxyUrl, ProxyUrlValidationError } from "../src/utils/proxyUrl.ts";
 import { isDisplayMasked, shouldAutoExitBossKey, canEmitUserFeedback, resolveMaskToggle, shouldBlockNodeCommand, MASKED_TOOLTIP_TEXT, resolveStockTooltip } from "../src/utils/maskState.ts";
+import { setMaskSnapshotSource } from "../src/utils/feedback.ts";
 import { AlertManager, DEFAULT_ALERT_COOLDOWN_MINUTES } from "../src/services/alertManager.ts";
 import { SafeTradeService } from "../src/services/safeTradeService.ts";
 import { AShareService } from "../src/services/aShareService.ts";
@@ -163,10 +164,13 @@ void test("symbolIdentity - 真实源码逻辑校验", () => {
   assert.strictEqual(isSameSymbol("BRK.B", "usBRK.B"), true);
   assert.strictEqual(isSameSymbol("BRK.B", "BRK-B"), true);
   assert.strictEqual(isSameSymbol("BF.B", "usBF.B"), true);
-  assert.strictEqual(normalizeSymbolKey("BRK.B"), "brkb");
-  assert.strictEqual(normalizeSymbolKey("usBRK.B"), "brkb");
-  assert.strictEqual(normalizeSymbolKey("BRK-B"), "brkb");
-  assert.strictEqual(normalizeSymbolKey("BF.B"), "bfb");
+  // 类股点号是身份的一部分：保留点号，避免 BRK.B 与 BRKB / BRK.A 归一撞车（§5.5）
+  assert.strictEqual(normalizeSymbolKey("BRK.B"), "brk.b");
+  assert.strictEqual(normalizeSymbolKey("usBRK.B"), "brk.b");
+  assert.strictEqual(normalizeSymbolKey("BRK-B"), "brk.b");
+  assert.strictEqual(normalizeSymbolKey("BF.B"), "bf.b");
+  assert.notStrictEqual(normalizeSymbolKey("BRK.B"), normalizeSymbolKey("BRKB"));
+  assert.notStrictEqual(normalizeSymbolKey("BRK.B"), normalizeSymbolKey("BRK.A"));
   assert.strictEqual(normalizeSymbolKey("usARM"), "arm");
 
   // 加密货币
@@ -1714,11 +1718,18 @@ void test("validateAndParseInput - ETF/债券代码端到端前缀正确（P0 �
   assert.strictEqual(validateAndParseInput("113050").parsed?.symbol, "sh113050");
   assert.strictEqual(validateAndParseInput("830799").parsed?.symbol, "bj830799");
 
-  // 上述标的均应被识别为 A 股并归入 A股 分组
+  // 类型均为 A_SHARE；场内 ETF（159915/510300）默认归入基金分组、A股 为备选，
+  // B股/可转债/北交所股票归入 A股 分组
+  const expectedGroup: Record<string, string> = {
+    "159915": "基金", "510300": "基金", "200011": "A股", "113050": "A股", "830799": "A股",
+  };
   for (const code of ["159915", "510300", "200011", "113050", "830799"]) {
     const res = validateAndParseInput(code);
     assert.strictEqual(res.parsed?.type, "A_SHARE", `${code} 应识别为 A_SHARE`);
-    assert.strictEqual(res.parsed?.defaultGroup, "A股", `${code} 应归入 A股 分组`);
+    assert.strictEqual(res.parsed?.defaultGroup, expectedGroup[code], `${code} 默认分组不正确`);
+    if (expectedGroup[code] === "基金") {
+      assert.strictEqual(res.parsed?.alternativeGroup, "A股", `${code} 应保留 A股 备选分组`);
+    }
   }
 
   // 用户显式带前缀时，尊重用户输入，不覆盖
@@ -2226,7 +2237,7 @@ void test("scripts/sync-version - 漂移判定缺口回归：CHANGELOG 缺段、
 
 void test("scripts/check-vsix - 锁文件、源码目录与 source map 必须被拦截，合规产物必须放行", () => {
   const req = createRequire(import.meta.url);
-  const { readZipEntryNames, findForbiddenEntries } = req("../scripts/check-vsix.js");
+  const { readZipEntryNames, findForbiddenEntries, findDistSizeViolation, DIST_HARD_LIMIT_BYTES } = req("../scripts/check-vsix.js");
   const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
   // 1. 当前真实产物的条目集合必须零违规
@@ -2301,6 +2312,16 @@ void test("scripts/check-vsix - 锁文件、源码目录与 source map 必须被
   const zipNames = ["extension/package.json", "extension/pnpm-lock.yaml"];
   assert.deepStrictEqual(readZipEntryNames(buildStoreZip(zipNames)), zipNames);
   assert.throws(() => readZipEntryNames(Buffer.from("not a zip at all")), /不是有效的 zip 文件/);
+
+  // 3.5 单文件体积门禁：红线内放行，超限必须给出含阈值字节数的说明
+  assert.strictEqual(findDistSizeViolation(DIST_HARD_LIMIT_BYTES), null, "恰好等于红线必须放行");
+  assert.strictEqual(findDistSizeViolation(DIST_HARD_LIMIT_BYTES - 1), null, "红线以内必须放行");
+  assert.match(
+    String(findDistSizeViolation(DIST_HARD_LIMIT_BYTES + 1)),
+    /450000/,
+    "超过单文件红线必须拦截，并给出阈值字节数"
+  );
+  assert.strictEqual(findDistSizeViolation(Number.NaN), null, "非法输入不得误判为超限");
 
   // 4. CLI：违规产物必须以非零码退出，合规产物必须通过
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "marketlens-vsix-check-"));
@@ -2869,7 +2890,8 @@ void test("scheduler - 网络持续故障退避计数与自动复位守卫", asy
   const mockMarketManager: any = {
     clearInvalidCache: () => {},
     pruneInvalidCaches: () => {},
-    pollAll: async () => ({ quotes: [], failedTencentSections: [], failedCryptoSections: [] }),
+    // 失败必须以通道级清单表达：空行情本身可能是失效标的被抑制，不再猜测为网络故障
+    pollAll: async () => ({ quotes: [], failedTencentSections: ["A股"], failedCryptoSections: [] }),
   };
   const mockTreeProvider: any = {
     setAlerts: () => {},
@@ -2882,6 +2904,7 @@ void test("scheduler - 网络持续故障退避计数与自动复位守卫", asy
     show: () => {},
     hide: () => {},
     isBossKeyActive: () => false,
+    isMaskModeActive: () => false,
   };
   const mockTreeView: any = { visible: true };
 
@@ -2901,7 +2924,7 @@ void test("scheduler - 网络持续故障退避计数与自动复位守卫", asy
   try {
     assert.strictEqual(scheduler.getConsecutiveNetworkFailures(), 0);
 
-    // 1. 模拟全失败：quotes 为空但有 targets 时递增
+    // 1. 模拟通道级全失败：failedTencentSections 非空时递增
     await scheduler.refresh(true);
     assert.strictEqual(scheduler.getConsecutiveNetworkFailures(), 1);
 
@@ -2919,8 +2942,13 @@ void test("scheduler - 网络持续故障退避计数与自动复位守卫", asy
     await scheduler.refresh(true);
     assert.strictEqual(scheduler.getConsecutiveNetworkFailures(), 0, "成功抓取后失败计数必须立即复位为 0");
 
-    // 3. stop 也会清零
+    // 2b. 空行情但无通道失败（失效标的被抑制）：不得误计网络故障
     mockMarketManager.pollAll = async () => ({ quotes: [], failedTencentSections: [], failedCryptoSections: [] });
+    await scheduler.refresh(true);
+    assert.strictEqual(scheduler.getConsecutiveNetworkFailures(), 0, "空行情且无通道失败不得递增退避计数");
+
+    // 3. stop 也会清零
+    mockMarketManager.pollAll = async () => ({ quotes: [], failedTencentSections: ["A股"], failedCryptoSections: [] });
     await scheduler.refresh(true);
     assert.strictEqual(scheduler.getConsecutiveNetworkFailures(), 1);
     scheduler.stop();
@@ -2931,7 +2959,7 @@ void test("scheduler - 网络持续故障退避计数与自动复位守卫", asy
   }
 });
 
-void test("scheduler - refreshInterval 为 0 或负数时安全兜底 >= 1000ms 且 refreshGroup 并发冲突排队重试", async () => {
+void test("scheduler - refreshInterval 为 0 或负数时安全兜底 >= 1000ms 且 refreshGroup 并发冲突入队补跑", async () => {
   const { RefreshScheduler } = await import("../src/scheduler.ts");
   const { GroupItem } = await import("../src/ui/watchlistProvider.ts");
   const vscode = await import("vscode");
@@ -2941,6 +2969,7 @@ void test("scheduler - refreshInterval 为 0 或负数时安全兜底 >= 1000ms 
 
   const mockMarketManager: any = {
     clearInvalidCache: () => {},
+    pruneInvalidCaches: () => {},
     pollAll: async (targets: any) => {
       if (releaseSlowRefresh) {
         const waitPromise = new Promise<void>((res) => {
@@ -2955,7 +2984,7 @@ void test("scheduler - refreshInterval 为 0 或负数时安全兜底 >= 1000ms 
       if (targets.aShares?.includes("sh600519") && targets.usStocks?.length === 0) {
         groupPolled++;
       }
-      return { quotes: [], failedTencentSections: [], failedCryptoSections: [] };
+      return { quotes: [], failedTencentSections: ["A股", "美股"], failedCryptoSections: [] };
     },
   };
   const mockTreeProvider: any = {
@@ -2972,6 +3001,8 @@ void test("scheduler - refreshInterval 为 0 或负数时安全兜底 >= 1000ms 
     setNetworkBackoff: (failures: number, seconds: number) => {
       backoffArgs = { failures, seconds };
     },
+    isBossKeyActive: () => false,
+    isMaskModeActive: () => false,
   };
   const mockTreeView: any = { visible: true };
 
@@ -3002,22 +3033,22 @@ void test("scheduler - refreshInterval 为 0 或负数时安全兜底 >= 1000ms 
     // standardInterval 兜底 >= 1000ms（当 refreshInterval = -500 时回退 5000ms 或 >= 1000ms），绝不为 0 或负数
     assert.ok(backoffArgs!.seconds >= 1, `退避秒数必须 >= 1s (实际: ${backoffArgs!.seconds}s)`);
 
-    // 2. 验证 refreshGroup 在全量刷新进行中（isRefreshing = true）时不会静默丢弃，而是挂入 retryTimer 排队执行
-    scheduler.stop();
+    // 2. 验证 refreshGroup 在全量刷新进行中（isRefreshing = true）时不会静默丢弃，
+    // 而是进入 pendingGroupRefreshes 队列，由在飞轮次的 finishRefreshCycle 补跑
+    // （旧 retryTimer 窗口耗尽会静默丢弃意图，已被持久队列取代）
     (scheduler as any).isRefreshing = true;
     const dummyGroup = new GroupItem("A股", []);
     await scheduler.refreshGroup(dummyGroup);
 
-    // 此时因 isRefreshing 为 true，尚未真正执行，但已挂出 retryTimer 且 retryCount === 1
-    assert.strictEqual(groupPolled, 0);
-    assert.strictEqual((scheduler as any).retryCount, 1, "refreshGroup 并发冲突时应递增 retryCount 并排队");
-    assert.ok((scheduler as any).retryTimer !== undefined, "refreshGroup 并发冲突时应挂出 retryTimer");
+    assert.strictEqual(groupPolled, 0, "在飞期间不得并发执行分组刷新");
+    assert.strictEqual((scheduler as any).pendingGroupRefreshes.size, 1, "refreshGroup 并发冲突时应入队等待");
+    assert.ok((scheduler as any).pendingGroupRefreshes.has("A股"));
 
-    // 释放锁并等待 retryTimer (300ms) 自动触发完成分组刷新
-    (scheduler as any).isRefreshing = false;
-    await new Promise((r) => setTimeout(r, 360));
-    assert.strictEqual(groupPolled, 1, "retryTimer 到期后应自动补执行被阻塞的 refreshGroup");
-    assert.strictEqual((scheduler as any).retryCount, 0, "成功执行后 retryCount 应复位为 0");
+    // 模拟在飞全量刷新结束：finishRefreshCycle 必须补跑排队的分组刷新
+    (scheduler as any).finishRefreshCycle(false);
+    await new Promise((r) => setTimeout(r, 30));
+    assert.strictEqual(groupPolled, 1, "在飞轮次结束后应自动补执行被排队的 refreshGroup");
+    assert.strictEqual((scheduler as any).pendingGroupRefreshes.size, 0, "补跑后队列应清空");
   } finally {
     scheduler.dispose();
     await cfg.update("refreshInterval", origInterval, vscode.ConfigurationTarget.Global);
@@ -3167,6 +3198,8 @@ void test("audit - 魔法数字常量化与休市日历年度过期护栏验证 
 });
 
 void test("F1 & F2: 持仓成本浮动盈亏计算、脱敏遮罩与大盘指数导入契约", async () => {
+  // 前序用例 deactivate 后快照回落 fail-safe 脱敏态；addCommonIndices 有模块级守卫，须显式注入未脱敏快照
+  setMaskSnapshotSource(() => ({ bossKeyActive: false, maskMode: false }));
   const { StockItem } = await import("../src/ui/watchlistProvider.ts");
   const { WatchlistOps } = await import("../src/watchlistOps.ts");
   const vscode = await import("vscode");
@@ -3317,6 +3350,7 @@ void test("F1 & F2: 持仓成本浮动盈亏计算、脱敏遮罩与大盘指数
   const html = getSettingsWebviewHtml("nonce123", "1.2.6", "vscode-resource://", {} as any);
   assert.ok(html.includes("btnAddCommonIndices"), "Webview HTML 必须包含 btnAddCommonIndices 按钮");
   assert.ok(html.includes("一键导入全球大盘指数"), "Webview HTML 必须包含一键导入全球大盘指数说明");
+  setMaskSnapshotSource(() => ({ bossKeyActive: false, maskMode: true }));
 });
 
 void test("F3: 状态栏持仓盈亏独立轮播条 (方案3智能混合模式 + 模式B摸鱼伪装安全防线 + 自定义间隔)", async () => {
@@ -3535,6 +3569,12 @@ void test("Portfolio HUD - 总账浮窗句柄与脱敏状态联动（回归：sh
   } = await import("../src/ui/portfolioHud.ts");
 
   const bar = new StatusBar({ maskMode: false, colorNeutral: false, colorScheme: "greenUpRedDown" });
+  // 与 extension.activate 同口径注入：HUD 守卫读 feedback 快照，必须与 bar 的真实状态同源，
+  // 否则快照停留在 fail-safe 脱敏态，showPortfolioHud 永远被模块守卫拒绝
+  setMaskSnapshotSource(() => ({
+    bossKeyActive: bar.isBossKeyActive(),
+    maskMode: bar.isMaskModeActive(),
+  }));
   try {
     // 基线：纯展示型 QuickPick 打开后保持可见，不会被误当成 ESC 关闭
     showPortfolioHud([{ label: "💼 总资产" }]);
@@ -3561,6 +3601,7 @@ void test("Portfolio HUD - 总账浮窗句柄与脱敏状态联动（回归：sh
   } finally {
     closePortfolioHud();
     bar.dispose();
+    setMaskSnapshotSource(() => ({ bossKeyActive: false, maskMode: true }));
   }
 });
 
@@ -3657,14 +3698,16 @@ void test("P-12 ~ P-15: 状态栏持仓总控/板块过滤、Tooltip安全基线
   }
 });
 
-void test("计价货币单一出口 - 加密与链上标的按 U 本位（USDT）计价", async () => {
+void test("计价货币单一出口 - 显式 currency 优先，未知计价不冒充 USDT", async () => {
   const { resolveQuoteCurrency } = await import("../src/utils/format.ts");
   const { StatusBar } = await import("../src/ui/statusBar.ts");
 
-  // 1. 类型兜底：三类虚拟资产一律 USDT，且不得被美股 USD 兜底截胡
-  assert.strictEqual(resolveQuoteCurrency({ type: "CRYPTO" }), "USDT");
-  assert.strictEqual(resolveQuoteCurrency({ type: "BSC_TOKEN" }), "USDT");
-  assert.strictEqual(resolveQuoteCurrency({ type: "ALPHA_TOKEN" }), "USDT");
+  // 1. 类型兜底：法币市场按类型推导；加密/链上无显式 currency 时计价未知，
+  //    返回 undefined，禁止冒充 USDT（非稳定币计价对会被误折算）
+  assert.strictEqual(resolveQuoteCurrency({ type: "CRYPTO" }), undefined);
+  assert.strictEqual(resolveQuoteCurrency({ type: "BSC_TOKEN" }), undefined);
+  assert.strictEqual(resolveQuoteCurrency({ type: "ALPHA_TOKEN" }), undefined);
+  assert.strictEqual(resolveQuoteCurrency({ currency: "USDT", type: "CRYPTO" }), "USDT");
   assert.strictEqual(resolveQuoteCurrency({ type: "A_SHARE" }), "CNY");
   assert.strictEqual(resolveQuoteCurrency({ type: "HK_STOCK" }), "HKD");
   assert.strictEqual(resolveQuoteCurrency({ type: "US_STOCK" }), "USD");
@@ -4287,6 +4330,7 @@ void test("RefreshScheduler - 代理板块连续失败自动挂起、轮询跳�
   const cfg = vscode.workspace.getConfiguration("marketlens");
   const origWatchlist = cfg.get("watchlist");
   const origBinance = cfg.get("binance");
+  const origAShare = cfg.get("aShare");
 
   try {
     await cfg.update("watchlist", {
@@ -4294,6 +4338,8 @@ void test("RefreshScheduler - 代理板块连续失败自动挂起、轮询跳�
       "Binance": [{ symbol: "BTCUSDT", name: "BTC", type: "CRYPTO" }],
     }, vscode.ConfigurationTarget.Global);
     await cfg.update("binance", { enabled: true, networkMode: "proxy", proxyUrl: "http://127.0.0.1:10808" }, vscode.ConfigurationTarget.Global);
+    // A股闭市跳过与本用例无关：关掉 stopOnMarketClosed，避免断言随运行时刻（盘中/盘后）漂移
+    await cfg.update("aShare", { enabled: true, statusBar: true, networkMode: "direct", proxyUrl: "", stopOnMarketClosed: false }, vscode.ConfigurationTarget.Global);
 
     assert.strictEqual(scheduler.isProxySuspended("binance"), false);
 
@@ -4404,6 +4450,7 @@ void test("RefreshScheduler - 代理板块连续失败自动挂起、轮询跳�
     scheduler.dispose();
     await cfg.update("watchlist", origWatchlist, vscode.ConfigurationTarget.Global);
     await cfg.update("binance", origBinance, vscode.ConfigurationTarget.Global);
+    await cfg.update("aShare", origAShare, vscode.ConfigurationTarget.Global);
   }
 });
 
@@ -4719,6 +4766,8 @@ void test("T2-2: 中文名/拼音搜索添加标的 (Smartbox 报文解析、Uni
     };
 
     const mockQuoteCache = new Map<string, any>();
+    // addItem 有模块级脱敏守卫：显式注入未脱敏快照（前序 deactivate 后为 fail-safe 脱敏态）
+    setMaskSnapshotSource(() => ({ bossKeyActive: false, maskMode: false }));
     const ops = new WatchlistOps({
       quoteCache: mockQuoteCache,
       rebuildTree: () => {},
@@ -4736,6 +4785,7 @@ void test("T2-2: 中文名/拼音搜索添加标的 (Smartbox 报文解析、Uni
     (vscode.window as any).createQuickPick = origCreateQuickPick;
     (vscode.window as any).showQuickPick = origShowQuickPick;
     (vscode.window as any).showInputBox = origShowInputBox;
+    setMaskSnapshotSource(() => ({ bossKeyActive: false, maskMode: true }));
   }
 });
 
@@ -4747,6 +4797,8 @@ void test("addItem - 标的与系统专属分组排他性约束与防呆守卫 (
   const origShowQuickPick = vscode.window.showQuickPick;
   const origShowInputBox = vscode.window.showInputBox;
 
+  // addItem 有模块级脱敏守卫：显式注入未脱敏快照，否则唯一分组用例会假过、多分组用例误报
+  setMaskSnapshotSource(() => ({ bossKeyActive: false, maskMode: false }));
   try {
     const testCases: Array<{
       inputLabel: string;
@@ -4815,6 +4867,7 @@ void test("addItem - 标的与系统专属分组排他性约束与防呆守卫 (
     (vscode.window as any).createQuickPick = origCreateQuickPick;
     (vscode.window as any).showQuickPick = origShowQuickPick;
     (vscode.window as any).showInputBox = origShowInputBox;
+    setMaskSnapshotSource(() => ({ bossKeyActive: false, maskMode: true }));
   }
 });
 
@@ -4864,20 +4917,27 @@ void test("RefreshScheduler - fetchAndCacheSymbols 单标的即时定向拉取�
     treeView: mockTreeView,
   });
 
-  const quotes = await scheduler.fetchAndCacheSymbols([
-    { symbol: "sz002385", type: "A_SHARE", groupName: "A股" },
-  ]);
+  // fetchAndCacheSymbols 的 finishRefreshCycle 会挂出下一轮轮询 timer：
+  // 不 dispose 则 timer 无限自续、进程永不退出（unit 全量挂起根因）
+  try {
+    const quotes = await scheduler.fetchAndCacheSymbols([
+      { symbol: "sz002385", type: "A_SHARE", groupName: "A股" },
+    ]);
 
-  assert.strictEqual(quotes.length, 1);
-  assert.strictEqual(quotes[0]?.symbol, "002385");
-  assert.strictEqual(polledCodes.length, 1);
-  assert.strictEqual(polledCodes[0], "sz002385");
+    assert.strictEqual(quotes.length, 1);
+    assert.strictEqual(quotes[0]?.symbol, "002385");
+    assert.strictEqual(polledCodes.length, 1);
+    assert.strictEqual(polledCodes[0], "sz002385");
 
-  // 验证成功存入 quoteCache
-  const cached = scheduler.quoteCache.get("sz002385");
-  assert.ok(cached, "大北农行情必须成功注入 quoteCache");
-  assert.strictEqual(cached?.price, 2.97);
-  assert.strictEqual(cached?.name, "大北农");
+    // 验证成功存入 quoteCache
+    const cached = scheduler.quoteCache.get("sz002385");
+    assert.ok(cached, "大北农行情必须成功注入 quoteCache");
+    assert.strictEqual(cached?.price, 2.97);
+    assert.strictEqual(cached?.name, "大北农");
+  } finally {
+    scheduler.dispose();
+    statusBar.dispose();
+  }
 });
 
 void test("RefreshScheduler - 离线行情缓存持久化与冷启动秒开恢复测试", async () => {
@@ -5024,31 +5084,31 @@ void test("RefreshScheduler - persist 防抖窗口到点强制落盘，避免 7�
 
 void test("方案 A - formatPrice 与 toDisplayPrice 微小单价格式化与去尾零", () => {
   // 1. 微小单价（如 DONKEY 等 Alpha Meme 代币）：展开为定点小数，绝不显示为科学计数法
-  assert.strictEqual(formatPrice(0.00009045), "$0.00009045");
+  assert.strictEqual(formatPrice(0.00009045, "USD"), "$0.00009045");
   assert.strictEqual(toDisplayPrice(0.00009045), "0.00009045");
 
   // 2. 0.0001 ~ 1 区间：侧边栏 6 位、状态栏按实际精度最多 8 位去尾零且至少保留 4 位
-  assert.strictEqual(formatPrice(0.0003), "$0.000300");
+  assert.strictEqual(formatPrice(0.0003, "USD"), "$0.000300");
   assert.strictEqual(toDisplayPrice(0.0003), "0.0003");
   assert.strictEqual(toDisplayPrice(0.00012345), "0.00012345");
   assert.strictEqual(toDisplayPrice(0.123456), "0.123456");
-  assert.strictEqual(formatPrice(0.4715), "$0.471500");
+  assert.strictEqual(formatPrice(0.4715, "USD"), "$0.471500");
   assert.strictEqual(toDisplayPrice(0.4715), "0.4715");
 
   // 3. 正常区间价格保持格式与至少2位小数
-  assert.strictEqual(formatPrice(581.7), "$581.70");
+  assert.strictEqual(formatPrice(581.7, "USD"), "$581.70");
   assert.strictEqual(toDisplayPrice(581.7), "581.70");
-  assert.strictEqual(formatPrice(9.876), "$9.876");
+  assert.strictEqual(formatPrice(9.876, "USD"), "$9.876");
   assert.strictEqual(toDisplayPrice(9.876), "9.876");
-  assert.strictEqual(formatPrice(0.5), "$0.500000");
+  assert.strictEqual(formatPrice(0.5, "USD"), "$0.500000");
   assert.strictEqual(toDisplayPrice(0.5), "0.5000");
 
   // 4. 8位内微小单价
-  assert.strictEqual(formatPrice(0.00000012), "$0.00000012");
+  assert.strictEqual(formatPrice(0.00000012, "USD"), "$0.00000012");
   assert.strictEqual(toDisplayPrice(0.00000012), "0.00000012");
 
   // 5. 极端微小价格（< 1e-8）优雅回退至科学计数法
-  assert.strictEqual(formatPrice(1.2e-9), "$1.2000e-9");
+  assert.strictEqual(formatPrice(1.2e-9, "USD"), "$1.2000e-9");
   assert.strictEqual(toDisplayPrice(1e-9), "1.000e-9");
 
   // 6. 零与非法值保底

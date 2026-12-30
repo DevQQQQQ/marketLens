@@ -18,8 +18,8 @@ import {
   type PortfolioSummary,
 } from "../utils/portfolio.ts";
 import { logger } from "../utils/logger.ts";
-import { canEmitUserFeedback, resolveMaskToggle } from "../utils/maskState.ts";
-import { blockNodeCommand, emitStatusMessage, isMasked, maskIfNeeded } from "../utils/feedback.ts";
+import { resolveMaskToggle } from "../utils/maskState.ts";
+import { blockNodeCommand, emitStatusMessage, isMasked, maskIfNeeded, maskNumbers, showInfoMessage } from "../utils/feedback.ts";
 import { checkAndTriggerIpoReminder } from "../services/ipoService.ts";
 
 export interface CommandServices {
@@ -60,6 +60,18 @@ export function registerCommands(
    * 持仓总账 HUD 的唯一内容构造器：Alt+P 打开与后台在线汇率到位后的原地刷新共用，
    * 避免两处各自拼装造成文案、盈亏率口径或汇率来源漂移。
    */
+  const closeSensitiveSurfaces = (): void => {
+    SettingsWebviewPanel.currentPanel?.dispose();
+    MarketPanoramaWebviewPanel.currentPanel?.dispose();
+    void Promise.resolve(vscode.commands.executeCommand("workbench.action.closeQuickOpen")).catch(() => undefined);
+  };
+  const hasNodeTarget = (node?: StockItem): boolean =>
+    Boolean(node && (node.confSymbol || node.item?.symbol || node.item?.id));
+  // 旧实现在这里缓存「上次快捷键写入值」并长期沿用：设置面板 / 导入备份 / 恢复默认改过
+  // colorNeutral 后缓存变陈旧，下一次按键把旧值再写一遍（观感：按了没反应，要按两次）。
+  // 串行链保证上一笔落盘完成后才进入下一笔，直接以磁盘现值为准即可，无需旁路缓存。
+  let colorNeutralToggleChain: Promise<void> = Promise.resolve();
+
   const buildPortfolioHudItems = (summary: PortfolioSummary): vscode.QuickPickItem[] => {
     const bSym = summary.base === "CNY" ? "¥" : "$";
     const items: vscode.QuickPickItem[] = [];
@@ -161,7 +173,7 @@ export function registerCommands(
       "marketlens.sortGroup",
       async (group?: GroupItem) => {
         // 守卫必须覆盖带节点入口：右键/inline 触发时同样不得在老板键激活期弹出含真实分组名的 QuickPick
-        if (blockNodeCommand(statusBar.isBossKeyActive(), readConfig().maskMode, Boolean(group))) {
+        if (blockNodeCommand(statusBar.isBossKeyActive(), readConfig().maskMode, Boolean(group?.groupName))) {
           logger.info("专注/简洁展示模式激活期间拒绝设置分组排序（老板键/打码守卫已生效）");
           return;
         }
@@ -169,7 +181,7 @@ export function registerCommands(
         if (!targetGroup) {
           const groups = treeProvider.getGroups();
           if (groups.length === 0) {
-            void vscode.window.showInformationMessage("当前没有可排序的自选分组");
+            showInfoMessage("当前没有可排序的自选分组");
             return;
           }
           const pick = await vscode.window.showQuickPick(
@@ -180,7 +192,7 @@ export function registerCommands(
             })),
             { title: "选择要设置排序的分组", placeHolder: "请选择一个自选分组" }
           );
-          if (!pick) return;
+          if (!pick || isMasked()) return;
           targetGroup = pick.groupName;
         }
 
@@ -225,10 +237,10 @@ export function registerCommands(
 
         const selected = await vscode.window.showQuickPick(items, {
           title: "选择自选股排序方式",
-          placeHolder: `当前分组：${targetGroup}`,
+          placeHolder: maskNumbers(`当前分组：${targetGroup}`),
         });
 
-        if (selected && selected.mode !== currentMode) {
+        if (selected && !statusBar.isBossKeyActive() && selected.mode !== currentMode) {
           treeProvider.setGroupSortMode(targetGroup, selected.mode);
           emitStatusMessage(
             `【${targetGroup}】已切换为：${selected.label.replace(/\$\([a-z0-9-]+\)\s*/, "")}`,
@@ -247,7 +259,7 @@ export function registerCommands(
         //    消除 closeSidebar 让出事件循环期间真实自选数据短暂暴露的时序窗口
         treeProvider.setBossKey(true);
         alertHistoryProvider?.refresh();
-        SettingsWebviewPanel.currentPanel?.dispose();
+        closeSensitiveSurfaces();
 
         // 2. 关闭左侧侧边栏（如果处于开启状态）
         try {
@@ -308,6 +320,7 @@ export function registerCommands(
       statusBar.setMaskMode(plan.nextMaskMode);
       treeProvider.setMaskMode(plan.nextMaskMode);
       alertHistoryProvider?.refresh();
+      if (plan.nextMaskMode) closeSensitiveSurfaces();
 
       emitStatusMessage(
         exitedBossKey
@@ -321,20 +334,25 @@ export function registerCommands(
 
     // 颜色脱敏开关
     vscode.commands.registerCommand("marketlens.toggleColorNeutral", async () => {
-      const config = readConfig();
-      const next = !config.colorNeutral;
-      try {
-        await vscode.workspace
-          .getConfiguration("marketlens")
-          .update("colorNeutral", next, vscode.ConfigurationTarget.Global);
-      } catch (err: unknown) {
-        void vscode.window.showErrorMessage(`切换颜色脱敏失败: ${(err as Error)?.message || String(err)}`);
-        return;
-      }
-      emitStatusMessage(
-        next ? "$(paintcan) MarketLens: 颜色脱敏已开启 (无红绿视觉刺激)" : "$(paintcan) MarketLens: 颜色脱敏已关闭 (恢复红绿涨跌)",
-        2500
-      );
+      if (blockNodeCommand(statusBar.isBossKeyActive(), readConfig().maskMode, false)) return;
+      // 链尾先 .catch 再挂任务：上一环若意外 reject（如状态栏回显抛错）不得毒化后续全部切换
+      colorNeutralToggleChain = colorNeutralToggleChain.catch(() => undefined).then(async () => {
+        const next = !readConfig().colorNeutral;
+        try {
+          await vscode.workspace.getConfiguration("marketlens")
+            .update("colorNeutral", next, vscode.ConfigurationTarget.Global);
+        } catch (err: unknown) {
+          if (!statusBar.isBossKeyActive()) {
+            void vscode.window.showErrorMessage(maskNumbers(`切换颜色脱敏失败: ${(err as Error)?.message || String(err)}`));
+          }
+          return;
+        }
+        emitStatusMessage(
+          next ? "$(paintcan) MarketLens: 颜色脱敏已开启 (无红绿视觉刺激)" : "$(paintcan) MarketLens: 颜色脱敏已关闭 (恢复红绿涨跌)",
+          2500
+        );
+      });
+      await colorNeutralToggleChain;
     }),
 
     // 自定义快捷键
@@ -359,7 +377,7 @@ export function registerCommands(
       "marketlens.pinToTop",
       async (node?: StockItem) => {
         // 老板键激活期间一票否决；简洁展示模式下仅在无 node 分支（命令面板触发会弹出含真实名称+代码的 QuickPick）时静默拒绝。
-        if (blockNodeCommand(statusBar.isBossKeyActive(), readConfig().maskMode, Boolean(node))) {
+        if (blockNodeCommand(statusBar.isBossKeyActive(), readConfig().maskMode, hasNodeTarget(node))) {
           logger.info("专注/简洁展示模式激活期间拒绝置顶标的（老板键/打码守卫已生效）");
           return;
         }
@@ -371,7 +389,7 @@ export function registerCommands(
     vscode.commands.registerCommand(
       "marketlens.removeItem",
       async (node?: StockItem) => {
-        if (blockNodeCommand(statusBar.isBossKeyActive(), readConfig().maskMode, Boolean(node))) {
+        if (blockNodeCommand(statusBar.isBossKeyActive(), readConfig().maskMode, hasNodeTarget(node))) {
           logger.info("专注/简洁展示模式激活期间拒绝删除自选（老板键/打码守卫已生效）");
           return;
         }
@@ -403,7 +421,7 @@ export function registerCommands(
     vscode.commands.registerCommand(
       "marketlens.setAlert",
       async (node?: StockItem) => {
-        if (blockNodeCommand(statusBar.isBossKeyActive(), readConfig().maskMode, Boolean(node))) {
+        if (blockNodeCommand(statusBar.isBossKeyActive(), readConfig().maskMode, hasNodeTarget(node))) {
           logger.info("专注/简洁展示模式激活期间拒绝设置预警（老板键/打码守卫已生效）");
           return;
         }
@@ -415,7 +433,7 @@ export function registerCommands(
     vscode.commands.registerCommand(
       "marketlens.setHolding",
       async (node?: StockItem) => {
-        if (blockNodeCommand(statusBar.isBossKeyActive(), readConfig().maskMode, Boolean(node))) {
+        if (blockNodeCommand(statusBar.isBossKeyActive(), readConfig().maskMode, hasNodeTarget(node))) {
           logger.info("专注/简洁展示模式激活期间拒绝设置持仓（老板键/打码守卫已生效）");
           return;
         }
@@ -427,7 +445,7 @@ export function registerCommands(
     vscode.commands.registerCommand(
       "marketlens.toggleStatusBarItem",
       async (node?: StockItem) => {
-        if (blockNodeCommand(statusBar.isBossKeyActive(), readConfig().maskMode, Boolean(node))) {
+        if (blockNodeCommand(statusBar.isBossKeyActive(), readConfig().maskMode, hasNodeTarget(node))) {
           logger.info("专注/简洁展示模式激活期间拒绝修改状态栏轮播（老板键/打码守卫已生效）");
           return;
         }
@@ -439,7 +457,7 @@ export function registerCommands(
     vscode.commands.registerCommand(
       "marketlens.setAlias",
       async (node?: StockItem) => {
-        if (blockNodeCommand(statusBar.isBossKeyActive(), readConfig().maskMode, Boolean(node))) {
+        if (blockNodeCommand(statusBar.isBossKeyActive(), readConfig().maskMode, hasNodeTarget(node))) {
           logger.info("专注/简洁展示模式激活期间拒绝修改标的别名（老板键/打码守卫已生效）");
           return;
         }
@@ -451,8 +469,8 @@ export function registerCommands(
     vscode.commands.registerCommand(
       "marketlens.addCommonIndices",
       async () => {
-        if (!canEmitUserFeedback(statusBar.isBossKeyActive())) {
-          logger.info("专注模式激活期间拒绝添加大盘指数（老板键守卫已生效）");
+        if (isMasked()) {
+          logger.info("专注/简洁展示模式激活期间拒绝添加大盘指数（脱敏守卫已生效）");
           return;
         }
         await watchlistOps.addCommonIndices();
@@ -545,8 +563,8 @@ export function registerCommands(
 
     // 查看今日打新与申购日历
     vscode.commands.registerCommand("marketlens.checkTodayIpo", async () => {
-      if (!canEmitUserFeedback(statusBar.isBossKeyActive())) {
-        logger.info("专注模式激活期间拒绝查看今日申购（老板键守卫已生效）");
+      if (isMasked()) {
+        logger.info("专注/简洁展示模式激活期间拒绝查看今日申购（脱敏守卫已生效）");
         return;
       }
       await checkAndTriggerIpoReminder(
@@ -564,10 +582,11 @@ export function registerCommands(
       }
       const entries = scheduler.alertManager.getTodayAlertHistory();
       if (entries.length === 0) {
-        void vscode.window.showInformationMessage("今日暂无预警触发记录");
+        showInfoMessage("今日暂无预警触发记录");
         return;
       }
       const { formatAlertHistoryEntry } = await import("../services/alertManager.ts");
+      if (isMasked()) return;
       const items = entries.map((e) => {
         const { timeStr, typeLabel, valText } = formatAlertHistoryEntry(e);
         return {

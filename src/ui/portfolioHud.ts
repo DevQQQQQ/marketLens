@@ -41,6 +41,10 @@ export function setPortfolioHudContentProvider(
  */
 export function refreshPortfolioHudIfVisible(): void {
   if (!activeHud || !hudContentProvider) return;
+  if (isMasked()) {
+    closePortfolioHud();
+    return;
+  }
   try {
     activeHud.items = hudContentProvider();
   } catch (err) {

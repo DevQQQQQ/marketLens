@@ -16,9 +16,16 @@ async function main(): Promise<void> {
     const extensionDevelopmentPath = path.resolve(__dirname, "../../");
     const extensionTestsPath = path.resolve(__dirname, "./suite/index.js");
 
+    // 版本由环境变量 TEST_VSCODE_VERSION 控制：
+    //   缺省（本地）→ stable（最新稳定），保持原有行为；
+    //   CI 矩阵 → 同时跑 "stable" 与最低承诺版（engines.vscode ^1.85.0 的 1.85.0），
+    //   避免"只在最新版冒烟、最低承诺版从未被真实宿主加载"的测试盲区。
+    const version = process.env.TEST_VSCODE_VERSION ?? "stable";
+
     await runTests({
       extensionDevelopmentPath,
       extensionTestsPath,
+      version,
       // 无头 CI 下禁止 VS Code 联网同步/遥测等干扰；--disable-extensions 避免第三方扩展污染激活断言。
       launchArgs: ["--disable-extensions", "--disable-telemetry", "--no-sandbox"],
     });

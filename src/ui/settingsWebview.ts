@@ -8,8 +8,8 @@ import type { MarketItem, WatchlistConfig, GroupSortMode } from "../types/index.
 import { resolveItemDisplayName } from "../utils/displayName.ts";
 import { normalizeSymbolKey, stripMarketPrefix } from "../utils/symbolIdentity.ts";
 import { applyAlertRuleDelta, isDangerousConfigKey, sanitizeWatchlist } from "../utils/configSanitize.ts";
-import { mutateAlerts } from "../utils/alertsWrite.ts";
-import { mutateWatchlist } from "../utils/watchlistWrite.ts";
+import { mutateAlerts, runExclusiveAlertsWrite } from "../utils/alertsWrite.ts";
+import { mutateWatchlist, runExclusiveWatchlistWrite } from "../utils/watchlistWrite.ts";
 import {
   readConfig,
   persistProxyToAllSections,
@@ -20,7 +20,7 @@ import {
   DEFAULT_GROUP_NAMES,
 } from "../utils/config.ts";
 import { exportSettingsToFile, importSettingsFromFile } from "../utils/backupHelper.ts";
-import { isMasked, maskIfNeeded, showInfoMessage } from "../utils/feedback.ts";
+import { isMasked, isBossKeyActive, maskIfNeeded, maskNumbers, showInfoMessage } from "../utils/feedback.ts";
 
 const GLOBAL_CONFIG_KEYS = [
   "proxyPort",
@@ -161,13 +161,44 @@ export function coerceConfigValue(key: string, raw: unknown): CoercedConfigValue
   return { ok: false };
 }
 
-function isAllowedUrl(urlString: string): boolean {
+const ALLOWED_EXTERNAL_HOSTS = new Set(["github.com", "t.me"]);
+const ALLOWED_KEYBINDING_QUERIES = new Set([
+  "marketlens",
+  "marketlens.toggleMask",
+  "marketlens.toggleColorNeutral",
+]);
+
+/** 外链只允许面板自带按钮的目标主机：Webview 消息可被任意脚本伪造，任意 URL 等于数据外带通道。 */
+function isAllowedUrl(urlString: unknown): urlString is string {
+  if (typeof urlString !== "string" || urlString.length === 0 || urlString.length > 2048) {
+    return false;
+  }
   try {
     const parsed = new URL(urlString);
-    return parsed.protocol === "http:" || parsed.protocol === "https:";
+    return (
+      parsed.protocol === "https:" &&
+      ALLOWED_EXTERNAL_HOSTS.has(parsed.hostname) &&
+      !parsed.username &&
+      !parsed.password
+    );
   } catch {
     return false;
   }
+}
+
+/** 警告弹窗统一出口：老板键静默，简洁模式正文打码（与 feedback 的信息出口同口径）。 */
+async function showMaskedWarning(
+  message: string,
+  options?: vscode.MessageOptions,
+  ...items: string[]
+): Promise<string | undefined> {
+  if (isBossKeyActive()) {
+    return undefined;
+  }
+  const text = isMasked() ? maskNumbers(message) : message;
+  return options
+    ? await vscode.window.showWarningMessage(text, options, ...items)
+    : await vscode.window.showWarningMessage(text, ...items);
 }
 
 /**
@@ -218,6 +249,16 @@ export class SettingsWebviewPanel {
   private readonly _panel: vscode.WebviewPanel;
   private readonly _version: string;
   private _disposables: vscode.Disposable[] = [];
+  // 普通设置写入串行链：与 alerts/watchlist 同理，多条 updateSetting 并发会在 await 处交错，
+  // 后落盘的旧值覆盖新值；detectProxy 与 restoreDefaults 的配置写也走同一条链。
+  private static settingWriteChain: Promise<void> = Promise.resolve();
+
+  private static enqueueSettingWrite(task: () => Promise<void>): Promise<void> {
+    const run = SettingsWebviewPanel.settingWriteChain.catch(() => undefined).then(task);
+    // 链本身永不 reject，单次失败不毒化后续写入；失败已在 task 内处理并回滚
+    SettingsWebviewPanel.settingWriteChain = run.catch(() => undefined);
+    return run;
+  }
   // alerts 增量写入串行链：onDidReceiveMessage 不等待上一条 async 处理器完成，
   // 两条快速预警消息会在 await cfg.update 处交错，后读磁盘缺前一条规则导致后写覆盖前写
   public static createOrShow(_extensionUri: vscode.Uri, version?: string) {
@@ -267,134 +308,56 @@ export class SettingsWebviewPanel {
             this.sendCurrentSettings();
             break;
           case "updateSetting":
-            if (message.key && ALLOWED_CONFIG_KEYS.has(message.key)) {
-              // 内存镜像与磁盘写入必须消费同一份已消毒值：否则「内存已纠偏、settings.json
-              // 仍是非法值」会在重启后绕过所有运行时消毒（见 coerceConfigValue 注释）。
-              const coerced = coerceConfigValue(message.key, message.value);
-              if (!coerced.ok) {
-                logger.warn(`拦截到类型或取值非法的设置项写入: ${message.key}`);
-                break;
-              }
-              const value = coerced.value;
-
-              // 代理地址的远程不安全协议校验（S-3 / P-1）：远程 https://、socks:// 或带认证的
-              // http:// 在规范化出口抛 ProxyUrlValidationError，此处明确拒绝——不更新内存、不落盘，
-              // 并提示用户改用本地代理或 HTTP/Mixed 地址，绝不静默降级为明文 HTTP 代理。
-              if (message.key === "proxyUrl" || message.key.endsWith(".proxyUrl")) {
-                if (typeof value === "string" && value.trim() !== "") {
-                  try {
-                    validateAndNormalizeProxyUrl(value);
-                  } catch (err) {
-                    if (err instanceof ProxyUrlValidationError) {
-                      void vscode.window.showWarningMessage(err.message);
-                      break;
-                    }
-                    throw err;
-                  }
-                }
-              }
-
-              // 1. 立即同步触发内存配置更新（0ms 响应，立即刷新状态栏与看板，无需等待磁盘写入）
-              try {
-                SettingsWebviewPanel.onDidUpdateSetting?.(message.key, value);
-              } catch (syncErr) {
-                logger.error(`即时内存配置更新异常: ${message.key}`, syncErr);
-              }
-
-              // 2. 异步持久化配置到 VS Code 配置（磁盘 I/O）
-              try {
-                const cfg = vscode.workspace.getConfiguration("marketlens");
-                if (message.key === "proxyPort") {
-                  resetProxyCache();
-                  const port = value as number;
-                  if (port >= 1 && port <= 65535) {
-                    const currentUrl = cfg.get<string>("proxyUrl") || DEFAULT_PROXY_URL;
-                    let pUrl = `http://127.0.0.1:${port}`;
-                    try {
-                      const parsed = new URL(currentUrl);
-                      parsed.port = String(port);
-                      pUrl = parsed.toString().replace(/\/$/, "");
-                    } catch (err) {
-                      logger.debug("[SettingsWebview] parse currentUrl failed", err);
-                    }
-                    await persistProxyToAllSections(cfg, pUrl, port);
-                    this.sendCurrentSettings();
-                  }
-                } else if (message.key === "proxyUrl") {
-                  resetProxyCache();
-                  // 与请求侧 parseProxy、备份导入共用同一规范化出口：
-                  // socks5://、纯端口、https:// 等异形输入必须先规整，否则内存段与磁盘段会写成两种形态。
-                  const normalizedProxyUrl = normalizeProxyInput(value);
-                  const pUrl =
-                    typeof normalizedProxyUrl === "string" && normalizedProxyUrl !== ""
-                      ? normalizedProxyUrl
-                      : DEFAULT_PROXY_URL;
-                  let port = DEFAULT_PROXY_PORT;
-                  try {
-                    const u = new URL(pUrl);
-                    if (u.port) port = parseInt(u.port, 10);
-                  } catch (err) {
-                    logger.debug("[SettingsWebview] parse proxyUrl port failed", err);
-                  }
-                  await persistProxyToAllSections(cfg, pUrl, port);
-                  this.sendCurrentSettings();
-                } else if (message.key === "statusBar.enabled") {
-                  const enableAll = value === true;
-                  await persistStatusBarToAllSections(cfg, enableAll);
-                  this.sendCurrentSettings();
-                } else if (SECTION_STATUS_BAR_KEYS.has(message.key)) {
-                  await persistSectionStatusBarAndRecompute(cfg, message.key, value === true);
-                  this.sendCurrentSettings();
-                } else if (message.key === "colorScheme") {
-                  await Promise.all([
-                    cfg.update("colorScheme", value, vscode.ConfigurationTarget.Global),
-                    cfg.update("colorNeutral", false, vscode.ConfigurationTarget.Global),
-                  ]);
-                  this.sendCurrentSettings();
-                } else if (message.key.endsWith(".proxyUrl")) {
-                  // 板块级代理地址与全局代理共用规范化出口，避免「同一次导入后各板块代理形态不一致」
-                  await cfg.update(
-                    message.key,
-                    normalizeProxyInput(value),
-                    vscode.ConfigurationTarget.Global
-                  );
-                } else {
-                  await cfg.update(message.key, value, vscode.ConfigurationTarget.Global);
-                }
-              } catch (err) {
-                logger.error(`更新设置项失败: ${message.key}`, err);
-              }
-            } else {
-              logger.warn(`拦截到未知或非法的设置项写入: ${message.key}`);
-            }
+            await SettingsWebviewPanel.enqueueSettingWrite(() => this.handleUpdateSetting(message));
             break;
           case "detectProxy": {
-            const port = await detectAvailablePort();
-            const url = port ? `http://127.0.0.1:${port}` : null;
-            if (port && url) {
-              const cfg = vscode.workspace.getConfiguration("marketlens");
-              await persistProxyToAllSections(cfg, url, port);
-              try {
-                SettingsWebviewPanel.onDidUpdateSetting?.("proxyPort", port);
-                SettingsWebviewPanel.onDidUpdateSetting?.("proxyUrl", url);
-              } catch (err) {
-                logger.warn("[SettingsWebview] notify proxy update failed", err);
+            const target =
+              typeof message.target === "string" && message.target.length <= 32
+                ? message.target
+                : "global";
+            await SettingsWebviewPanel.enqueueSettingWrite(async () => {
+              const port = await detectAvailablePort();
+              const url = port ? `http://127.0.0.1:${port}` : null;
+              if (port && url) {
+                // 与普通设置同序：内存先行、磁盘后落，失败回滚到磁盘现值
+                try {
+                  SettingsWebviewPanel.onDidUpdateSetting?.("proxyPort", port);
+                  SettingsWebviewPanel.onDidUpdateSetting?.("proxyUrl", url);
+                } catch (err) {
+                  logger.warn("[SettingsWebview] notify proxy update failed", err);
+                }
+                try {
+                  const cfg = vscode.workspace.getConfiguration("marketlens");
+                  await persistProxyToAllSections(cfg, url, port);
+                } catch (err) {
+                  logger.error("[SettingsWebview] detectProxy persist failed", err);
+                  this.rollbackSettingToDisk("proxyUrl");
+                }
               }
-            }
-            void this._panel.webview.postMessage({
-              command: "proxyDetected",
-              target: message.target,
-              port,
-              url,
+              void Promise.resolve(
+                this._panel.webview.postMessage({
+                  command: "proxyDetected",
+                  target,
+                  port,
+                  url: isMasked() ? null : url,
+                })
+              ).catch((err) => {
+                logger.debug("[SettingsWebview] postMessage proxyDetected failed", err);
+              });
             });
             break;
           }
-          case "openKeybindings":
+          case "openKeybindings": {
+            const query =
+              typeof message.query === "string" && ALLOWED_KEYBINDING_QUERIES.has(message.query)
+                ? message.query
+                : "marketlens";
             await vscode.commands.executeCommand(
               "workbench.action.openGlobalKeybindings",
-              message.query || "marketlens"
+              query
             );
             break;
+          }
           case "restoreDefaults":
             await SettingsWebviewPanel.restoreDefaults();
             break;
@@ -450,21 +413,26 @@ export class SettingsWebviewPanel {
             break;
           }
           case "clearAllAlerts": {
-            const confirm = await vscode.window.showWarningMessage(
+            if (isMasked()) {
+              break;
+            }
+            const confirm = await showMaskedWarning(
               "确定要清空当前所有自选标的的价格预警规则吗？",
               { modal: true },
               "确认清空",
               "取消"
             );
-            if (confirm === "确认清空") {
+            if (confirm === "确认清空" && !isMasked()) {
               try {
-                await mutateAlerts(() => {
+                // 整表清空走独占写：作废此前/期间排队的增量写，防清空后被旧规则复活
+                await runExclusiveAlertsWrite(async () => {
                   try {
                     SettingsWebviewPanel.onDidUpdateSetting?.("alerts", {});
                   } catch (err) {
                     logger.warn("[SettingsWebview] notify clearAllAlerts failed", err);
                   }
-                  return {};
+                  const cfg = vscode.workspace.getConfiguration("marketlens");
+                  await cfg.update("alerts", {}, vscode.ConfigurationTarget.Global);
                 });
                 this.sendCurrentSettings();
                 showInfoMessage("✅ 已清空所有价格预警规则");
@@ -475,18 +443,20 @@ export class SettingsWebviewPanel {
             break;
           }
           case "openExternal":
-            if (message.url && isAllowedUrl(message.url)) {
+            if (isAllowedUrl(message.url)) {
               await vscode.env.openExternal(vscode.Uri.parse(message.url));
             } else {
-              logger.warn(`拦截到非 HTTP/HTTPS 外部链接请求: ${describeForLog(String(message.url))}`);
+              logger.warn(`拦截到非白名单外部链接请求: ${describeForLog(String(message.url).slice(0, 256))}`);
             }
             break;
           case "updateHolding": {
             if (
               typeof message.group === "string" &&
               message.group.length > 0 &&
+              message.group.length <= 200 &&
               typeof message.symbol === "string" &&
-              message.symbol.length > 0
+              message.symbol.length > 0 &&
+              message.symbol.length <= 200
             ) {
               // 组名来自 webview 消息，属外部可控输入：`__proto__` 等危险键会命中原型链（P3-10）。
               if (isDangerousConfigKey(String(message.group))) {
@@ -530,7 +500,12 @@ export class SettingsWebviewPanel {
             break;
           }
           case "copyToClipboard":
-            if (message.text) {
+            if (
+              typeof message.text === "string" &&
+              message.text.length > 0 &&
+              message.text.length <= 4096 &&
+              !isMasked()
+            ) {
               await vscode.env.clipboard.writeText(message.text);
               // 剪贴板按用户意图写入原文，但回显是被动可见面：脱敏态下必须收敛内容
               showInfoMessage(`📋 已复制到剪贴板: ${maskIfNeeded(String(message.text))}`);
@@ -563,33 +538,186 @@ export class SettingsWebviewPanel {
     this.sendCurrentSettings();
   }
 
+  /** 普通设置写入（已在串行链内执行）：内存与磁盘消费同一份有效值，落盘失败回滚内存并重同步。 */
+  private async handleUpdateSetting(message: WebviewMessage): Promise<void> {
+    if (message.key && ALLOWED_CONFIG_KEYS.has(message.key)) {
+      // 内存镜像与磁盘写入必须消费同一份已消毒值：否则「内存已纠偏、settings.json
+      // 仍是非法值」会在重启后绕过所有运行时消毒（见 coerceConfigValue 注释）。
+      const coerced = coerceConfigValue(message.key, message.value);
+      if (!coerced.ok) {
+        logger.warn(`拦截到类型或取值非法的设置项写入: ${message.key}`);
+        return;
+      }
+      const value = coerced.value;
+
+      // 代理地址的远程不安全协议校验（S-3 / P-1）：远程 https://、socks:// 或带认证的
+      // http:// 在规范化出口抛 ProxyUrlValidationError，此处明确拒绝——不更新内存、不落盘，
+      // 并提示用户改用本地代理或 HTTP/Mixed 地址，绝不静默降级为明文 HTTP 代理。
+      if (message.key === "proxyUrl" || message.key.endsWith(".proxyUrl")) {
+        if (typeof value === "string" && value.trim() !== "") {
+          try {
+            validateAndNormalizeProxyUrl(value);
+          } catch (err) {
+            if (err instanceof ProxyUrlValidationError) {
+              void showMaskedWarning(err.message);
+              return;
+            }
+            throw err;
+          }
+        }
+      }
+
+      // 有效值先算清：内存与磁盘必须消费同一形态（代理规范化后），
+      // 旧实现内存收原始输入、磁盘写规范化值，两边长期不一致。
+      const cfg = vscode.workspace.getConfiguration("marketlens");
+      let effectiveValue: string | number | boolean = value;
+      let derivedProxyUrl: string | undefined;
+      if (message.key === "proxyUrl") {
+        const normalized = normalizeProxyInput(value);
+        effectiveValue =
+          typeof normalized === "string" && normalized !== "" ? normalized : DEFAULT_PROXY_URL;
+      } else if (message.key.endsWith(".proxyUrl")) {
+        effectiveValue = normalizeProxyInput(value) as string;
+      } else if (message.key === "proxyPort") {
+        const port = value as number;
+        derivedProxyUrl = `http://127.0.0.1:${port}`;
+        try {
+          const parsed = new URL(cfg.get<string>("proxyUrl") || DEFAULT_PROXY_URL);
+          parsed.port = String(port);
+          derivedProxyUrl = parsed.toString().replace(/\/$/, "");
+        } catch (err) {
+          logger.debug("[SettingsWebview] parse currentUrl failed", err);
+        }
+      }
+
+      // 1. 立即同步触发内存配置更新（0ms 响应，立即刷新状态栏与看板，无需等待磁盘写入）
+      try {
+        SettingsWebviewPanel.onDidUpdateSetting?.(message.key, effectiveValue);
+        if (derivedProxyUrl !== undefined) {
+          SettingsWebviewPanel.onDidUpdateSetting?.("proxyUrl", derivedProxyUrl);
+        }
+        if (message.key === "colorScheme") {
+          // 与磁盘侧一致：切配色方案同时关闭颜色脱敏，内存侧不得漏通知
+          SettingsWebviewPanel.onDidUpdateSetting?.("colorNeutral", false);
+        }
+      } catch (syncErr) {
+        logger.error(`即时内存配置更新异常: ${message.key}`, syncErr);
+      }
+
+      // 2. 异步持久化配置到 VS Code 配置（磁盘 I/O）
+      try {
+        if (message.key === "proxyPort") {
+          resetProxyCache();
+          const port = value as number;
+          if (port >= 1 && port <= 65535 && derivedProxyUrl !== undefined) {
+            await persistProxyToAllSections(cfg, derivedProxyUrl, port);
+            this.sendCurrentSettings();
+          }
+        } else if (message.key === "proxyUrl") {
+          resetProxyCache();
+          const pUrl = effectiveValue as string;
+          let port = DEFAULT_PROXY_PORT;
+          try {
+            const u = new URL(pUrl);
+            if (u.port) port = parseInt(u.port, 10);
+          } catch (err) {
+            logger.debug("[SettingsWebview] parse proxyUrl port failed", err);
+          }
+          await persistProxyToAllSections(cfg, pUrl, port);
+          this.sendCurrentSettings();
+        } else if (message.key === "statusBar.enabled") {
+          const enableAll = value === true;
+          await persistStatusBarToAllSections(cfg, enableAll);
+          this.sendCurrentSettings();
+        } else if (SECTION_STATUS_BAR_KEYS.has(message.key)) {
+          await persistSectionStatusBarAndRecompute(cfg, message.key, value === true);
+          this.sendCurrentSettings();
+        } else if (message.key === "colorScheme") {
+          // 顺序写而非 Promise.all：任一失败时已写部分可被回滚逻辑按磁盘现值对齐
+          await cfg.update("colorScheme", effectiveValue, vscode.ConfigurationTarget.Global);
+          await cfg.update("colorNeutral", false, vscode.ConfigurationTarget.Global);
+          this.sendCurrentSettings();
+        } else if (message.key.endsWith(".proxyUrl")) {
+          // 板块级代理地址与全局代理共用规范化出口，避免「同一次导入后各板块代理形态不一致」
+          await cfg.update(message.key, effectiveValue, vscode.ConfigurationTarget.Global);
+        } else {
+          await cfg.update(message.key, effectiveValue, vscode.ConfigurationTarget.Global);
+        }
+      } catch (err) {
+        logger.error(`更新设置项失败: ${message.key}`, err);
+        this.rollbackSettingToDisk(message.key);
+      }
+    } else {
+      logger.warn(`拦截到未知或非法的设置项写入: ${describeForLog(String(message.key).slice(0, 64))}`);
+    }
+    return;
+  }
+
+  /** 落盘失败后把内存镜像拉回磁盘现值，避免内存/磁盘/面板三方不一致到下次重启。 */
+  private rollbackSettingToDisk(key: string): void {
+    try {
+      const cfg = vscode.workspace.getConfiguration("marketlens");
+      const notify = (k: string, v: unknown) => {
+        try {
+          SettingsWebviewPanel.onDidUpdateSetting?.(k, v);
+        } catch (err) {
+          logger.warn("[SettingsWebview] rollback notify failed", err);
+        }
+      };
+      if (key === "proxyPort" || key === "proxyUrl") {
+        notify("proxyUrl", cfg.get<string>("proxyUrl") || DEFAULT_PROXY_URL);
+        notify("proxyPort", cfg.get<number>("proxyPort") || DEFAULT_PROXY_PORT);
+      } else if (key === "colorScheme") {
+        notify("colorScheme", cfg.get<string>("colorScheme"));
+        notify("colorNeutral", cfg.get<boolean>("colorNeutral"));
+      } else {
+        notify(key, cfg.get(key));
+      }
+    } catch (err) {
+      logger.warn("[SettingsWebview] rollback read failed", err);
+    }
+    this.sendCurrentSettings();
+  }
+
   public static async restoreDefaults(): Promise<boolean> {
     // 守卫下沉（AGENTS.md §5.4）：本方法可由命令面板直达，简洁展示模式与老板键激活时
     // 既不能弹出 modal 确认框（文案自曝插件名），也不能执行破坏性重置。
     if (isMasked()) {
       return false;
     }
-    const confirm = await vscode.window.showWarningMessage(
+    const confirm = await showMaskedWarning(
       "确定要将 MarketLens 恢复为出厂默认设置吗？\n所有自选标的列表将重置为初始预设（基金/A股/港股/美股/加密货币各 5 只 + Alpha 示例 1 只，共 26 个标的），所有价格预警规则与自定义配置也将全部还原。",
       { modal: true },
       "确认恢复",
       "取消"
     );
-    if (confirm !== "确认恢复") {
+    if (confirm !== "确认恢复" || isMasked()) {
       return false;
     }
 
     const cfg = vscode.workspace.getConfiguration("marketlens");
-    const keys = Array.from(ALLOWED_CONFIG_KEYS);
+    const keys = ["watchlist", "alerts", ...Array.from(ALLOWED_CONFIG_KEYS)];
+    const failedKeys: string[] = [];
 
     // 1. 先清空磁盘配置（watchlist、alerts 及所有公开配置项），再通知内存层重读；
     //    否则 extension.ts 在 onDidUpdateSetting("restoreDefaults") 中调用 readConfig()
     //    时会读到尚未清空的旧配置，导致状态栏与侧边栏先用旧配置闪现一帧。
-    await Promise.all([
-      cfg.update("watchlist", undefined, vscode.ConfigurationTarget.Global),
-      cfg.update("alerts", undefined, vscode.ConfigurationTarget.Global),
-      ...keys.map((k) => cfg.update(k, undefined, vscode.ConfigurationTarget.Global)),
-    ]);
+    //    顺序逐个写并收集失败：Promise.all 并发清空时任一失败都会留下半套配置且无从知晓。
+    await SettingsWebviewPanel.enqueueSettingWrite(async () => {
+      // watchlist/alerts 整表重置走双独占写：排队中的增量写一律作废，防恢复后复活旧数据
+      await runExclusiveWatchlistWrite(() =>
+        runExclusiveAlertsWrite(async () => {
+          for (const k of keys) {
+            try {
+              await cfg.update(k, undefined, vscode.ConfigurationTarget.Global);
+            } catch (err) {
+              failedKeys.push(k);
+              logger.error(`[SettingsWebview] restoreDefaults 清空失败: ${k}`, err);
+            }
+          }
+        })
+      );
+    });
 
     // 2. 同步重置内存状态（清空树节点 🔔 图标、冷却记录与排序缓存并按默认配置重绘）
     try {
@@ -605,6 +733,12 @@ export class SettingsWebviewPanel {
     // 触发全局强制刷新全部最新行情
     await vscode.commands.executeCommand("marketlens.refresh");
 
+    if (failedKeys.length > 0) {
+      void showMaskedWarning(
+        `恢复默认设置未完全成功：${failedKeys.length} 项配置清空失败（${failedKeys.join("、")}），其余已还原。请检查 settings.json 是否可写后重试。`
+      );
+      return false;
+    }
     showInfoMessage("✅ MarketLens 已成功恢复为出厂默认设置（价格预警与自选列表均已还原初始状态）！");
     return true;
   }
@@ -614,13 +748,13 @@ export class SettingsWebviewPanel {
     if (isMasked()) {
       return false;
     }
-    const confirm = await vscode.window.showWarningMessage(
+    const confirm = await showMaskedWarning(
       "确定要一键清空当前所有自选标的吗？\n清空后自选列表将变为空白（保留板块分类），方便您从零开始自由添加喜欢的资产。\n（注：您后续仍可随时通过【恢复出厂默认设置】重新找回系统预设标的）",
       { modal: true },
       "确认清空",
       "取消"
     );
-    if (confirm !== "确认清空") {
+    if (confirm !== "确认清空" || isMasked()) {
       return false;
     }
 
@@ -645,7 +779,12 @@ export class SettingsWebviewPanel {
       logger.warn("[SettingsWebview] notify clearWatchlist failed", err);
     }
 
-    await cfg.update("watchlist", emptyWatchlist, vscode.ConfigurationTarget.Global);
+    await SettingsWebviewPanel.enqueueSettingWrite(async () => {
+      // 整表清空走独占写：作废排队中的增量写，防清空后旧标的复活
+      await runExclusiveWatchlistWrite(async () => {
+        await cfg.update("watchlist", emptyWatchlist, vscode.ConfigurationTarget.Global);
+      });
+    });
 
     // 触发全局强制刷新
     await vscode.commands.executeCommand("marketlens.refresh");
@@ -676,16 +815,22 @@ export class SettingsWebviewPanel {
 
   private _getCurrentSettingsData() {
     const config = readConfig();
+    const masked = isMasked();
 
     // 解析当前生效的统一代理端口与地址（优先尊重用户配置的自定义代理地址）
     const cachedPort = getCachedWorkingPort();
-    const effectivePort = config.proxyPort || cachedPort || DEFAULT_PROXY_PORT;
-    const proxyUrl = config.proxyUrl || (cachedPort ? `http://127.0.0.1:${cachedPort}` : DEFAULT_PROXY_URL);
+    const effectivePort = masked
+      ? DEFAULT_PROXY_PORT
+      : config.proxyPort || cachedPort || DEFAULT_PROXY_PORT;
+    const proxyUrl = masked
+      ? "****"
+      : config.proxyUrl || (cachedPort ? `http://127.0.0.1:${cachedPort}` : DEFAULT_PROXY_URL);
 
     return {
       autoRefresh:              config.autoRefresh,
       refreshInterval:          config.refreshInterval,
       maskMode:                 config.maskMode,
+      masked,
       colorNeutral:             config.colorNeutral,
       colorScheme:              config.colorScheme,
       // 总控开关直接采用全局 statusBar.enabled 语义（未显式关闭即为开启）。
@@ -721,7 +866,7 @@ export class SettingsWebviewPanel {
       alphaEnabled:             config.alpha.enabled,
       alphaStatusBar:           config.alpha.statusBar,
       alphaNetworkMode:         config.alpha.networkMode,
-      alerts:                   config.alerts || {},
+      alerts:                   masked ? {} : config.alerts || {},
       alertNotificationMode:    config.alertNotificationMode,
       alertCooldownMinutes:     config.alertCooldownMinutes,
       autoVolatilityAlert:      config.autoVolatilityAlert ?? true,
@@ -731,7 +876,7 @@ export class SettingsWebviewPanel {
       ipoReminderIncludeHkShare: config.ipoReminder?.includeHkShare ?? true,
       portfolioBaseCurrency:    config.portfolio?.baseCurrency ?? "CNY",
       portfolioSidebarSummaryEnabled: config.portfolio?.sidebarSummaryEnabled ?? true,
-      watchlist:                (() => {
+      watchlist:                masked ? {} : (() => {
         const rawWatchlist = config.watchlist || {};
         const quoteCache = SettingsWebviewPanel.getQuoteCache?.();
         const resolvedWatchlist: WatchlistConfig = {};
@@ -765,7 +910,9 @@ export class SettingsWebviewPanel {
   public sendCurrentSettings(): void {
     if (this._panel && this._panel.webview) {
       const data = this._getCurrentSettingsData();
-      void this._panel.webview.postMessage({ command: "initSettings", data });
+      void Promise.resolve(this._panel.webview.postMessage({ command: "initSettings", data })).catch((err) => {
+        logger.debug("[SettingsWebview] postMessage initSettings failed", err);
+      });
     }
   }
 

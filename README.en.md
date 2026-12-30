@@ -8,7 +8,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/VS_Code-^1.85.0-007ACC?logo=visualstudiocode" alt="VS Code Version">
   <img src="https://img.shields.io/badge/License-MIT-green.svg" alt="License">
-  <img src="https://img.shields.io/badge/Release-v1.4.6-blue.svg" alt="Version">
+  <img src="https://img.shields.io/badge/Release-v1.4.7-blue.svg" alt="Version">
   <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-orange" alt="Platform">
 </p>
 
@@ -24,7 +24,7 @@ As developers, while focusing on writing code, we often need to keep an eye on o
 - ⛏️ **Mainstream Crypto & Mining Coins**: Enter standard symbols like `BTCUSDT` for Binance, or add mineable coins via `safetrade:pearlusdt` or SafeTrade pair URLs such as `https://safetrade.com/exchange/PEARL-USDT` (no API key required, transparent proxy compatible).
 - 📡 **Full Data Traceability**: Hover over any watch item to view its explicit data source (`SafeTrade` / `Binance` / `DexScreener` / `Tencent Finance`) and second-level fresh timestamp.
 - 🎯 **Trading Day IPO & Subscription Calendar**: Intelligent reminders for today's A-share IPOs, convertible bonds, and HK IPOs during trading hours, one-click copy to clipboard with zero-spam protection.
-- ⚡ **Market Panorama Center**: One-click instant dashboard across 6 market tabs (A-share 9-tier distribution histogram, sector/leader/ETF/crypto Squarified treemap, global macro indices, commodities & forex, Fear & Greed gauge).
+- ⚡ **Market Panorama Center**: One-click instant dashboard across 7 market tabs (A-share 9-tier distribution histogram, sector/leader/ETF/crypto Squarified treemap, global macro indices, commodities & forex, Fear & Greed gauge).
 - 🚀 **Smart Volatility & Limit-Up Broken Alerts**: Second-level tracking for A-share limit-up ceiling hits & broken rebounds, sliding-window rapid surge/plunge detection, and DEX 5m surges.
 - ⚡ **Price Alerts & Volatility Monitoring**: Real-time notifications for breaking upper resistance, falling below stop-loss, or sharp intraday swings—no need to stare at charts all day.
 - 🔍 **Smart Chinese & Pinyin Fuzzy Search**: Search stocks directly by name (e.g., "贵州茅台", "腾讯") or Pinyin acronym ("GZMT", "TC") without memorizing numeric codes.
@@ -113,7 +113,20 @@ Stay focused on your code without watching tickers constantly. Receive accurate,
 
 ---
 
-### 4. 💾 One-Click Configuration Export & Import (Backup & Sharing)
+### 4. ⚡ Market Panorama Center
+
+A one-stop macro overview and sentiment dashboard for developers. Open it via the `$(pulse)` pulse icon in the sidebar title bar or from the Command Palette:
+
+- **A-Share Breadth & Sentiment**: native SVG 9-tier distribution histogram, advance/decline ratio, total turnover of both exchanges, and Top 5 industry net inflow/outflow leaderboards;
+- **Real Limit-Up / Limit-Down Pools**: directly connected to Eastmoney's dedicated pools for accurate sealed limit-up and limit-down counts across SSE, SZSE and BSE;
+- **Native Squarified Treemap**: zero-dependency in-house layout that renders 80+ A-Share industry sectors, HK blue chips, Magnificent 7, popular ETFs and major crypto assets, weighted by turnover/market cap and colored by change;
+- **Global Macro, Commodities & FX**: Dow Jones, Nasdaq, S&P 500, Nikkei 225, Hang Seng Index, SSE Composite, NY Gold, WTI Crude and offshore CNY exchange rate in real time;
+- **Crypto Macro Sentiment**: Alternative.me Fear & Greed gauge (0–100) with 7-day comparison and Binance 24h spot Top 5 gainers/losers;
+- **Lightweight Standalone HUD**: lazy-loaded with a 7-tab skeleton; polling stops as soon as the panel is closed (zero background cost), and it auto-closes with the boss key for privacy.
+
+---
+
+### 5. 💾 One-Click Configuration Export & Import (Backup & Sharing)
 
 - **📤 One-Click Backup Export (JSON)**:
     - Export all active watchlist symbols (Funds, A-Shares, HK Stocks, US Stocks, Binance, Alpha), custom aliases, reordered positions, price alert rules, and personal preferences into a standard JSON backup file;
@@ -126,7 +139,7 @@ Stay focused on your code without watching tickers constantly. Receive accurate,
 
 ---
 
-### 5. 🔀 Flexible Reordering, Multi-Dimensional Sorting & Custom Aliases
+### 6. 🔀 Flexible Reordering, Multi-Dimensional Sorting & Custom Aliases
 
 - **Multi-Select Batch Drag & Drop**:
     - Hold `Shift` (range selection) or `Ctrl` / `Cmd` (discrete selection) to select multiple symbols;
@@ -148,7 +161,7 @@ Stay focused on your code without watching tickers constantly. Receive accurate,
 
 ---
 
-### 6. 💼 Portfolio Cost & Real-Time Floating P&L
+### 7. 💼 Portfolio Cost & Real-Time Floating P&L
 
 - **Cost Price & Holding Quantity Entry**:
     - Configure holding cost price and position quantity for any watched asset (supports share counts, token balances, and fractional decimals);
@@ -164,7 +177,7 @@ Stay focused on your code without watching tickers constantly. Receive accurate,
 
 ---
 
-### 7. 📈 One-Click Global Market Benchmark Indices Import
+### 8. 📈 One-Click Global Market Benchmark Indices Import
 
 - **One-Click Benchmark Aggregation**:
     - Aggregates core benchmarks across A-Shares (SSE Index `sh000001`, SZSE Component `sz399001`, ChiNext `sz399006`), HK Stocks (Hang Seng Index `hkHSI`, Hang Seng TECH `hkHSTECH`), US Stocks (Nasdaq `.IXIC`, S&P 500 `.INX`, Dow Jones `.DJI`), and Crypto (Bitcoin `BTCUSDT`);
@@ -175,7 +188,7 @@ Stay focused on your code without watching tickers constantly. Receive accurate,
 
 ---
 
-### 8. 📊 Smooth Status Bar Carousel
+### 9. 📊 Smooth Status Bar Carousel
 
 - **Seamless Scrolling**: Quote fetching is decoupled from the carousel timer, preventing stuttering and resets;
 - **Global Status Bar Switch**: Toggle the status bar ticker on or off globally under General Settings;
@@ -203,7 +216,7 @@ Stay focused on your code without watching tickers constantly. Receive accurate,
 
 ---
 
-### 9. 🕶️ Stealth Productivity & Privacy Features
+### 10. 🕶️ Stealth Productivity & Privacy Features
 
 - 🕶️ **Boss Key Instant Hide / Restore (`Ctrl + Alt + M`)**:
     - Instantly hides the sidebar watchlist, empties the status bar ticker, and closes the settings panel;
@@ -221,7 +234,7 @@ Stay focused on your code without watching tickers constantly. Receive accurate,
 
 ---
 
-### 10. 🧹 Active-Set Pruning & Dynamic Memory Reclamation
+### 11. 🧹 Active-Set Pruning & Dynamic Memory Reclamation
 
 - **Zero Memory Leaks**:
     - Traditional extensions often retain dead cache entries and active timers after symbols are deleted;
@@ -230,7 +243,7 @@ Stay focused on your code without watching tickers constantly. Receive accurate,
 
 ---
 
-### 11. 🛡️ Network Architecture, Sources & Privacy
+### 12. 🛡️ Network Architecture, Sources & Privacy
 
 Designed for corporate network environments with firewall audits, DPI, and DNS logging:
 
@@ -262,7 +275,7 @@ Designed for corporate network environments with firewall audits, DPI, and DNS l
 
 ---
 
-### 12. ⚙️ Dedicated Graphical Settings Panel
+### 13. ⚙️ Dedicated Graphical Settings Panel
 
 Click the **`⚙️`** gear icon at the top of the watchlist sidebar to open the modern Webview configuration panel:
 

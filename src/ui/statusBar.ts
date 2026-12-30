@@ -143,6 +143,8 @@ export class StatusBar implements vscode.Disposable {
   private colorScheme: "greenUpRedDown" | "redUpGreenDown";
   private bossKeyActive = false;
   private compactMode = false;
+  /** hide() 显式隐藏后为 true：闪光/轮播不得自行把状态栏重新 show 出来 */
+  private barHidden = false;
   private lastFetchTimestamp: number | undefined;
 
   // 网络退避状态（用于状态栏 Tooltip 提示）
@@ -172,9 +174,17 @@ export class StatusBar implements vscode.Disposable {
       vscode.StatusBarAlignment.Left,
       100
     );
-    this.barItem.command = "marketlens.watchlist.focus";
-    this.barItem.text    = "$(graph-line) MarketLens…";
-    this.barItem.show();
+    if (this.maskMode) {
+      // 初始即脱敏时不得先闪现插件名再等首轮渲染收敛
+      this.barItem.command = undefined;
+      this.barItem.text = "";
+      this.barItem.tooltip = undefined;
+      this.barItem.hide();
+    } else {
+      this.barItem.command = "marketlens.watchlist.focus";
+      this.barItem.text    = "$(graph-line) MarketLens…";
+      this.barItem.show();
+    }
 
     // 2. 持仓盈亏独立轮播条 (priority 99，自然排列在行情条右侧)
     this.holdingBarItem = vscode.window.createStatusBarItem(
@@ -384,6 +394,7 @@ export class StatusBar implements vscode.Disposable {
 
   /** 显示状态栏 */
   show(): void {
+    this.barHidden = false;
     if (!this.bossKeyActive && this.quotes.length > 0) {
       this.barItem.show();
       this.render();
@@ -399,6 +410,8 @@ export class StatusBar implements vscode.Disposable {
 
   /** 隐藏状态栏 */
   hide(): void {
+    this.barHidden = true;
+    this.cancelFlashAlert();
     this.barItem.hide();
     // 行情轮播定时器与持仓轮播一样必须在此停掉：否则 hide() 后定时器仍在跑，
     // 每帧还会把已隐藏的 barItem 重新 show 出来（render() 里会 show），
@@ -411,6 +424,9 @@ export class StatusBar implements vscode.Disposable {
   /** 切换伪装模式 */
   setMaskMode(enabled: boolean): void {
     this.maskMode = enabled;
+    if (this.maskMode) {
+      this.cancelFlashAlert();
+    }
     // 这里是 maskMode 的唯一写入口（命令 / 设置面板 / 配置变更最终都落到这里）：
     // 脱敏激活时必须同步收掉已打开的总账 HUD 与行情中心，否则真实财务数据会残留在屏幕上。
     // 行情中心没有任何脱敏渲染能力（面板打开后数据不会随 maskMode 重绘），只能整块关闭。
@@ -470,6 +486,7 @@ export class StatusBar implements vscode.Disposable {
       MarketPanoramaWebviewPanel.closeIfVisible();
     }
     if (this.bossKeyActive) {
+      this.cancelFlashAlert();
       this.stopCarousel();
       this.stopHoldingCarousel();
       this.barItem.text = "";
@@ -568,6 +585,10 @@ export class StatusBar implements vscode.Disposable {
   }
 
   private render(): void {
+    if (this.barHidden) {
+      this.barItem.hide();
+      return;
+    }
     if (this.bossKeyActive || this.quotes.length === 0) {
       this.barItem.text = "";
       this.barItem.tooltip = undefined;
@@ -713,9 +734,18 @@ export class StatusBar implements vscode.Disposable {
   /**
    * 临时高亮展示预警信息，并在指定时长后恢复日常轮播
    */
+  /** 取消预警闪光并复位点击命令（hide/脱敏/老板键共用，防定时器到期后状态栏自行重现）。 */
+  private cancelFlashAlert(): void {
+    if (this.flashAlertTimer !== undefined) {
+      clearTimeout(this.flashAlertTimer);
+      this.flashAlertTimer = undefined;
+    }
+    this.barItem.command = "marketlens.watchlist.focus";
+  }
+
   flashAlert(text: string, durationMs: number = 15000): void {
     // 简洁展示模式 / 老板键激活期间：预警闪光会顶掉伪装文本并暴露真实行情，必须静默拒绝。
-    if (this.displayMasked) {
+    if (this.displayMasked || this.barHidden) {
       return;
     }
     if (this.flashAlertTimer !== undefined) {
@@ -733,6 +763,11 @@ export class StatusBar implements vscode.Disposable {
 
     this.flashAlertTimer = setTimeout(() => {
       this.flashAlertTimer = undefined;
+      this.barItem.command = "marketlens.watchlist.focus";
+      if (this.barHidden || this.displayMasked) {
+        this.barItem.hide();
+        return;
+      }
       this.restartCarousel();
       this.render();
     }, durationMs);
@@ -985,10 +1020,7 @@ export class StatusBar implements vscode.Disposable {
     this.stopHoldingCarousel();
     closePortfolioHud();
     MarketPanoramaWebviewPanel.closeIfVisible();
-    if (this.flashAlertTimer !== undefined) {
-      clearTimeout(this.flashAlertTimer);
-      this.flashAlertTimer = undefined;
-    }
+    this.cancelFlashAlert();
     this.barItem.dispose();
     this.holdingBarItem.dispose();
   }

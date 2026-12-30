@@ -11,6 +11,7 @@ const path = require('node:path');
 
 const FORBIDDEN_FILE_NAMES = new Set([
 	'pnpm-lock.yaml',
+	'pnpm-workspace.yaml',
 	'package-lock.json',
 	'yarn.lock',
 	'npm-shrinkwrap.json',
@@ -36,6 +37,32 @@ const FORBIDDEN_DIRS = new Set([
 ]);
 
 const FORBIDDEN_EXTENSIONS = ['.map', '.vsix'];
+
+// VSIX 体积门禁（单位：字节）。
+// 硬红线：超过即 fail，阻断发布——MarketLens 历史约定安装包不超过 150 KB。
+// 软告警：超过仅 warn，提示余量收窄但不阻断——当前实测 ~140 KB，余量仅 ~10 KB，
+// 每加一个 Webview 功能就可能撞线，需提前预警。
+const SIZE_HARD_LIMIT_BYTES = 150_000;
+const SIZE_SOFT_WARN_BYTES = 145_000;
+
+// 单文件产物红线（字节）：生产构建的 dist/extension.js 不得超过该值。
+// VSIX 门禁只管压缩后的安装包体积，管不到解压后的单文件；两者是独立的红线。
+const DIST_HARD_LIMIT_BYTES = 450_000;
+
+/**
+ * 单文件产物体积判定：超限返回可读说明，未超限返回 null。
+ * 抽成纯函数便于单测覆盖，也避免把阈值散落在 CLI 主流程里。
+ */
+function findDistSizeViolation(sizeBytes) {
+	if (typeof sizeBytes !== 'number' || !Number.isFinite(sizeBytes) || sizeBytes < 0) {
+		return null;
+	}
+	if (sizeBytes <= DIST_HARD_LIMIT_BYTES) {
+		return null;
+	}
+	const kb = (sizeBytes / 1024).toFixed(2);
+	return `dist/extension.js ${kb} KB（${sizeBytes} 字节）超过单文件红线 ${DIST_HARD_LIMIT_BYTES} 字节`;
+}
 
 /**
  * 只读解析 zip 中央目录，返回全部条目名（不解压数据）。
@@ -132,11 +159,40 @@ if (require.main === module) {
 			process.exit(1);
 		}
 
-		console.log(`[MarketLens] ✅ VSIX 内容检查通过：${path.basename(vsixPath)}（${entryNames.length} 个条目，无非发布资产）`);
+		// 体积门禁：软告警只提示余量收窄，硬红线才阻断发布。
+		const sizeBytes = fs.statSync(vsixPath).size;
+		const sizeKb = (sizeBytes / 1024).toFixed(2);
+		if (sizeBytes > SIZE_HARD_LIMIT_BYTES) {
+			console.error(`[MarketLens] ❌ VSIX 体积 ${sizeKb} KB 超过硬红线 ${Math.round(SIZE_HARD_LIMIT_BYTES / 1024)} KB，阻断发布。`);
+			process.exit(1);
+		}
+		if (sizeBytes > SIZE_SOFT_WARN_BYTES) {
+			console.warn(`[MarketLens] ⚠️ VSIX 体积 ${sizeKb} KB 已逼近硬红线（软告警线 ${Math.round(SIZE_SOFT_WARN_BYTES / 1024)} KB），余量仅 ${(SIZE_HARD_LIMIT_BYTES - sizeBytes) / 1024} KB。`);
+		}
+
+		// 单文件体积门禁：仅在 dist 已构建时校验（check:vsix 允许在未构建的机器上单独跑）
+		const distPath = path.join(rootDir, 'dist', 'extension.js');
+		if (fs.existsSync(distPath)) {
+			const distViolation = findDistSizeViolation(fs.statSync(distPath).size);
+			if (distViolation) {
+				console.error(`[MarketLens] ❌ ${distViolation}，阻断发布。`);
+				process.exit(1);
+			}
+			console.log(`[MarketLens] ✅ 单文件体积检查通过：dist/extension.js ${(fs.statSync(distPath).size / 1024).toFixed(2)} KB（红线 ${DIST_HARD_LIMIT_BYTES} 字节）`);
+		} else {
+			console.warn('[MarketLens] ⚠ 未找到 dist/extension.js，跳过单文件体积检查（请先执行 npm run build）。');
+		}
+
+		console.log(`[MarketLens] ✅ VSIX 内容检查通过：${path.basename(vsixPath)}（${entryNames.length} 个条目，${sizeKb} KB，无非发布资产）`);
 	} catch (err) {
 		console.error('[MarketLens] ❌ VSIX 内容检查异常：', err);
 		process.exit(1);
 	}
 }
 
-module.exports = { readZipEntryNames, findForbiddenEntries };
+module.exports = {
+	readZipEntryNames,
+	findForbiddenEntries,
+	findDistSizeViolation,
+	DIST_HARD_LIMIT_BYTES,
+};

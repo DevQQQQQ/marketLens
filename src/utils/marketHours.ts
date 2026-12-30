@@ -39,10 +39,11 @@ const zonedTimePartsCache = new WeakMap<Intl.DateTimeFormat, { minuteKey: number
 const zonedDateStringCache = new WeakMap<Intl.DateTimeFormat, { minuteKey: number; value: string }>();
 
 export function getZonedTimeParts(formatter: Intl.DateTimeFormat, date: Date = new Date()): { day: number; totalMinutes: number } {
+  if (!date || !Number.isFinite(date.getTime())) return { day: 0, totalMinutes: 0 };
   const minuteKey = Math.floor(date.getTime() / 60000);
   const cached = zonedTimePartsCache.get(formatter);
   if (cached && cached.minuteKey === minuteKey) {
-    return cached.value;
+    return { ...cached.value };
   }
   const parts = formatter.formatToParts(date);
   let weekdayStr = "";
@@ -61,7 +62,7 @@ export function getZonedTimeParts(formatter: Intl.DateTimeFormat, date: Date = n
   const day = WEEKDAY_MAP[weekdayStr] ?? 0;
   const value = { day, totalMinutes: hour * 60 + minute };
   zonedTimePartsCache.set(formatter, { minuteKey, value });
-  return value;
+  return { ...value };
 }
 
 export const beijingDateFormatter = new Intl.DateTimeFormat("en-US", {
@@ -79,6 +80,7 @@ export const newYorkDateFormatter = new Intl.DateTimeFormat("en-US", {
 });
 
 export function getZonedDateString(formatter: Intl.DateTimeFormat, date: Date = new Date()): string {
+  if (!date || !Number.isFinite(date.getTime())) return "";
   const minuteKey = Math.floor(date.getTime() / 60000);
   const cached = zonedDateStringCache.get(formatter);
   if (cached && cached.minuteKey === minuteKey) {

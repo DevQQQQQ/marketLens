@@ -27,10 +27,11 @@ import { SECTION_DEFAULT_GROUP_NAMES } from "../utils/config.ts";
  * - 1e-8 ~ 1: 展开最多 8 位小数并修剪多余尾零（保证至少2位小数），例如 $0.4715, $0.00009045
  * - < 1e-8: 极微小价格回退科学计数法
  */
-export function formatPrice(price: number, currency: NonNullable<MarketItem["currency"]> = "USD"): string {
+export function formatPrice(price: number, currency?: MarketItem["currency"]): string {
   if (!Number.isFinite(price) || price === 0) return "0.00";
   const isCryptoQuote = currency === "BTC" || currency === "ETH";
-  let sym = "$";
+  // 计价未知（undefined）无货币符号，禁止冒充美元
+  let sym = currency ? "$" : "";
   if (currency === "CNY") sym = "¥";
   else if (currency === "HKD") sym = "HK$";
   else if (isCryptoQuote) sym = "";
@@ -53,7 +54,7 @@ export function formatPrice(price: number, currency: NonNullable<MarketItem["cur
 /**
  * 格式化大数值（成交量 / 成交额 / 流动性）
  */
-function formatLargeNumber(num: number | undefined, isVolume: boolean, currency: NonNullable<MarketItem["currency"]> = "USD"): string {
+function formatLargeNumber(num: number | undefined, isVolume: boolean, currency?: MarketItem["currency"]): string {
   if (num === undefined || num === 0) return "--";
 
   const isCryptoQuote = currency === "BTC" || currency === "ETH";
@@ -61,7 +62,7 @@ function formatLargeNumber(num: number | undefined, isVolume: boolean, currency:
   if (!isVolume) {
     if (currency === "CNY") prefix = "¥";
     else if (currency === "HKD") prefix = "HK$";
-    else if (!isCryptoQuote) prefix = "$";
+    else if (!isCryptoQuote && currency) prefix = "$";
   }
   const suffix = !isVolume && isCryptoQuote ? ` ${currency}` : "";
   const unit = isVolume ? (currency === "CNY" || currency === "HKD" ? "股" : "") : "";
@@ -110,6 +111,7 @@ export class GroupItem extends vscode.TreeItem {
   public autoCollapse: boolean;
   public isProxySuspended: boolean;
   public proxyUrlHint?: string | undefined;
+  private masked: boolean;
 
   constructor(
     groupName: string,
@@ -120,9 +122,11 @@ export class GroupItem extends vscode.TreeItem {
     collapseSessionTag: string = "",
     forceExpanded: boolean = false,
     isProxySuspended: boolean = false,
-    proxyUrlHint?: string
+    proxyUrlHint?: string,
+    masked: boolean = false
   ) {
-    super(groupName, vscode.TreeItemCollapsibleState.Expanded);
+    super(masked ? "****" : groupName, vscode.TreeItemCollapsibleState.Expanded);
+    this.masked = masked;
     this.groupName = groupName;
     this.children = children;
     this.sortMode = sortMode;
@@ -167,7 +171,19 @@ export class GroupItem extends vscode.TreeItem {
         : vscode.TreeItemCollapsibleState.Expanded;
   }
 
+  /** 脱敏态切换：分组名/数量/排序/代理信息一并收敛，真实 groupName 只留在内部字段供命令定位。 */
+  public setMasked(masked: boolean): void {
+    this.masked = masked;
+    this.label = masked ? "****" : this.groupName;
+    this.updateDescription();
+    this.updateAppearance();
+  }
+
   public updateDescription(): void {
+    if (this.masked) {
+      this.description = "(****)";
+      return;
+    }
     const sortSuffix =
       this.sortMode === "changeDesc"
         ? " · 涨幅"
@@ -184,15 +200,21 @@ export class GroupItem extends vscode.TreeItem {
   }
 
   public updateAppearance(): void {
+    if (this.masked) {
+      this.iconPath = new vscode.ThemeIcon("folder");
+      this.tooltip = MASKED_TOOLTIP_TEXT;
+      return;
+    }
     if (this.isProxySuspended) {
       this.iconPath = new vscode.ThemeIcon("debug-disconnect", new vscode.ThemeColor("charts.yellow"));
       const rawProxyStr = this.proxyUrlHint || `127.0.0.1:${DEFAULT_PROXY_PORT}`;
-      // 仅在地址携带 userinfo 时剥离凭据，无凭据时保持原有 Tooltip 显示格式不变
-      const proxyStr = rawProxyStr.includes("@") ? stripProxyCredentials(rawProxyStr) : rawProxyStr;
+      // 一律剥离凭据与查询串：stripProxyCredentials 只保留 origin，
+      // 查询参数里的 token 同样不得进 Tooltip（旧实现只在含 @ 时才剥离）。
+      const proxyStr = stripProxyCredentials(rawProxyStr) || "****";
       const md = new vscode.MarkdownString(
         `### ${escapeMarkdownInline(this.groupName)}\n\n` +
         `- **状态**：⚠️ 代理连接不可达，已自动暂停轮询\n` +
-        `- **当前配置**：\`${escapeMarkdownInline(proxyStr)}\`\n\n` +
+        `- **当前配置**：${toMarkdownCodeSpan(proxyStr)}\n\n` +
         `---\n\n` +
         `💡 **操作指引**：\n` +
         `1. 请确保本地代理客户端（如 Clash / v2rayN 等）已开启；\n` +
@@ -227,6 +249,8 @@ export class StockItem extends vscode.TreeItem {
   public item: MarketItem;
   public groupName: string;
   public readonly confSymbol: string;
+  /** 该条目在配置分组数组中的下标（-1=未知）；拖拽定位同组同代码多笔条目用 */
+  public readonly confIndex: number;
   public cost: number | undefined;
   public shares: number | undefined;
   public showInStatusBar: boolean | undefined;
@@ -245,12 +269,15 @@ export class StockItem extends vscode.TreeItem {
     cost?: number,
     shares?: number,
     showInStatusBar?: boolean,
-    alias?: string
+    alias?: string,
+    occurrence: number = 0,
+    confIndex: number = -1
   ) {
     super(resolveItemDisplayName(confName, confSymbol, item, alias), vscode.TreeItemCollapsibleState.None);
     this.item = item;
     this.groupName = groupName;
     this.confSymbol = confSymbol;
+    this.confIndex = confIndex;
     this.colorNeutral = colorNeutral;
     this.confName = confName;
     this.colorScheme = colorScheme;
@@ -258,7 +285,7 @@ export class StockItem extends vscode.TreeItem {
     this.shares = shares;
     this.showInStatusBar = showInStatusBar;
     this.alias = alias;
-    this.id = `${groupName}_${confSymbol}`;
+    this.id = occurrence > 0 ? `${groupName}_${confSymbol}#${occurrence}` : `${groupName}_${confSymbol}`;
     this.contextValue = "stockItem";
     this.alertRule = alertRule;
     this.refresh(item, maskMode, colorNeutral, alertRule, confName, colorScheme, cost, shares, showInStatusBar, alias);
@@ -269,35 +296,36 @@ export class StockItem extends vscode.TreeItem {
     item: MarketItem,
     maskMode: boolean,
     colorNeutral: boolean = false,
-    alertRule?: PriceAlertItem,
-    confName?: string,
+    // undefined = 未提供（保留现值）；null = 已删除/清空（必须清除旧值）
+    alertRule?: PriceAlertItem | null,
+    confName?: string | null,
     colorScheme?: ColorScheme,
-    cost?: number,
-    shares?: number,
-    showInStatusBar?: boolean,
-    alias?: string
+    cost?: number | null,
+    shares?: number | null,
+    showInStatusBar?: boolean | null,
+    alias?: string | null
   ): void {
     this.item = item;
     if (alertRule !== undefined) {
-      this.alertRule = alertRule;
+      this.alertRule = alertRule ?? undefined;
     }
     if (confName !== undefined) {
-      this.confName = confName;
+      this.confName = confName ?? undefined;
     }
     if (colorScheme !== undefined) {
       this.colorScheme = colorScheme;
     }
     if (cost !== undefined) {
-      this.cost = cost;
+      this.cost = cost ?? undefined;
     }
     if (shares !== undefined) {
-      this.shares = shares;
+      this.shares = shares ?? undefined;
     }
     if (showInStatusBar !== undefined) {
-      this.showInStatusBar = showInStatusBar;
+      this.showInStatusBar = showInStatusBar ?? undefined;
     }
     if (alias !== undefined) {
-      this.alias = alias;
+      this.alias = alias ?? undefined;
     }
     const currentAlert = this.alertRule;
     const hasAlert = !!(
@@ -601,7 +629,7 @@ export class StockItem extends vscode.TreeItem {
    */
   private _buildHoldingTooltipSection(
     item: MarketItem,
-    currency: NonNullable<MarketItem["currency"]>,
+    currency: MarketItem["currency"],
     currSym: string,
     currSuf: string
   ): string {
@@ -782,7 +810,7 @@ export class WatchlistProvider
   readonly dragMimeTypes = ["application/vnd.code.tree.marketlens.watchlist"];
 
   public onBatchReorderCallback?: (
-    items: Array<{ sourceGroup: string; sourceSymbol: string }>,
+    items: Array<{ sourceGroup: string; sourceSymbol: string; sourceIndex?: number }>,
     targetGroup: string,
     targetSymbol?: string
   ) => void | Promise<void>;
@@ -1020,7 +1048,7 @@ export class WatchlistProvider
     this.alertsConfig = alerts || {};
     for (const node of this.getAllUniqueNodes()) {
       const alertRule = this.getAlertRule(node.confSymbol, node.item);
-      node.refresh(node.item, this.isMasked(), this.colorNeutral, alertRule, undefined, this.colorScheme);
+      node.refresh(node.item, this.isMasked(), this.colorNeutral, alertRule ?? null, undefined, this.colorScheme);
     }
     this._onDidChangeTreeData.fire();
   }
@@ -1050,16 +1078,19 @@ export class WatchlistProvider
     treeDataTransfer: vscode.DataTransfer,
     _token: vscode.CancellationToken
   ): void | Thenable<void> {
+    if (this.isMasked()) {
+      return;
+    }
     const stockItems = source.filter(
       (item): item is StockItem => item instanceof StockItem
     );
     if (stockItems.length > 0) {
+      // 最小 payload：只带定位所需的分组与配置代码，不带名称/id 等不必要身份信息。
+      // 附带配置下标 sourceIndex 以区分同组同代码多笔条目（与视图排序无关）。
       const payload = stockItems.map((it) => ({
         groupName: it.groupName,
         confSymbol: it.confSymbol,
-        symbol: it.item?.symbol,
-        id: it.item?.id,
-        name: it.item?.name,
+        ...(it.confIndex >= 0 ? { sourceIndex: it.confIndex } : {}),
       }));
       treeDataTransfer.set(
         "application/vnd.code.tree.marketlens.watchlist",
@@ -1073,6 +1104,9 @@ export class WatchlistProvider
     dataTransfer: vscode.DataTransfer,
     _token: vscode.CancellationToken
   ): Promise<void> {
+    if (this.isMasked()) {
+      return;
+    }
     const transferItem = dataTransfer.get(
       "application/vnd.code.tree.marketlens.watchlist"
     );
@@ -1081,12 +1115,9 @@ export class WatchlistProvider
     }
 
     interface WatchlistDragPayload {
-      groupName?: string;
-      confSymbol?: string;
-      symbol?: string;
-      id?: string;
-      name?: string;
-      item?: { symbol?: string; id?: string };
+      groupName?: unknown;
+      confSymbol?: unknown;
+      sourceIndex?: unknown;
     }
 
     let rawList: WatchlistDragPayload[] = [];
@@ -1108,7 +1139,7 @@ export class WatchlistProvider
       }
     }
 
-    if (!Array.isArray(rawList) || rawList.length === 0) {
+    if (!Array.isArray(rawList) || rawList.length === 0 || rawList.length > 500) {
       return;
     }
 
@@ -1134,18 +1165,45 @@ export class WatchlistProvider
       return;
     }
 
-    // 提取所有拖拽选中的有效标的列表
-    const itemsToMove: Array<{ sourceGroup: string; sourceSymbol: string }> = [];
+    // 提取所有拖拽选中的有效标的列表：payload 是外部可控输入，逐项校验类型/长度/危险键，
+    // 且标的必须真实存在于目标分组，伪造 payload 不能搬动任意条目。
+    const dangerous = new Set(["__proto__", "constructor", "prototype"]);
+    if (dangerous.has(targetGroup)) {
+      return;
+    }
+    const targetGroupNode = this.getGroup(targetGroup);
+    const existingSymbols = new Set(
+      (targetGroupNode?.children ?? []).map((c) => c.confSymbol)
+    );
+    const itemsToMove: Array<{ sourceGroup: string; sourceSymbol: string; sourceIndex?: number }> = [];
     for (const dragged of rawList) {
+      if (!dragged || typeof dragged !== "object") {
+        continue;
+      }
       const sourceGroup = dragged.groupName;
-      const sourceSymbol =
-        dragged.confSymbol ||
-        dragged.symbol ||
-        dragged.id ||
-        (dragged.item ? (dragged.item.symbol || dragged.item.id) : undefined);
-
-      if (sourceGroup && sourceSymbol) {
-        itemsToMove.push({ sourceGroup, sourceSymbol });
+      const sourceSymbol = dragged.confSymbol;
+      if (
+        typeof sourceGroup === "string" &&
+        sourceGroup.length > 0 &&
+        sourceGroup.length <= 200 &&
+        !dangerous.has(sourceGroup) &&
+        typeof sourceSymbol === "string" &&
+        sourceSymbol.length > 0 &&
+        sourceSymbol.length <= 200 &&
+        existingSymbols.has(sourceSymbol)
+      ) {
+        const sourceIndex =
+          typeof dragged.sourceIndex === "number" &&
+          Number.isInteger(dragged.sourceIndex) &&
+          dragged.sourceIndex >= 0 &&
+          dragged.sourceIndex <= 10000
+            ? dragged.sourceIndex
+            : undefined;
+        itemsToMove.push({
+          sourceGroup,
+          sourceSymbol,
+          ...(sourceIndex !== undefined ? { sourceIndex } : {}),
+        });
       }
     }
 
@@ -1294,17 +1352,21 @@ export class WatchlistProvider
     filteredEntries.sort((a, b) => getGroupWeight(a[0], a[1]) - getGroupWeight(b[0], b[1]));
 
     // P1-2：清理已删除分组在 groupSortModes 中的残留 key（双源存储，watchlist 侧删除后此处同步回收）
-    const validGroupNames = new Set(filteredEntries.map(([name]) => name));
+    // 以全部配置分组为准：板块被禁用只是不展示，其排序模式不得被内存清理
+    const validGroupNames = new Set(Object.keys(config));
     for (const key of this.groupSortModes.keys()) {
       if (!validGroupNames.has(key)) this.groupSortModes.delete(key);
     }
 
     this.groups = filteredEntries.map(([groupName, items]) => {
-      const activeItems = (items || []).filter((conf) =>
-        conf && typeof conf.symbol === "string" && conf.symbol.trim() !== "" &&
-        isSectionEnabled(resolveItemSection(conf, groupName))
-      );
-      const children = activeItems.map((conf) => {
+      const activeItems = (items || [])
+        .map((conf, confIndex) => ({ conf, confIndex }))
+        .filter(({ conf }) =>
+          conf && typeof conf.symbol === "string" && conf.symbol.trim() !== "" &&
+          isSectionEnabled(resolveItemSection(conf, groupName))
+        );
+      const occurrenceBySymbol = new Map<string, number>();
+      const children = activeItems.map(({ conf, confIndex }) => {
         const normKey = normalizeSymbolKey(conf.symbol);
         const rawTicker = stripMarketPrefix(conf.symbol);
         const found =
@@ -1321,6 +1383,8 @@ export class WatchlistProvider
           };
 
         const alertRule = this.getAlertRule(conf.symbol, found);
+        const occurrence = occurrenceBySymbol.get(conf.symbol) ?? 0;
+        occurrenceBySymbol.set(conf.symbol, occurrence + 1);
         const node = new StockItem(
           found,
           groupName,
@@ -1333,7 +1397,9 @@ export class WatchlistProvider
           conf.cost,
           conf.shares,
           conf.showInStatusBar,
-          conf.alias
+          conf.alias,
+          occurrence,
+          confIndex
         );
         // 使用规范化 key 存储，辅以原始 conf.symbol 索引，支持同一标的在不同分组中均能刷新
         const registerKey = (k?: string) => {
@@ -1373,7 +1439,8 @@ export class WatchlistProvider
         this.collapseSessionTag,
         this.forceExpandAll,
         isSuspended,
-        proxyHint
+        proxyHint,
+        this.isMasked()
       );
     });
 
@@ -1399,7 +1466,7 @@ export class WatchlistProvider
         if (nodes && nodes.length > 0) {
           for (const node of nodes) {
             const alertRule = this.getAlertRule(node.confSymbol, q);
-            node.refresh(q, this.isMasked(), this.colorNeutral, alertRule, undefined, this.colorScheme);
+            node.refresh(q, this.isMasked(), this.colorNeutral, alertRule ?? null, undefined, this.colorScheme);
           }
           break;
         }
@@ -1450,6 +1517,9 @@ export class WatchlistProvider
 
   setBossKey(active: boolean): void {
     this.bossKeyActive = active;
+    for (const group of this.groups) {
+      group.setMasked(this.isMasked());
+    }
     for (const node of this.getAllUniqueNodes()) {
       node.refresh(node.item, this.isMasked(), this.colorNeutral, undefined, undefined, this.colorScheme);
     }
@@ -1467,6 +1537,9 @@ export class WatchlistProvider
 
   setMaskMode(enabled: boolean): void {
     this.maskMode = enabled;
+    for (const group of this.groups) {
+      group.setMasked(this.isMasked());
+    }
     for (const node of this.getAllUniqueNodes()) {
       node.refresh(node.item, this.isMasked(), this.colorNeutral, undefined, undefined, this.colorScheme);
     }

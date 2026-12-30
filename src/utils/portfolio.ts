@@ -95,7 +95,8 @@ export function setLiveFxRates(live: LiveFxRates | undefined): void {
     live.hkdToCny > 0.5 &&
     live.hkdToCny < 2 &&
     Number.isFinite(live.fetchedAt) &&
-    live.fetchedAt > 0;
+    live.fetchedAt > 0 &&
+    live.fetchedAt <= Date.now() + 5 * 60 * 1000;
   if (!valid) {
     logger.warn("[portfolio] 在线汇率数值超出合理区间，已拒绝注入并沿用既有回退");
     return;
@@ -339,23 +340,23 @@ export function computePortfolioSummary(
   for (const [cur, native] of byCurrencyMap) {
     byCurrency[cur] = native;
     // BTC/ETH 计价持仓保留原生币种桶供对账展示，但不折算进基准货币总账（无法币汇率依据，§5.5）
+    total.count += native.count;
     if (!isFiatConvertibleCurrency(cur)) continue;
     total.marketVal += toBaseCurrency(native.marketVal, cur, base);
     total.costVal += toBaseCurrency(native.costVal, cur, base);
     total.todayProfit += toBaseCurrency(native.todayProfit, cur, base);
     total.totalProfit += toBaseCurrency(native.totalProfit, cur, base);
-    total.count += native.count;
   }
 
   for (const [section, perSection] of sectionNative) {
     const bucket = emptyBucket();
     for (const [cur, native] of perSection) {
+      bucket.count += native.count;
       if (!isFiatConvertibleCurrency(cur)) continue;
       bucket.marketVal += toBaseCurrency(native.marketVal, cur, base);
       bucket.costVal += toBaseCurrency(native.costVal, cur, base);
       bucket.todayProfit += toBaseCurrency(native.todayProfit, cur, base);
       bucket.totalProfit += toBaseCurrency(native.totalProfit, cur, base);
-      bucket.count += native.count;
     }
     bySection[section] = bucket;
   }

@@ -11,10 +11,13 @@ interface DexPair {
   dexId: string;
   pairAddress: string;
   baseToken: { address: string; name: string; symbol: string };
-  priceUsd: string;
+  priceUsd: string | number;
   liquidity?: { usd?: number };
   volume?: { h24?: number; h6?: number; h1?: number; m5?: number };
   priceChange?: { h24?: number; h6?: number; h1?: number; m5?: number };
+  // 池子创建时间（毫秒）。注意：这不是行情更新时间，不得冒充 updateTime。
+  pairCreatedAt?: number;
+
 }
 
 interface DexScreenerResponse {
@@ -24,6 +27,35 @@ interface DexScreenerResponse {
 
 function isValidContractAddress(addr: string): boolean {
   return /^0x[0-9a-fA-F]{40}$/.test(addr) || /^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(addr);
+}
+
+// 地址身份键：仅 EVM（0x）地址大小写不敏感可 lowercase；
+// Solana 地址 Base58 大小写敏感，lowercase 会把不同地址撞成同一标的，必须保持原样。
+function addressKey(addr: string): string {
+  const t = addr.trim();
+  return /^0x/i.test(t) ? t.toLowerCase() : t;
+}
+
+// 严格全串数值解析：拒绝 "12abc"、NaN、Infinity，非法返回 undefined
+function strictNum(v: unknown): number | undefined {
+  if (typeof v === "number") return Number.isFinite(v) ? v : undefined;
+  if (typeof v !== "string") return undefined;
+  const t = v.trim();
+  if (!/^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$/.test(t)) return undefined;
+  const n = Number(t);
+  return Number.isFinite(n) ? n : undefined;
+}
+
+// 量类字段：负数或非有限视为缺失，真实的 0 保留
+function nonNegNum(v: unknown): number | undefined {
+  const n = strictNum(v);
+  return n !== undefined && n >= 0 ? n : undefined;
+}
+
+function httpStatus(err: unknown): number | undefined {
+  const e = err as { response?: { status?: unknown }; status?: unknown } | null | undefined;
+  const st = e?.response?.status ?? e?.status;
+  return typeof st === "number" && Number.isFinite(st) ? st : undefined;
 }
 
 function formatChainName(chainId: string | undefined): string {
@@ -57,12 +89,26 @@ function formatDexName(dexId: string | undefined): string {
   }
 }
 
+// 选池评分：先过滤 priceUsd 非法（非有限或 <=0）的池子，绝不生成 0 价 item；
+// 再综合流动性与 24h 成交量评分，流动性缺失/过低、volume 为 0 或缺失的陈旧池降权，
+// 避免「流动性虚高但早已无交易」的僵尸池压过真实活跃池。
+function pairScore(p: DexPair): number {
+  const liq = nonNegNum(p.liquidity?.usd);
+  const vol = nonNegNum(p.volume?.h24);
+  let score = Math.log10(1 + (liq ?? 0)) * 2 + Math.log10(1 + (vol ?? 0));
+  if (liq === undefined || liq <= 0) score -= 2;
+  else if (liq < 100) score -= 1;
+  if (vol === undefined || vol <= 0) score -= 2;
+  return score;
+}
+
 function pickBestPair(pairs: DexPair[]): DexPair | null {
-  if (!pairs?.length) { return null; }
-  // pairs[0] 经上方守卫确保非空，使用 pairs[0]! 防御下标越界并满足类型安全
-  return pairs.reduce((best, cur) =>
-    (cur.liquidity?.usd ?? 0) > (best.liquidity?.usd ?? 0) ? cur : best
-  , pairs[0]!);
+  const eligible = (pairs ?? []).filter((p) => {
+    const price = strictNum(p?.priceUsd);
+    return price !== undefined && price > 0;
+  });
+  if (!eligible.length) { return null; }
+  return eligible.reduce((best, cur) => (pairScore(cur) > pairScore(best) ? cur : best), eligible[0]!);
 }
 
 /** fetchQuotes 的结果：行情 + 本次调用是否发生网络/代理级失败（区别于「合约无池子/已下架」） */
@@ -75,7 +121,7 @@ export class DexScreenerService {
   /** 无效合约地址临时抑制缓存（无流动性池/已下架/不存在） */
   private readonly suppression = new InvalidSymbolCache({
     maxConsecutiveFailures: 2, // 连续 2 轮确认无池子即加入抑制
-    normalize: (raw) => raw.trim().toLowerCase(),
+    normalize: (raw) => addressKey(raw),
     serviceTag: "[DexScreenerService]",
   });
 
@@ -110,20 +156,23 @@ export class DexScreenerService {
   ): Promise<DexScreenerFetchResult> {
     if (!contractAddresses?.length) { return { quotes: [], hadNetworkError: false }; }
 
-    const validAddresses = [...new Set(
-      contractAddresses
-        .map((a) => a.trim())
-        .filter((a) => {
-          if (!isValidContractAddress(a)) {
-            logger.warn(
-              `[DexScreenerService] 跳过无效地址 ${describeForLog(a)}` +
-              " — Alpha 代币请使用 EVM (0x...) 或 Solana Mint 合约地址。"
-            );
-            return false;
-          }
-          return true;
-        })
-    )];
+    const seenAddrKeys = new Set<string>();
+    const validAddresses = contractAddresses
+      .map((a) => a.trim())
+      .filter((a) => {
+        if (!isValidContractAddress(a)) {
+          logger.warn(
+            `[DexScreenerService] 跳过无效地址 ${describeForLog(a)}` +
+            " — Alpha 代币请使用 EVM (0x...) 或 Solana Mint 合约地址。"
+          );
+          return false;
+        }
+        // 去重键：EVM lowercase、Solana 保持大小写（见 addressKey）
+        const key = addressKey(a);
+        if (seenAddrKeys.has(key)) return false;
+        seenAddrKeys.add(key);
+        return true;
+      });
 
     if (!validAddresses.length) { return { quotes: [], hadNetworkError: false }; }
 
@@ -156,17 +205,22 @@ export class DexScreenerService {
       const r = chunkResults[i]!;
       if (r.networkError) {
         hadNetworkError = true;
-        // 批次因网络错误失败，将这批地址标记，补查无意义（只会再次超时）
+        // 批次因网络错误/429/5xx 失败，将这批地址标记，补查无意义且不计失效
         for (const addr of chunks[i]!) {
-          networkFailedAddresses.add(addr.toLowerCase());
+          networkFailedAddresses.add(addressKey(addr));
+        }
+      } else if (r.invalidError) {
+        // 批次明确 400/404：直接计失败并排除补查，避免逐个单查放大
+        for (const addr of chunks[i]!) {
+          networkFailedAddresses.add(addressKey(addr));
+          this.suppression.incrementFailure(addr);
         }
       } else {
         for (const item of r.items) {
           items.push(item);
           if (item.id) {
-            const lowId = item.id.toLowerCase();
-            acquiredAddresses.add(lowId);
-            this.suppression.clearSuppression([lowId]);
+            acquiredAddresses.add(addressKey(item.id));
+            this.suppression.clearSuppression([item.id]);
           }
         }
       }
@@ -175,8 +229,8 @@ export class DexScreenerService {
     // 自动漏网探测（Self-Healing）：仅对 HTTP 成功但因池子过多被截断的地址补查
     // 网络/代理故障的地址直接跳过，防止代理断开时 N 次单查重演
     const missingAddresses = activeAddresses.filter((a) => {
-      const lower = a.toLowerCase();
-      return !acquiredAddresses.has(lower) && !networkFailedAddresses.has(lower);
+      const key = addressKey(a);
+      return !acquiredAddresses.has(key) && !networkFailedAddresses.has(key);
     });
     if (missingAddresses.length > 0) {
       // 补查同样受 8 路信号量约束（P3-18），避免大量漏网地址瞬时并发。
@@ -187,14 +241,14 @@ export class DexScreenerService {
         // fallbackResults 与 missingAddresses 由 mapWithConcurrency 保序生成，长度严格一致
         const fr = fallbackResults[i]!;
         const targetAddr = missingAddresses[i]!;
-        const lower = targetAddr.toLowerCase();
         if (fr.networkError) {
+          // 429/5xx/网络错误：不计失效
           hadNetworkError = true;
           continue;
         }
         if (fr.items.length > 0) {
           items.push(...fr.items);
-          this.suppression.clearSuppression([lower]);
+          this.suppression.clearSuppression([targetAddr]);
         } else {
           // 明确返回 HTTP 成功但依然无交易对（已归零/撤池/无效地址）
           this.suppression.incrementFailure(targetAddr);
@@ -208,48 +262,77 @@ export class DexScreenerService {
   private async fetchBatch(
     addresses: string[],
     options: CryptoNetworkOptions
-  ): Promise<{ items: MarketItem[]; networkError: boolean }> {
+  ): Promise<{ items: MarketItem[]; networkError: boolean; invalidError?: boolean }> {
     if (addresses.length === 0) return { items: [], networkError: false };
     const joined = addresses.join(",");
     const url = `https://api.dexscreener.com/latest/dex/tokens/${joined}`;
     try {
       const response = await cryptoGet<DexScreenerResponse>(url, options, { timeout: 6000 });
-      const pairs = response.data?.pairs || [];
+      const rawPairs: unknown = response.data?.pairs;
+      if (rawPairs === null || rawPairs === undefined) {
+        // 明确无池：由上层补查确认后计失败
+        return { items: [], networkError: false };
+      }
+      if (!Array.isArray(rawPairs)) {
+        // 200 但形状非法：不计失效，按网络级异常上报，避免误杀标的
+        logger.error("[DexScreenerService] 响应 pairs 形状非法，本批按网络异常处理");
+        return { items: [], networkError: true };
+      }
+      const pairs = rawPairs as DexPair[];
       if (!pairs.length) return { items: [], networkError: false };
 
-      // 按 baseToken address 将 pairs 分组
+      // 按地址身份键分组（EVM lowercase、Solana 保大小写）；元素形状非法直接跳过
       const pairsByToken = new Map<string, DexPair[]>();
       for (const p of pairs) {
-        const addr = p.baseToken?.address;
-        if (!addr) continue;
-        const lowAddr = addr.toLowerCase();
-        if (!pairsByToken.has(lowAddr)) {
-          pairsByToken.set(lowAddr, []);
+        const addr = p?.baseToken?.address;
+        if (typeof addr !== "string" || !addr) continue;
+        const key = addressKey(addr);
+        if (!pairsByToken.has(key)) {
+          pairsByToken.set(key, []);
         }
-        pairsByToken.get(lowAddr)!.push(p);
+        pairsByToken.get(key)!.push(p);
       }
 
       const items: MarketItem[] = [];
       for (const targetAddr of addresses) {
-        const tokenPairs = pairsByToken.get(targetAddr.toLowerCase()) || [];
+        const tokenPairs = pairsByToken.get(addressKey(targetAddr)) || [];
         if (!tokenPairs.length) continue;
 
-        const best = pickBestPair(tokenPairs);
+        // 按链分组：同一 EVM 地址可能在多链部署，禁止跨链混挑单池。
+        // 用户只给地址未给链时，选「该链全部合法池总流动性最高」的链，
+        // 再在该链内用 pickBestPair 选池；item.chain 如实标注所选链。
+        // 残留：item.id 仍为地址本身（下游按 id 匹配自选），同地址多链无法在 id 层区分。
+        const byChain = new Map<string, DexPair[]>();
+        for (const p of tokenPairs) {
+          const chainKey = typeof p.chainId === "string" && p.chainId ? p.chainId.toLowerCase() : "unknown";
+          if (!byChain.has(chainKey)) byChain.set(chainKey, []);
+          byChain.get(chainKey)!.push(p);
+        }
+        let best: DexPair | null = null;
+        let bestChainLiquidity = -1;
+        for (const chainPairs of byChain.values()) {
+          const chainBest = pickBestPair(chainPairs);
+          if (!chainBest) continue;
+          const chainLiquidity = chainPairs.reduce((sum, p) => {
+            const price = strictNum(p.priceUsd);
+            if (price === undefined || price <= 0) return sum;
+            return sum + (nonNegNum(p.liquidity?.usd) ?? 0);
+          }, 0);
+          if (chainLiquidity > bestChainLiquidity) {
+            bestChainLiquidity = chainLiquidity;
+            best = chainBest;
+          }
+        }
         if (!best) continue;
 
-        const priceUsd = parseFloat(best.priceUsd) || 0;
-        // DexScreener 的 priceChange 各档位在脏数据/新上线池子里可能是字符串或 null，
-        // 直接 `?? 0` 只挡住 null/undefined，挡不住 "abc" / NaN / Infinity：
-        // 一旦漏进来，`priceUsd / (1 + NaN / 100)` 会把 estimatedOpen 变成 NaN，
-        // changePercent 也会是 NaN，最终在 UI 的 toFixed 上抛 TypeError 打断整条渲染。
-        // 与下方 priceChangeMulti 使用同一验型口径（§5.5 上游数据必须验型）。
+        const priceUsd = strictNum(best.priceUsd);
+        if (priceUsd === undefined || priceUsd <= 0) continue;
+
         const rawH24 = best.priceChange?.h24;
         const changeH24 = typeof rawH24 === "number" && Number.isFinite(rawH24) ? rawH24 : 0;
 
         let estimatedOpen: number | undefined = undefined;
-        // 开盘价反推要求分母 1 + h24/100 > 0，即 h24 > -100：只排除精确 -100 会让
-        // h24=-99.9 反推出「现价×1000」、h24=-120 反推出负开盘价（P3-6）。
-        if (priceUsd > 0 && changeH24 > -100) {
+        if (changeH24 > -100) {
           estimatedOpen = priceUsd / (1 + changeH24 / 100);
         }
 
@@ -269,24 +352,31 @@ export class DexScreenerService {
           changePercent: changeH24,
           open:          estimatedOpen,
           prevClose:     estimatedOpen,
-          turnover:      best.volume?.h24 ?? 0,
-          liquidity:     best.liquidity?.usd ?? 0,
+          // 负数/非有限按缺失（undefined），不伪装成 0
+          turnover:      nonNegNum(best.volume?.h24),
+          liquidity:     nonNegNum(best.liquidity?.usd),
           chain:         formatChainName(best.chainId),
           dex:           formatDexName(best.dexId),
           priceChangeMulti,
-          // 链上标的与币安同为 U 本位口径（价源自 priceUsd，稳定币计价）
           currency:      "USDT",
-          updateTime:    Date.now(),
+          // DexScreener 无行情更新时间字段（pairCreatedAt 是建池时间），
+          // 不再用 Date.now() 冒充刚更新，updateTime 如实缺失。
+          updateTime:    undefined,
           dataSource:    "DexScreener",
         });
       }
       return { items, networkError: false };
     } catch (err: unknown) {
-      // 有 err.response 说明是 HTTP 业务错误（如 404 合约不存在），不算网络故障
-      const httpErr = err as { response?: unknown; message?: string } | null | undefined;
-      const isNetworkError = !httpErr?.response;
+      const status = httpStatus(err);
       logger.error("[DexScreenerService] 批量拉取代币行情失败", err);
-      return { items: [], networkError: isNetworkError };
+      if (status === 400 || status === 404) {
+        // 明确失效：计失败但不逐个补查放大
+        return { items: [], networkError: false, invalidError: true };
+      }
+      // 429/5xx/网络/代理错误：不计失效、不补查。
+      // 429 尊重 Retry-After 的方式是不重试（批量场景避免长睡），下轮轮询恢复。
+      return { items: [], networkError: true };
     }
   }
+
 }

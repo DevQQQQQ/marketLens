@@ -56,7 +56,7 @@ function assertChangelogCommitted() {
   }
 }
 
-function sliceChangelog(keepVersionCount = 3) {
+function sliceChangelog(keepVersionCount = 3, options = {}) {
   if (!fs.existsSync(changelogPath)) {
     console.warn('[MarketLens] ⚠ 未找到 CHANGELOG.md，跳过切片。');
     return;
@@ -67,7 +67,9 @@ function sliceChangelog(keepVersionCount = 3) {
     restoreChangelog();
   }
 
-  assertChangelogCommitted();
+  if (!options.skipCommittedCheck) {
+    assertChangelogCommitted();
+  }
 
   const content = fs.readFileSync(changelogPath, 'utf8');
 
@@ -79,7 +81,6 @@ function sliceChangelog(keepVersionCount = 3) {
   const lines = content.split('\n');
   const slicedLines = [];
   let versionCount = 0;
-  let stopping = false;
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
@@ -90,7 +91,6 @@ function sliceChangelog(keepVersionCount = 3) {
       if (verName.toLowerCase() !== 'unreleased') {
         versionCount++;
         if (versionCount > keepVersionCount) {
-          stopping = true;
           break;
         }
       }
@@ -129,8 +129,12 @@ function sliceChangelog(keepVersionCount = 3) {
   );
 }
 
-if (isRestore) {
-  restoreChangelog();
-} else {
-  sliceChangelog(3);
+if (require.main === module) {
+  if (isRestore) {
+    restoreChangelog();
+  } else {
+    sliceChangelog(3);
+  }
 }
+
+module.exports = { sliceChangelog, restoreChangelog, assertChangelogCommitted };

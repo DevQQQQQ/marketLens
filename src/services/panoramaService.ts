@@ -164,8 +164,8 @@ export async function fetchASharePanorama(
   }).catch((e) => { logger.warn("panorama eastmoney clist fetch failed", { reason: describeErrorForLog(e) }); return undefined; });
 
   // 涨跌停专题池获取精准真实涨跌停家数；异常或非交易时段自动平滑回退
-  const ztUrl = "https://push2ex.eastmoney.com/getTopicZTPool?ut=7eea3ed0793160c760e83a0c0914a873&dpt=wz.ztzt&Pageindex=0&pagesize=1";
-  const dtUrl = "https://push2ex.eastmoney.com/getTopicDTPool?ut=7eea3ed0793160c760e83a0c0914a873&dpt=wz.ztzt&Pageindex=0&pagesize=1";
+  const ztUrl = "https://push2ex.eastmoney.com/getTopicZTPool?ut=7eea3edcaed734bea9cbfc24409ed989&dpt=wz.ztzt&Pageindex=0&pagesize=1&sort=fbt:asc";
+  const dtUrl = "https://push2ex.eastmoney.com/getTopicDTPool?ut=7eea3edcaed734bea9cbfc24409ed989&dpt=wz.ztzt&Pageindex=0&pagesize=1&sort=fund:asc";
   const poolHeaders = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
     Referer: "https://quote.eastmoney.com/ztb/",

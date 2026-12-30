@@ -71,7 +71,9 @@ export function escapeMarkdownInline(str: unknown): string {
     return "";
   }
   const flat = String(str).replace(/[\r\n]+/g, " ");
-  return escapeHtml(flat).replace(/([`[\]])/g, "\\$1");
+  // 反斜杠必须一并转义，否则报文自带转义符会把后续插入的转义抵消；
+  // 竖线防表格破行，* _ ~ 防强调/删除线注入，# 防标题注入。
+  return escapeHtml(flat).replace(/([\\\x60\[\]|*_~#])/g, "\\$1");
 }
 
 /**
@@ -85,41 +87,41 @@ export function toMarkdownCodeSpan(str: unknown): string {
 
 /**
  * 推导条目的计价货币（单一出口，§5.5）
- * 加密与链上标的按 U 本位（USDT）计价：币安报价来自 USDT 等稳定币交易对，
- * DexScreener 的 priceUsd 在本产品口径下同样按 U 本位表达，不做多币种换算。
- * 侧边栏卡片与持仓看板必须共用本函数，否则同一标的会出现两套盈亏币种口径。
+ * 显式 currency 优先（行情解析层已按币对后缀如实标注：稳定币→USDT、BTC/ETH→
+ * 计价资产、其他计价→undefined）。无显式值时仅法币市场可按类型推导；
+ * 加密/链上标的计价未知时返回 undefined，禁止冒充 USDT 参与折算或展示，
+ * 调用方须跳过折算并以无货币符号如实显示。侧边栏与持仓看板共用本函数。
  */
 export function resolveQuoteCurrency(item: {
   currency?: MarketItem["currency"];
   type?: MarketItem["type"];
-}): NonNullable<MarketItem["currency"]> {
+}): MarketItem["currency"] {
   if (item.currency) return item.currency;
   switch (item.type) {
     case "A_SHARE":
       return "CNY";
     case "HK_STOCK":
       return "HKD";
-    case "CRYPTO":
-    case "BSC_TOKEN":
-    case "ALPHA_TOKEN":
-      return "USDT";
-    default:
+    case "US_STOCK":
       return "USD";
+    default:
+      return undefined;
   }
 }
 
 /**
  * 计价货币展示符号的单一出口（§5.5）：法币/U 本位用前缀符号，
  * BTC/ETH 计价资产无前缀、改用后缀（如 `0.05 BTC`），禁止把 BTC 计价伪装成美元。
- * 入参兼容原生币种桶的 string 键；未知币种沿用美元前缀口径。
+ * 入参兼容原生币种桶的 string 键；未知币种（undefined）无符号，禁止冒充美元。
  */
-export function currencyPrefix(cur: string): string {
+export function currencyPrefix(cur: string | undefined): string {
+  if (!cur) return "";
   if (cur === "CNY") return "¥";
   if (cur === "HKD") return "HK$";
   if (cur === "BTC" || cur === "ETH") return "";
   return "$";
 }
 
-export function currencySuffix(cur: string): string {
+export function currencySuffix(cur: string | undefined): string {
   return cur === "BTC" || cur === "ETH" ? ` ${cur}` : "";
 }

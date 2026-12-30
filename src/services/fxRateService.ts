@@ -35,11 +35,64 @@ export function extractFxPrice(text: string, code: string): number | undefined {
   return n;
 }
 
-/** 外汇字段浮点解析：空串/占位/非有限值返回 undefined */
+// 外汇字段浮点解析：严格全串，空串/占位（"-"、"-1"、"-1.00"）/非有限/非正数返回 undefined。
+// parseFloat 会把 "6.67abc" 截成 6.67 入账，必须拒绝。
 function parseFxFloat(val: string | undefined): number | undefined {
-  if (!val || val === "-" || val === "-1") return undefined;
-  const n = parseFloat(val);
-  return Number.isFinite(n) ? n : undefined;
+  if (!val) return undefined;
+  const t = val.trim();
+  if (!/^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$/.test(t)) return undefined;
+  const n = Number(t);
+  return Number.isFinite(n) && n > 0 ? n : undefined;
+}
+
+// 提取单个代码报文的字段数组
+function extractFxFields(text: string, code: string): string[] | undefined {
+  const match = text.match(new RegExp(`hq_str_${code}="([^"]*)"`));
+  if (!match) return undefined;
+  return (match[1] ?? "").split(",");
+}
+
+// 报文新鲜度上限：外汇周末停盘（周五夜至周一晨约 50h），取 72h 避免误杀，
+// 超限说明上游在吐陈旧快照，拒绝并回退静态参考值。
+const FX_MAX_AGE_MS = 72 * 60 * 60 * 1000;
+// 报文时刻允许的未来容差（时钟偏差）
+const FX_FUTURE_TOLERANCE_MS = 5 * 60 * 1000;
+
+// 解析报文时间字段 [0]（HH:MM:SS，北京时间）为 epoch 毫秒。
+// 报文若带日期字段（YYYY-MM-DD）则以其为准；无日期时按北京时间当日该时刻构造，
+// 若晚于 now 超过容差则视为昨日报文（跨午夜）。时间缺失/非法返回 undefined。
+function extractFxTimestamp(text: string, code: string, now: number): number | undefined {
+  const fields = extractFxFields(text, code);
+  if (!fields || fields.length === 0) return undefined;
+  const timeMatch = (fields[0] ?? "").trim().match(/^(\d{1,2}):(\d{2}):(\d{2})$/);
+  if (!timeMatch) return undefined;
+  const hh = Number(timeMatch[1]);
+  const mm = Number(timeMatch[2]);
+  const ss = Number(timeMatch[3]);
+  if (hh > 23 || mm > 59 || ss > 59) return undefined;
+
+  let year: number | undefined;
+  let month: number | undefined;
+  let day: number | undefined;
+  for (const f of fields) {
+    const dm = f.trim().match(/^(\d{4})-(\d{2})-(\d{2})$/);
+    if (dm) {
+      year = Number(dm[1]);
+      month = Number(dm[2]);
+      day = Number(dm[3]);
+      break;
+    }
+  }
+  if (year === undefined || month === undefined || day === undefined) {
+    // 北京时间当日日期：now 平移 +8h 后取 UTC 日期分量
+    const bj = new Date(now + 8 * 60 * 60 * 1000);
+    year = bj.getUTCFullYear();
+    month = bj.getUTCMonth() + 1;
+    day = bj.getUTCDate();
+    const epoch = Date.UTC(year, month - 1, day, hh - 8, mm, ss);
+    return epoch > now + FX_FUTURE_TOLERANCE_MS ? epoch - 24 * 60 * 60 * 1000 : epoch;
+  }
+  return Date.UTC(year, month - 1, day, hh - 8, mm, ss);
 }
 
 /**
@@ -49,15 +102,15 @@ function parseFxFloat(val: string | undefined): number | undefined {
  * - 数值超出合理区间（USD/CNY ∈ (5,15)、HKD/CNY ∈ (0.5,2)）视为上游失真，整体拒绝；
  * - 任一必要汇率不可得时返回 undefined，调用方沿用静态参考值回退。
  */
-export function parseSinaFxResponse(text: string): LiveFxRates | undefined {
+export function parseSinaFxResponse(text: string, now: number = Date.now()): LiveFxRates | undefined {
   if (!text || text.indexOf("hq_str_fx_") === -1) return undefined;
 
   const usdToCny = extractFxPrice(text, "fx_susdcny");
   if (usdToCny === undefined) return undefined;
 
+  const usdToHkd = extractFxPrice(text, "fx_susdhkd");
   let hkdToCny = extractFxPrice(text, "fx_shkdcny");
   if (hkdToCny === undefined) {
-    const usdToHkd = extractFxPrice(text, "fx_susdhkd");
     if (usdToHkd !== undefined && usdToHkd > 0) {
       hkdToCny = usdToCny / usdToHkd;
     }
@@ -69,7 +122,39 @@ export function parseSinaFxResponse(text: string): LiveFxRates | undefined {
     return undefined;
   }
 
-  return { usdToCny, hkdToCny, fetchedAt: Date.now() };
+  // 交叉校验：三者齐全时 usdcny 应约等于 hkdcny 与 usdhkd 之积，
+  // 偏差超 2% 说明至少一路报文失真/串话，整体拒绝。
+  if (usdToHkd !== undefined) {
+    if (!(usdToHkd > 6 && usdToHkd < 9)) {
+      logger.warn("[fxRateService] 美元/港元数值超出合理区间，已丢弃本次快照");
+      return undefined;
+    }
+    const expectedHkdToCny = usdToCny / usdToHkd;
+    const deviation = Math.abs(hkdToCny - expectedHkdToCny) / expectedHkdToCny;
+    if (deviation > 0.02) {
+      logger.warn("[fxRateService] 外汇交叉校验偏差超限，已丢弃本次快照");
+      return undefined;
+    }
+  }
+
+  // 新鲜度校验：以 usdcny 报文时刻为准（缺失时退到 hkdcny），
+  // fetchedAt 如实使用报文时刻，禁止用 Date.now() 把陈旧报文冒充实时。
+  const fetchedAt =
+    extractFxTimestamp(text, "fx_susdcny", now) ?? extractFxTimestamp(text, "fx_shkdcny", now);
+  if (fetchedAt === undefined) {
+    logger.warn("[fxRateService] 外汇报文缺少有效时间字段，已丢弃本次快照");
+    return undefined;
+  }
+  if (fetchedAt > now + FX_FUTURE_TOLERANCE_MS) {
+    logger.warn("[fxRateService] 外汇报文时间为未来，已丢弃本次快照");
+    return undefined;
+  }
+  if (now - fetchedAt > FX_MAX_AGE_MS) {
+    logger.warn("[fxRateService] 外汇报文已陈旧（超 72h），已丢弃本次快照");
+    return undefined;
+  }
+
+  return { usdToCny, hkdToCny, fetchedAt };
 }
 
 /** 汇率请求的网络出口配置（与 ipoService.getNetworkOptions 同款形状） */
@@ -88,16 +173,17 @@ export interface FxNetworkOptions {
  *
  * 导出仅供契约测试使用；生产链路统一走 fetchLiveFxRates 无参调用。
  */
-export function resolveFxNetworkOptions(): FxNetworkOptions {
+export function resolveFxNetworkOptions(): FxNetworkOptions | undefined {
   try {
     const config = readConfig();
     const mode: "proxy" | "direct" = config.aShare?.networkMode === "proxy" ? "proxy" : "direct";
     const proxyUrl = config.aShare?.proxyUrl || config.proxyUrl;
     return proxyUrl ? { mode, proxyUrl } : { mode };
   } catch (err) {
-    // 配置读取异常不应连带放弃汇率请求，降级直连后照常尝试
-    logger.warn("[fxRateService] 读取网络配置失败，本次汇率请求按直连处理", err);
-    return { mode: "direct" };
+    // 配置读取失败时绝不降级直连：用户可能配置了强制代理，
+    // 直连会绕过其网络出口策略。返回 undefined 放弃本次拉取，沿用静态参考值。
+    logger.error("[fxRateService] 读取网络配置失败，放弃本次汇率拉取（不降级直连）", err);
+    return undefined;
   }
 }
 
@@ -123,9 +209,13 @@ export async function fetchLiveFxRates(
   }
   try {
     const networkOptions = options ?? resolveFxNetworkOptions();
+    if (!networkOptions) {
+      // 网络配置不可读：放弃本次拉取，沿用静态参考值（见 resolveFxNetworkOptions）
+      return undefined;
+    }
     const response = await smartNetworkGet<ArrayBuffer>(SINA_FX_URL, networkOptions, {
       responseType: "arraybuffer",
-      timeout: 5000,
+      timeout: 12000,
       headers: { Referer: "https://finance.sina.com.cn" },
     });
     const rates = parseSinaFxResponse(decodeGbk(response.data));

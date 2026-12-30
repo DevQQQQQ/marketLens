@@ -31,6 +31,32 @@ export interface PollAllResult {
   failedCryptoSections: string[];
 }
 
+/**
+ * pollAll 每路（板块）的总 deadline（毫秒）。
+ *
+ * 取值依据：腾讯单路最坏合法路径 = 主源首试 5s + 退避（Retry-After 封顶 5s）
+ * + 主源重试 5s + 新浪备用源首试 5s + 退避/重试，加密路单请求 3.5~6s 且
+ * 分片并发排队。15s 会误杀「主源超时→重试→切备用源」的正常恢复路径，
+ * 故取 30s 作为不误杀的上限；超过即判定该路挂死，计入失败板块，
+ * 其余板块结果照常聚合，迟到结果不回填已返回的聚合。
+ */
+export const POLL_ALL_DEADLINE_MS = 30_000;
+/** `POLL_ALL_DEADLINE_MS` 的别名，供按模块名引用的调用方/测试使用。 */
+export const MARKET_MANAGER_POLL_DEADLINE_MS = POLL_ALL_DEADLINE_MS;
+
+/** pollAll 单路超时错误：与普通抓取失败区分，日志与失败归因不得混为一谈。 */
+export class PollSectionTimeoutError extends Error {
+  public readonly section: string;
+  public readonly deadlineMs: number;
+
+  constructor(section: string, deadlineMs: number) {
+    super(`[MarketManager] ${section} fetch timed out after ${deadlineMs}ms`);
+    this.name = "PollSectionTimeoutError";
+    this.section = section;
+    this.deadlineMs = deadlineMs;
+  }
+}
+
 export class MarketManager {
   private aShareService: AShareService;
   private hkStockService: HKStockService;
@@ -38,8 +64,12 @@ export class MarketManager {
   private binanceService: BinanceService;
   private safeTradeService: SafeTradeService;
   private dexScreenerService: DexScreenerService;
+  private readonly pollDeadlineMs: number;
 
-  constructor() {
+  /** `pollDeadlineMs` 仅供测试注入短 deadline；生产默认 `POLL_ALL_DEADLINE_MS`。 */
+  constructor(pollDeadlineMs: number = POLL_ALL_DEADLINE_MS) {
+    this.pollDeadlineMs =
+      Number.isFinite(pollDeadlineMs) && pollDeadlineMs > 0 ? pollDeadlineMs : POLL_ALL_DEADLINE_MS;
     this.aShareService = new AShareService();
     this.hkStockService = new HKStockService();
     this.usStockService = new USStockService();
@@ -73,7 +103,35 @@ export class MarketManager {
   }
 
   /**
-   * 统一调度方法：并行抓取 基金、A股、港股、美股、主流加密货币、Alpha 链上代币六类资产并聚合输出
+   * 单路 deadline 竞速：超时以 `PollSectionTimeoutError` reject，
+   * 由 allSettled 归入失败板块。原 promise 的迟到结果被竞速丢弃，
+   * 不影响已返回聚合；其迟到 reject 也已被竞速订阅，不产生 unhandled rejection。
+   */
+  private withDeadline<T>(section: string, promise: Promise<T>): Promise<T> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => reject(new PollSectionTimeoutError(section, this.pollDeadlineMs)), this.pollDeadlineMs);
+    });
+    return Promise.race([promise, timeout]).finally(() => {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+      }
+    });
+  }
+
+  private logSectionFailure(section: string, reason: unknown): void {
+    if (reason instanceof PollSectionTimeoutError) {
+      logger.error(
+        `[MarketManager] ${section} fetch timed out after ${reason.deadlineMs}ms，本轮按失败板块处理`
+      );
+    } else {
+      logger.error(`[MarketManager] ${section} fetch failed:`, reason);
+    }
+  }
+
+  /**
+   * 统一调度方法：并行抓取 基金、A股、港股、美股、主流加密货币、Alpha 链上代币六类资产并聚合输出。
+   * 每路受 `POLL_ALL_DEADLINE_MS` 总 deadline 约束，单路挂死不拖住整轮聚合。
    */
   async pollAll(
     targets: PollTargets,
@@ -89,15 +147,19 @@ export class MarketManager {
     const binanceSymbols = cryptos.filter((s) => !/^safetrade:/i.test(s));
     const safeTradeSymbols = cryptos.filter((s) => /^safetrade:/i.test(s));
 
-    const [fundRes, aShareRes, hkRes, usRes, cryptoRes, safeTradeRes, bscRes] = await Promise.allSettled([
-      funds.length ? this.aShareService.fetchQuotesWithResult(funds, fundOptions) : Promise.resolve({ quotes: [], hadError: false }),
-      aShares.length ? this.aShareService.fetchQuotesWithResult(aShares, aShareOptions) : Promise.resolve({ quotes: [], hadError: false }),
-      hkStocks.length ? this.hkStockService.fetchQuotesWithResult(hkStocks, hkStockOptions) : Promise.resolve({ quotes: [], hadError: false }),
-      usStocks.length ? this.usStockService.fetchQuotesWithResult(usStocks, usStockOptions) : Promise.resolve({ quotes: [], hadError: false }),
-      binanceSymbols.length ? this.binanceService.fetchQuotes(binanceSymbols, binanceOptions) : Promise.resolve({ quotes: [], hadNetworkError: false }),
-      safeTradeSymbols.length ? this.safeTradeService.fetchQuotes(safeTradeSymbols, binanceOptions) : Promise.resolve({ quotes: [], hadNetworkError: false }),
-      bscTokens.length ? this.dexScreenerService.fetchQuotes(bscTokens, alphaOptions) : Promise.resolve({ quotes: [], hadNetworkError: false }),
-    ]);
+    // 板块串行错峰：启动/手动刷新时全板块并发齐发会在扩展宿主里互相拖到
+    // 全部超时（2026-12-30 实测），逐板块 await，每路仍受 withDeadline 约束。
+    const settle = async <T>(p: Promise<T>): Promise<PromiseSettledResult<T>> => {
+      try { return { status: "fulfilled", value: await p }; }
+      catch (reason) { return { status: "rejected", reason }; }
+    };
+    const fundRes = await settle(funds.length ? this.withDeadline("Fund", this.aShareService.fetchQuotesWithResult(funds, fundOptions)) : Promise.resolve({ quotes: [], hadError: false }));
+    const aShareRes = await settle(aShares.length ? this.withDeadline("AShare", this.aShareService.fetchQuotesWithResult(aShares, aShareOptions)) : Promise.resolve({ quotes: [], hadError: false }));
+    const hkRes = await settle(hkStocks.length ? this.withDeadline("HKStock", this.hkStockService.fetchQuotesWithResult(hkStocks, hkStockOptions)) : Promise.resolve({ quotes: [], hadError: false }));
+    const usRes = await settle(usStocks.length ? this.withDeadline("USStock", this.usStockService.fetchQuotesWithResult(usStocks, usStockOptions)) : Promise.resolve({ quotes: [], hadError: false }));
+    const cryptoRes = await settle(binanceSymbols.length ? this.withDeadline("Binance", this.binanceService.fetchQuotes(binanceSymbols, binanceOptions)) : Promise.resolve({ quotes: [], hadNetworkError: false }));
+    const safeTradeRes = await settle(safeTradeSymbols.length ? this.withDeadline("SafeTrade", this.safeTradeService.fetchQuotes(safeTradeSymbols, binanceOptions)) : Promise.resolve({ quotes: [], hadNetworkError: false }));
+    const bscRes = await settle(bscTokens.length ? this.withDeadline("Alpha", this.dexScreenerService.fetchQuotes(bscTokens, alphaOptions)) : Promise.resolve({ quotes: [], hadNetworkError: false }));
 
     const aggregated: MarketItem[] = [];
     const failedTencentSections: string[] = [];
@@ -107,7 +169,7 @@ export class MarketManager {
       if (fundRes.value.hadError) failedTencentSections.push("基金");
     } else {
       failedTencentSections.push("基金");
-      logger.error("[MarketManager] Fund fetch failed:", fundRes.reason);
+      this.logSectionFailure("Fund", fundRes.reason);
     }
 
     if (aShareRes.status === "fulfilled") {
@@ -115,7 +177,7 @@ export class MarketManager {
       if (aShareRes.value.hadError) failedTencentSections.push("A股");
     } else {
       failedTencentSections.push("A股");
-      logger.error("[MarketManager] AShare fetch failed:", aShareRes.reason);
+      this.logSectionFailure("AShare", aShareRes.reason);
     }
 
     if (hkRes.status === "fulfilled") {
@@ -123,7 +185,7 @@ export class MarketManager {
       if (hkRes.value.hadError) failedTencentSections.push("港股");
     } else {
       failedTencentSections.push("港股");
-      logger.error("[MarketManager] HKStock fetch failed:", hkRes.reason);
+      this.logSectionFailure("HKStock", hkRes.reason);
     }
 
     if (usRes.status === "fulfilled") {
@@ -131,7 +193,7 @@ export class MarketManager {
       if (usRes.value.hadError) failedTencentSections.push("美股");
     } else {
       failedTencentSections.push("美股");
-      logger.error("[MarketManager] USStock fetch failed:", usRes.reason);
+      this.logSectionFailure("USStock", usRes.reason);
     }
 
     const failedCryptoSections: string[] = [];
@@ -145,7 +207,7 @@ export class MarketManager {
       }
     } else {
       failedCryptoSections.push("Binance");
-      logger.error("[MarketManager] Binance fetch failed:", cryptoRes.reason);
+      this.logSectionFailure("Binance", cryptoRes.reason);
     }
 
     if (safeTradeRes.status === "fulfilled") {
@@ -155,7 +217,7 @@ export class MarketManager {
       }
     } else {
       failedCryptoSections.push("SafeTrade");
-      logger.error("[MarketManager] SafeTrade fetch failed:", safeTradeRes.reason);
+      this.logSectionFailure("SafeTrade", safeTradeRes.reason);
     }
 
     if (bscRes.status === "fulfilled") {
@@ -165,7 +227,7 @@ export class MarketManager {
       }
     } else {
       failedCryptoSections.push("Alpha");
-      logger.error("[MarketManager] Alpha token fetch failed:", bscRes.reason);
+      this.logSectionFailure("Alpha", bscRes.reason);
     }
 
     return { quotes: aggregated, failedTencentSections, failedCryptoSections };

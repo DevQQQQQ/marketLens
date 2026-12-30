@@ -1,7 +1,14 @@
 // src/services/hkStockService.ts
 import type { MarketItem } from "../types";
 import { logger, describeForLog } from "../utils/logger.ts";
-import { TencentBaseService, MIN_TENCENT_FIELDS, parseOptionalFloat } from "./tencentBaseService.ts";
+import {
+  TencentBaseService,
+  MIN_TENCENT_FIELDS,
+  parseOptionalFloat,
+  parseStrictFloat,
+  positiveOrUndefined,
+  nonNegativeOrUndefined,
+} from "./tencentBaseService.ts";
 
 /**
  * 腾讯港股行情 API 字段索引
@@ -41,12 +48,17 @@ export class HKStockService extends TencentBaseService {
     if (/^hk/i.test(clean)) {
       const rest = clean.slice(2);
       if (/^\d+$/.test(rest)) {
-        return `hk${rest.padStart(5, "0")}`;
+        // 先剥前导 0 再补足 5 位：hk000700 与 hk00700 必须同码；超 5 位有效数字原样保留
+        const stripped = rest.replace(/^0+/, "") || "0";
+        return `hk${stripped.padStart(5, "0")}`;
       }
       return `hk${rest.toUpperCase()}`;
     }
-    if (/^\d+$/.test(clean) && clean.length <= 5) {
-      return `hk${clean.padStart(5, "0")}`;
+    if (/^\d+$/.test(clean)) {
+      const stripped = clean.replace(/^0+/, "") || "0";
+      if (stripped.length <= 5) {
+        return `hk${stripped.padStart(5, "0")}`;
+      }
     }
     if (/^[a-zA-Z]+$/.test(clean)) {
       return `hk${clean.toUpperCase()}`;
@@ -56,12 +68,16 @@ export class HKStockService extends TencentBaseService {
 
   public parseResponse(text: string): MarketItem[] {
     const items: MarketItem[] = [];
+    const seen = new Set<string>();
 
     for (const line of text.split(";").map((l) => l.trim()).filter(Boolean)) {
       const match = line.match(/^v_([a-zA-Z0-9_\.]+)="(.+)"$/);
       if (!match) { continue; }
 
-      const fullCode = (match[1] ?? "").replace(/^r_/i, "");
+      // 身份归一：hk 前缀小写、数字补零、字母指数大写（hkHSI），修复大小写分裂；
+      // 同身份重复返回只保留首个。
+      const fullCode = this.normalizeCode(match[1] ?? "");
+      if (seen.has(fullCode)) { continue; }
       const f = (match[2] ?? "").split("~");
       if (f.length < MIN_TENCENT_FIELDS) {
         logger.warn(
@@ -70,25 +86,35 @@ export class HKStockService extends TencentBaseService {
         continue;
       }
 
-      const price     = parseFloat(f[F.PRICE] ?? "")      || 0;
-      const prevClose = parseFloat(f[F.PREV_CLOSE] ?? "") || 0;
-      const open      = parseFloat(f[F.OPEN] ?? "")       || 0;
-      const high      = parseFloat(f[F.HIGH] ?? "")       || 0;
-      const low       = parseFloat(f[F.LOW] ?? "")        || 0;
-      const rawChangeAmt = parseFloat(f[F.CHANGE_AMT] ?? "") || 0;
-      const rawChangePct = parseFloat(f[F.CHANGE_PCT] ?? "") || 0;
+      // 核心价格严格解析：缺失/占位/非有限/≤0（含停牌 0 价）整条跳过。
+      const price = parseStrictFloat(f[F.PRICE]);
+      if (price === undefined || price <= 0) {
+        logger.warn(
+          `[HKStockService] 标的 ${describeForLog(fullCode)} 现价缺失或非正数，该标的本轮无报价`
+        );
+        continue;
+      }
+      seen.add(fullCode);
+
+      const prevClose = positiveOrUndefined(parseStrictFloat(f[F.PREV_CLOSE]));
+      const open = positiveOrUndefined(parseStrictFloat(f[F.OPEN]));
+      const high = positiveOrUndefined(parseStrictFloat(f[F.HIGH]));
+      const low = positiveOrUndefined(parseStrictFloat(f[F.LOW]));
+      const rawChangeAmt = parseStrictFloat(f[F.CHANGE_AMT]) ?? Number.NaN;
+      const rawChangePct = parseStrictFloat(f[F.CHANGE_PCT]) ?? Number.NaN;
 
       const { changeAmt, changePct } = this.selfHealChange(price, prevClose, rawChangeAmt, rawChangePct, fullCode);
 
-      const volume    = parseFloat(f[F.VOLUME_SHARES] ?? "") || 0;
+      const volume = nonNegativeOrUndefined(parseStrictFloat(f[F.VOLUME_SHARES]));
       // ⚠ `F.TURNOVER` = 37 落在上方 `f.length < MIN_TENCENT_FIELDS` 守卫的覆盖范围之外，
       // 必须走可选解析出口，禁止用 `|| 0` 把「上游未供数」伪装成「成交额为 0」（§5.5）。
-      const turnover  = parseOptionalFloat(f[F.TURNOVER]);
+      const turnover = nonNegativeOrUndefined(parseOptionalFloat(f[F.TURNOVER]));
 
       // ── 深度量价与估值指标解析（具备防越界与无效数据防御） ──
-      const turnoverRate = parseOptionalFloat(f[F.TURNOVER_RATE]);
+      // 换手率/振幅负数按未供数；PE 可为负（亏损）保留有限负值。
+      const turnoverRate = nonNegativeOrUndefined(parseOptionalFloat(f[F.TURNOVER_RATE]));
       const peTtm        = parseOptionalFloat(f[F.PE_TTM]);
-      const amplitude    = parseOptionalFloat(f[F.AMPLITUDE]);
+      const amplitude    = nonNegativeOrUndefined(parseOptionalFloat(f[F.AMPLITUDE]));
 
       const rawCircMv    = parseOptionalFloat(f[F.CIRC_MV]);
       // 腾讯返回单位为亿元（港币），转换为基准货币“元”
@@ -106,7 +132,7 @@ export class HKStockService extends TencentBaseService {
       items.push({
         id:           fullCode,
         name:         f[F.NAME] || f[F.CODE] || "",
-        symbol:       f[F.CODE] || fullCode.replace(/^hk/i, ""),
+        symbol:       this.normalizeCode(f[F.CODE] || fullCode).replace(/^hk/i, ""),
         type:         this.assetType,
         price,
         changePercent: changePct,
@@ -145,23 +171,29 @@ export class HKStockService extends TencentBaseService {
 
   protected override parseSinaResponse(text: string): MarketItem[] {
     const items: MarketItem[] = [];
+    const seen = new Set<string>();
     for (const line of text.split(";").map((l) => l.trim()).filter(Boolean)) {
       const match = line.match(/^var\s+hq_str_(?:rt_)?([a-zA-Z0-9]+)="([^"]*)"$/);
       if (!match || !match[2]) { continue; }
 
-      const fullCode = match[1] ?? "";
+      // 身份归一与主源一致：hk00700 / hkHSI，修复新浪回包大小写分裂。
+      const fullCode = this.normalizeCode(match[1] ?? "");
+      if (seen.has(fullCode)) { continue; }
       const f = match[2].split(",");
       if (f.length < 13) { continue; }
 
-      const price = parseFloat(f[6] ?? "") || 0;
-      const prevClose = parseFloat(f[3] ?? "") || 0;
-      const open = parseFloat(f[2] ?? "") || 0;
-      const high = parseFloat(f[4] ?? "") || 0;
-      const low = parseFloat(f[5] ?? "") || 0;
-      if (price <= 0 && prevClose <= 0) { continue; }
+      // 与主源同口径：现价必须有限且 >0。
+      const price = parseStrictFloat(f[6]);
+      if (price === undefined || price <= 0) { continue; }
+      seen.add(fullCode);
 
-      const rawChangeAmt = parseFloat(f[7] ?? "");
-      const rawChangePct = parseFloat(f[8] ?? "");
+      const prevClose = positiveOrUndefined(parseStrictFloat(f[3]));
+      const open = positiveOrUndefined(parseStrictFloat(f[2]));
+      const high = positiveOrUndefined(parseStrictFloat(f[4]));
+      const low = positiveOrUndefined(parseStrictFloat(f[5]));
+
+      const rawChangeAmt = parseStrictFloat(f[7]) ?? Number.NaN;
+      const rawChangePct = parseStrictFloat(f[8]) ?? Number.NaN;
       const { changeAmt, changePct } = this.selfHealChange(price, prevClose, rawChangeAmt, rawChangePct, fullCode);
       const symbol = fullCode.replace(/^hk/i, "");
 
@@ -177,8 +209,8 @@ export class HKStockService extends TencentBaseService {
         high,
         low,
         change: changeAmt,
-        volume: parseFloat(f[12] ?? "") || 0,
-        turnover: parseOptionalFloat(f[11]),
+        volume: nonNegativeOrUndefined(parseStrictFloat(f[12])),
+        turnover: nonNegativeOrUndefined(parseOptionalFloat(f[11])),
         currency: this.currency,
         dataSource: "新浪财经 (备用源)",
       });

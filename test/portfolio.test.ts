@@ -291,8 +291,10 @@ const GOLDEN_SINA_FX_TEXT = [
 ].join("\n");
 
 void test("parseSinaFxResponse - 实测黄金样本：字段[8]最新价正确提取（不得误取[3]昨收）", () => {
-  const rates = parseSinaFxResponse(GOLDEN_SINA_FX_TEXT);
+  // 样本为 2026-11-13 实测报文：注入样本时刻的 now，避免 72h 新鲜度校验随真实日期推进误杀黄金样本
+  const rates = parseSinaFxResponse(GOLDEN_SINA_FX_TEXT, Date.parse("2026-11-13T10:05:00+08:00"));
   assert.ok(rates, "黄金样本应解析成功");
+  assert.strictEqual(rates.fetchedAt, Date.parse("2026-11-13T10:00:02+08:00"), "fetchedAt 应如实取 usdcny 报文时刻");
   assert.strictEqual(rates.usdToCny, 6.6677);
   assert.strictEqual(rates.hkdToCny, 0.850029326);
   assert.ok(rates.fetchedAt > 0);
@@ -483,11 +485,12 @@ void test("resolveFxNetworkOptions - 汇率请求遵从用户代理配置（回�
     await cfg.update("aShare.networkMode", "proxy", vscode.ConfigurationTarget.Global);
     await cfg.update("aShare.proxyUrl", "http://127.0.0.1:7890", vscode.ConfigurationTarget.Global);
     const proxied = resolveFxNetworkOptions();
+    assert.ok(proxied, "代理模式下必须返回网络选项");
     assert.strictEqual(proxied.mode, "proxy", "A股板块设为代理时汇率请求不得直连");
     assert.strictEqual(proxied.proxyUrl, "http://127.0.0.1:7890");
 
     await cfg.update("aShare.networkMode", "direct", vscode.ConfigurationTarget.Global);
-    assert.strictEqual(resolveFxNetworkOptions().mode, "direct", "切回直连应即时生效");
+    assert.strictEqual(resolveFxNetworkOptions()?.mode, "direct", "切回直连应即时生效");
   } finally {
     await cfg.update("aShare.networkMode", savedMode, vscode.ConfigurationTarget.Global);
     await cfg.update("aShare.proxyUrl", savedUrl, vscode.ConfigurationTarget.Global);

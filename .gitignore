@@ -13,6 +13,8 @@ npm-debug.log*
 yarn-debug.log*
 yarn-error.log*
 pnpm-lock.yaml
+pnpm-workspace.yaml
+.npmrc
 *.log
 _verify_*
 ml_*.txt
@@ -27,10 +29,14 @@ ml_*.txt
 *.sw?
 *.zip
 *.vsix
+# 待手动上传的安装包需要在编辑器文件树里可见（VS Code 会隐藏被 git 忽略的文件）。
+# 仅放行仓库根目录的 marketlens-*.vsix；它仍被 .vscodeignore 排除在 VSIX 之外，禁止提交。
+!marketlens-*.vsix
 .workbuddy
 .workbuddy-ai
 .trae
 site
+docs/
 scripts/.readme-hash
 
 .CHANGELOG.full.bak

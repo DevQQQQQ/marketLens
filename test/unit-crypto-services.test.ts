@@ -294,7 +294,7 @@ void test("SafeTrade - symbol 标准化、解析与失效抑制契约", () => {
   assert.strictEqual(parsed.volume, 123456.78);
   assert.strictEqual(parsed.currency, "USDT");
   assert.strictEqual(parsed.dataSource, "SafeTrade");
-  assert.strictEqual(parsed.updateTime, 1711234567000);
+  assert.strictEqual(parsed.updateTime, undefined, "过旧 at（2024 年样本）不得冒充行情更新时间（审计修复）");
   assert.ok(parsed.change !== undefined && parsed.change > 0, "涨跌额必须正确反推");
 
   // 3. BTC 计价对
@@ -369,7 +369,7 @@ void test("SafeTradeService.parseTicker - 缺失或非正最新价时返回 null
   assert.strictEqual(valid.changePercent, 5);
 });
 
-void test("SafeTradeService - 抑制 TTL 过期后必须清零连续失败计数，单次抖动不得立即再抑制", async (t) => {
+void test("SafeTradeService - 网络超时不计失效抑制（审计 P1：429/5xx/网络与标的失效区分）", async (t) => {
   // Node 20.4+ 的 MockTimers.enable 才支持对象形式 { apis }；@types/node 18 只声明了数组形式 enable(timers?)。
   const mockTimers = t.mock.timers as unknown as {
     enable(opts?: { apis?: Array<"setTimeout" | "setInterval" | "setImmediate" | "Date">; now?: number }): void;
@@ -384,25 +384,17 @@ void test("SafeTradeService - 抑制 TTL 过期后必须清零连续失败计数
     throw new Error("ETIMEDOUT");
   });
   try {
-    // 连续 3 次非 400/404 失败触发临时抑制
+    // 连续网络超时属于通道故障而非标的失效：不得累计进失效抑制
     await svc.fetchSingleQuote("safetrade:prlusdt", { mode: "direct" });
     await svc.fetchSingleQuote("safetrade:prlusdt", { mode: "direct" });
     await svc.fetchSingleQuote("safetrade:prlusdt", { mode: "direct" });
-    assert.strictEqual(svc.isSymbolSuppressed("safetrade:prlusdt"), true);
+    assert.strictEqual(svc.isSymbolSuppressed("safetrade:prlusdt"), false, "网络超时不得误抑制有效标的");
     assert.strictEqual(calls, 3);
 
-    // 模拟 10 分钟 TTL 过期：只推进时钟，不改写 InvalidSymbolCache 内部 Map
     mockTimers.tick(10 * 60 * 1000 + 1);
-    assert.strictEqual(svc.isSymbolSuppressed("safetrade:prlusdt"), false);
-
-    // TTL 过期后第 1 次失败不得立即再次抑制
     await svc.fetchSingleQuote("safetrade:prlusdt", { mode: "direct" });
-    assert.strictEqual(calls, 4);
-    assert.strictEqual(
-      svc.isSymbolSuppressed("safetrade:prlusdt"),
-      false,
-      "TTL 过期后单次失败不得立即再抑制，必须重新累计满 3 次"
-    );
+    assert.strictEqual(calls, 4, "未被抑制时后续轮询照常重试");
+    assert.strictEqual(svc.isSymbolSuppressed("safetrade:prlusdt"), false);
   } finally {
     setCustomHttpExecutor(undefined);
   }

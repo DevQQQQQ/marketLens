@@ -38,8 +38,8 @@ export function resolveItemSection(
   item: { symbol?: string; type?: string },
   groupName: string
 ): MarketSection | undefined {
-  if (isFundGroupName(groupName)) return "fund";
   const assetType = resolveItemAssetType(item, groupName);
+  if (isFundGroupName(groupName) && (assetType === "A_SHARE" || assetType === undefined)) return "fund";
   return assetType ? ASSET_TYPE_TO_SECTION_MAP[assetType] : undefined;
 }
 
@@ -51,7 +51,6 @@ export function resolveGroupSection(
   groupName: string,
   items?: Array<{ symbol?: string; type?: string }>
 ): MarketSection | undefined {
-  if (isFundGroupName(groupName)) return "fund";
   if (items && items.length > 0) {
     const firstValid = items.find((it) => it && (it.symbol || it.type));
     if (firstValid) {

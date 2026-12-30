@@ -41,6 +41,8 @@ export function isSameSymbol(a?: string, b?: string): boolean {
 export function normalizeSymbolKey(sym?: string): string {
   if (!sym) return "";
   const s = sym.trim();
+  if (/^0x[0-9a-fA-F]{40}$/.test(s)) return s.toLowerCase();
+  if (/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(s)) return s;
 
   // SafeTrade 矿币/代币：与 SafeTradeService.normalizeSymbol 同口径，去除空白与非字母数字分隔符
   if (/^safetrade:/i.test(s)) {
@@ -51,10 +53,10 @@ export function normalizeSymbolKey(sym?: string): string {
 
   // 1. 港股：hk 前缀或裸 1~5 位数字（A 股为 6 位，裸短数字只可能是港股）
   if (/^hk\d+$/.test(clean)) {
-    return "hk" + clean.slice(2).replace(/^0+/, "");
+    return "hk" + (clean.slice(2).replace(/^0+/, "") || "0");
   }
   if (/^\d{1,5}$/.test(clean)) {
-    return "hk" + clean.replace(/^0+/, "");
+    return "hk" + (clean.replace(/^0+/, "") || "0");
   }
   if (clean === "hsi" || clean === "hkhsi") return "hkhsi";
   if (clean === "hstech" || clean === "hkhstech") return "hkhstech";
@@ -66,17 +68,23 @@ export function normalizeSymbolKey(sym?: string): string {
 
   // 3. 如果是美股：去除显式分隔符前缀（如 us.aapl, us_aapl, us-aapl -> aapl, us.usb -> usb, us.brk.b -> brkb）
   if (/^us[\._\-]/i.test(s)) {
-    return s.replace(/^us[\._\-]/i, "").toLowerCase().replace(/[\._\-\/]/g, "");
+    return normalizeClassShareKey(s.replace(/^us[\._\-]/i, ""));
   }
 
   // 4. 腾讯美股前缀格式（区分大小写：小写 us + 大写字母，如 usAAPL -> aapl, usAMD -> amd, usNET -> net, usUSB -> usb, usBRK.B -> brkb）
   // 真实大写 ticker（如 USB, USM, USA）首字母为大写 U，不会被误剥离
   if (/^us[A-Z]/.test(s)) {
-    return s.slice(2).toLowerCase().replace(/[\._\-\/]/g, "");
+    return normalizeClassShareKey(s.slice(2));
   }
-
-  // A股保留 sh/sz/bj 前缀，其他（包括 USB, B, BTCUSDT, SOL/USDT, 合约地址等）直接返回 clean
+  if (/^[a-zA-Z]{1,5}[\.\-_/][a-zA-Z]{1,2}$/.test(s)) {
+    return normalizeClassShareKey(s);
+  }
   return clean;
+}
+
+/** 类股代码归一：分隔符统一为点号并保留，如 BRK-A / BRK.A → brk.a（≠ brka） */
+function normalizeClassShareKey(raw: string): string {
+  return raw.toLowerCase().replace(/[\-_\/]/g, ".").replace(/\.{2,}/g, ".");
 }
 
 /**
@@ -96,14 +104,17 @@ function getSymbolKey(sym) {
   if (!sym) return '';
   var s = sym.trim();
   if (/^safetrade:/i.test(s)) return 'safetrade:' + s.slice(10).toLowerCase().replace(/[^a-z0-9]/g, '');
+  if (/^0x[0-9a-fA-F]{40}$/.test(s)) return s.toLowerCase();
+  if (/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(s)) return s;
   var clean = s.toLowerCase().replace(/[\\._\\-\\/]/g, '');
-  if (/^hk\\d+$/.test(clean)) return 'hk' + clean.slice(2).replace(/^0+/, '');
-  if (/^\\d{1,5}$/.test(clean)) return 'hk' + clean.replace(/^0+/, '');
+  if (/^hk\\d+$/.test(clean)) return 'hk' + (clean.slice(2).replace(/^0+/, '') || '0');
+  if (/^\\d{1,5}$/.test(clean)) return 'hk' + (clean.replace(/^0+/, '') || '0');
   if (clean === 'hsi' || clean === 'hkhsi') return 'hkhsi';
   if (clean === 'hstech' || clean === 'hkhstech') return 'hkhstech';
   if (/^\\d{6}$/.test(clean)) return normalizeAShareCode(clean);
-  if (/^us[\\._\\-]/i.test(s)) return s.replace(/^us[\\._\\-]/i, '').toLowerCase().replace(/[\\._\\-\\/]/g, '');
-  if (/^us[A-Z]/.test(s)) return s.slice(2).toLowerCase().replace(/[\\._\\-\\/]/g, '');
+  if (/^us[\\._\\-]/i.test(s)) return s.replace(/^us[\\._\\-]/i, '').toLowerCase().replace(/[\\-_\\/]/g, '.');
+  if (/^us[A-Z]/.test(s)) return s.slice(2).toLowerCase().replace(/[\\-_\\/]/g, '.');
+  if (/^[a-zA-Z]{1,5}[\\.\\-_/][a-zA-Z]{1,2}$/.test(s)) return s.toLowerCase().replace(/[\\-_\\/]/g, '.');
   return clean;
 }
 function normalizeAShareCode(raw) {

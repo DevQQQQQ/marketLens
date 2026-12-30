@@ -12,6 +12,7 @@ import { DEFAULT_PROXY_PORT, DEFAULT_PROXY_URL, ProxyUrlValidationError } from "
 import {
   readConfig,
   getWatchlistFingerprint,
+  getWatchlistContentFingerprint,
   applyProxyToAllSections,
   applyStatusBarToAllSections,
   recomputeStatusBarEnabled,
@@ -49,14 +50,20 @@ function fireAndForgetPersist(label: string, task: PromiseLike<unknown>): void {
   });
 }
 
+function closeSensitiveSurfaces(): void {
+  SettingsWebviewPanel.currentPanel?.dispose();
+  MarketPanoramaWebviewPanel.currentPanel?.dispose();
+  void Promise.resolve(vscode.commands.executeCommand("workbench.action.closeQuickOpen")).catch(() => undefined);
+}
+
 export async function activate(context: vscode.ExtensionContext): Promise<void> {
   logger.init(context);
   logger.info("MarketLens 正在激活...");
 
   // 老用户平滑迁移：fire-and-forget，不阻塞冷启动（activationEvents 是 onStartupFinished，
   // 迁移不影响后续初始化链，仅写 globalState 一次）
-  void migrateLegacyBinanceGroup(context);
-  void migrateLegacyColorScheme(context);
+  fireAndForgetPersist("Binance 分组迁移", migrateLegacyBinanceGroup(context));
+  fireAndForgetPersist("配色迁移", migrateLegacyColorScheme(context));
 
   let config = readConfig();
 
@@ -126,17 +133,19 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     {}
   ) ?? {};
   const validatedSortModes: Record<string, import("./types").GroupSortMode> = {};
-  for (const [group, mode] of Object.entries(savedSortModes)) {
+  const safeSavedSortModes = savedSortModes && typeof savedSortModes === "object" && !Array.isArray(savedSortModes) ? savedSortModes : {};
+  for (const [group, mode] of Object.entries(safeSavedSortModes)) {
     if ((GROUP_SORT_MODES as readonly string[]).includes(mode)) {
       validatedSortModes[group] = mode;
     }
   }
   treeProvider.setAllGroupSortModes(validatedSortModes);
   treeProvider.onGroupSortModeChangeCallback = async () => {
-    await context.globalState.update(
-      "marketlens.groupSortModes",
-      treeProvider.getAllGroupSortModes()
-    );
+    try {
+      await context.globalState.update("marketlens.groupSortModes", treeProvider.getAllGroupSortModes());
+    } catch (err) {
+      logger.warn("分组排序模式落盘失败", err);
+    }
   };
 
   // 绑定拖拽排序回调（支持多选原子批量重排）
@@ -270,6 +279,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       statusBar.setMaskMode(config.maskMode);
       treeProvider.setMaskMode(config.maskMode);
       alertHistoryProvider.refresh();
+      if (config.maskMode) closeSensitiveSurfaces();
     } else if (key === "colorNeutral") {
       config.colorNeutral = !!value;
       statusBar.setColorNeutral(config.colorNeutral);
@@ -406,12 +416,15 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   let pendingAffectsColorScheme = false;
   let pendingAffectsColorNeutral = false;
   let baselineFingerprint: string | undefined;
+  let baselineContentFingerprint: string | undefined;
 
   const flushConfigChange = () => {
     try {
       _configDebounceTimer = undefined;
       const oldFingerprint = baselineFingerprint ?? getWatchlistFingerprint(config.watchlist);
+      const oldContentFingerprint = baselineContentFingerprint ?? getWatchlistContentFingerprint(config.watchlist);
       baselineFingerprint = undefined;
+      baselineContentFingerprint = undefined;
 
       const hadNetworkChange = pendingAffectsNetwork;
       const hadColorSchemeChange = pendingAffectsColorScheme;
@@ -424,7 +437,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 
       if (hadColorSchemeChange && !hadColorNeutralChange) {
         const cfg = vscode.workspace.getConfiguration("marketlens");
-        if (cfg.get<boolean>("colorNeutral")) {
+        if (config.colorNeutral) {
           fireAndForgetPersist("配色中性化复位", cfg.update("colorNeutral", false, vscode.ConfigurationTarget.Global));
           config.colorNeutral = false;
         }
@@ -445,7 +458,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       MarketPanoramaWebviewPanel.setColorScheme(config.colorScheme);
 
       const isFromRecentWebview = Date.now() - lastWebviewUpdateTimestamp < 400;
-      const watchlistContentChanged = oldFingerprint !== getWatchlistFingerprint(config.watchlist);
+      const watchlistSymbolsChanged = oldFingerprint !== getWatchlistFingerprint(config.watchlist);
+      const watchlistContentChanged = oldContentFingerprint !== getWatchlistContentFingerprint(config.watchlist);
 
       scheduler.updateStatusBar(config);
       // 若变更由 Webview 面板发起且自选内容未变动，onDidUpdateSetting 已执行即时内存重排，跳过落盘二次重复 rebuild
@@ -456,7 +470,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 
       // 仅在网络/轮询周期/板块开关变动，或自选列表发生实际标的增删时才重启定时器并触发网络拉取
       // 纯 UI 配置（如 maskMode, colorNeutral, statusBar）或同组拖拽、跨组移动完全不重复打全量网络（标的报价已在内存缓存中）
-      if (hadNetworkChange || watchlistContentChanged) {
+      if (!config.autoRefresh) {
+        scheduler.stop();
+      } else if (hadNetworkChange || watchlistSymbolsChanged) {
         resetProxyCache();
         marketManager.clearInvalidCache();
         scheduler.start();
@@ -473,17 +489,17 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         // 设置面板的入口一旦落盘，立即同步到内存单一写入口，避免这段窗口内
         // isMasked() / canOpenPrompt() 放行本应被拒绝的敏感操作。
         if (e.affectsConfiguration("marketlens.maskMode")) {
-          const nextMaskMode = vscode.workspace
-            .getConfiguration("marketlens")
-            .get<boolean>("maskMode", false);
+          const nextMaskMode = readConfig().maskMode;
           if (statusBar.isMaskModeActive() !== nextMaskMode) {
             statusBar.setMaskMode(nextMaskMode);
             treeProvider.setMaskMode(nextMaskMode);
             alertHistoryProvider.refresh();
+            if (nextMaskMode) closeSensitiveSurfaces();
           }
         }
         if (baselineFingerprint === undefined) {
           baselineFingerprint = getWatchlistFingerprint(config.watchlist);
+          baselineContentFingerprint = getWatchlistContentFingerprint(config.watchlist);
         }
         if (affectsNetworkConfig(e)) {
           pendingAffectsNetwork = true;
@@ -526,6 +542,7 @@ export function deactivate(): void {
   }
 
   SettingsWebviewPanel.currentPanel?.dispose();
+  MarketPanoramaWebviewPanel.currentPanel?.dispose();
 
   // 三个静态注入位必须全部复位：activate 会重新注入，遗留旧实例会让 deactivate 之后的
   // 任何 webview 回调继续持有上一轮的 statusBar/config/quoteCache 引用。
@@ -533,7 +550,7 @@ export function deactivate(): void {
   SettingsWebviewPanel.getQuoteCache = undefined;
   SettingsWebviewPanel.globalState = undefined;
 
-  setMaskSnapshotSource(() => ({ bossKeyActive: false, maskMode: false }));
+  setMaskSnapshotSource(() => ({ bossKeyActive: false, maskMode: true }));
   resetIpoCache();
 
   _scheduler?.dispose();

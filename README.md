@@ -8,7 +8,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/VS_Code-^1.85.0-007ACC?logo=visualstudiocode" alt="VS Code Version">
   <img src="https://img.shields.io/badge/License-MIT-green.svg" alt="License">
-  <img src="https://img.shields.io/badge/Release-v1.4.6-blue.svg" alt="Version">
+  <img src="https://img.shields.io/badge/Release-v1.4.7-blue.svg" alt="Version">
   <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-orange" alt="Platform">
 </p>
 
@@ -122,7 +122,7 @@
 - **原生 Squarified 矩形树图 (Treemap)**：零第三方依赖自研几何排布算法，按成交额/市值权重与涨跌幅色彩自适应渲染 A 股 80+ 行业板块、港股核心龙头、美股科技七巨头 (Magnificent 7)、热门 ETF 及主流加密资产热力图；
 - **全球宏观与大宗外汇**：道琼斯、纳斯达克、标普500、日经225、恒生指数、上证指数，纽约黄金、WTI 原油、离岸人民币实时汇率；
 - **加密货币宏观情绪**：Alternative.me 恐慌与贪婪指数（0~100）半圆仪表盘与过去 7 天对比，币安 24h 现货领涨/领跌 Top 5 排行榜；
-- **轻量独立 HUD**：按需懒加载并提供 6 个市场 Tab 骨架，关闭浮窗立即停止轮询，0 后台常驻开销；老板键联动自动关闭，兼顾隐私。
+- **轻量独立 HUD**：按需懒加载并提供 7 个市场 Tab 骨架，关闭浮窗立即停止轮询，0 后台常驻开销；老板键联动自动关闭，兼顾隐私。
 
 ---
 

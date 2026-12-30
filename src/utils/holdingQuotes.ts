@@ -73,7 +73,6 @@ export function extractHoldingQuotes(
   };
 
   const result: HoldingItemQuote[] = [];
-  const seenSymbols = new Set<string>();
 
   for (const [groupName, items] of Object.entries(watchlist || {})) {
     const isFundGroup = isFundGroupName(groupName);
@@ -93,7 +92,7 @@ export function extractHoldingQuotes(
 
       if (options) {
         const assetType = resolveItemAssetType(conf, groupName);
-        if (isFundGroup) {
+        if (isFundGroup && resolveItemSection(conf, groupName) === "fund") {
           if (
             options.fund?.enabled === false ||
             (!forPortfolio && options.fund?.statusBar === false)
@@ -114,7 +113,7 @@ export function extractHoldingQuotes(
       }
 
       const normKey = normalizeSymbolKey(conf.symbol);
-      if (seenSymbols.has(normKey)) continue;
+      // 同标的多笔持仓逐条计入，行情按身份复用
 
       // 裸 6 位代码兜底：与 extractStatusBarQuotes 同口径，补交易所前缀回查缓存
       const aShareFallbackKey = /^\d{6}$/.test(conf.symbol.trim()) ? normalizeAShareCode(conf.symbol) : "";
@@ -127,9 +126,10 @@ export function extractHoldingQuotes(
       // 造成「明细市值 Infinity、总账少算、两者对不上」。必须和 cost/shares 同口径消毒。
       if (!q || q.price === undefined || !Number.isFinite(q.price) || q.price <= 0) continue;
 
-      seenSymbols.add(normKey);
-
       const currency = resolveQuoteCurrency(q);
+      // 计价货币未知（如非稳定币/BTC/ETH 计价的加密对）：无法折算，跳过持仓入账，
+      // 禁止冒充 USDT 把未知计价市值混入总账（§5.5）。
+      if (!currency) continue;
 
       result.push({
         name: resolveItemDisplayName(conf.name, conf.symbol, q, conf.alias),

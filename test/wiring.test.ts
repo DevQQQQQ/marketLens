@@ -67,6 +67,12 @@ function installWebviewMessageHarness() {
       for (const listener of listeners) {
         await listener(msg);
       }
+      // guardMessageHandler 返回 void（宿主忽略回调返回值），且 updateSetting/alerts
+      // 经串行写入链异步落盘：await listener 只等到同步段，必须冲刷任务队列，
+      // 否则断言读到的是落盘前旧值（代理规范化用例曾因此误报）。
+      for (let i = 0; i < 3; i++) {
+        await new Promise((resolve) => setImmediate(resolve));
+      }
     },
     uninstall: () => {
       (vscode.window as any).createWebviewPanel = originalPanel;
@@ -168,6 +174,8 @@ void test("R2026-12-P2-1 关闭单个板块不得把用户显式关闭的状态�
 
 void test("backupHelper - exportSettingsToFile 与 importSettingsFromFile 全流程", async () => {
   (vscode as any).__resetMock();
+  // feedback 快照注入前默认脱敏（fail-safe），本用例走正常导出/导入路径须显式注入未脱敏快照
+  setMaskSnapshotSource(() => ({ bossKeyActive: false, maskMode: false }));
 
   const mockConfig = readConfig();
   mockConfig.proxyPort = 9999;
@@ -632,6 +640,41 @@ void test("extension 与 commands - 扩展完整生命周期与命令分发集�
   assert.strictEqual(SettingsWebviewPanel.globalState, undefined, "deactivate 必须复位 globalState 注入");
 });
 
+void test("toggleColorNeutral - 外部入口改过 colorNeutral 后快捷键必须以磁盘现值为准（回归：陈旧缓存导致按了没反应）", async () => {
+  (vscode as any).__resetMock();
+  const { activate, deactivate } = await import("../src/extension.ts");
+  const subscriptions: any[] = [];
+  const mockContext: any = {
+    subscriptions,
+    extensionUri: vscode.Uri.file("/mock/extension"),
+    globalState: { get: () => undefined, update: async () => {} },
+  };
+  setCachedIpoForTesting([]);
+  setFxRateFetcherForTesting(async () => undefined);
+  await activate(mockContext);
+  const cfg = vscode.workspace.getConfiguration("marketlens");
+  try {
+    // 1. 快捷键首次切换：false -> true
+    await vscode.commands.executeCommand("marketlens.toggleColorNeutral");
+    assert.strictEqual(cfg.get("colorNeutral"), true, "首次按键必须开启颜色脱敏");
+
+    // 2. 模拟外部入口（设置面板 / 导入备份 / 恢复默认）把 colorNeutral 改回 false
+    await cfg.update("colorNeutral", false, vscode.ConfigurationTarget.Global);
+
+    // 3. 再次按键：必须基于磁盘现值 false 翻到 true；沿用旧缓存会把 false 再写一遍导致静默失效
+    await vscode.commands.executeCommand("marketlens.toggleColorNeutral");
+    assert.strictEqual(
+      cfg.get("colorNeutral"),
+      true,
+      "外部改动后快捷键必须按磁盘现值翻转，不得沿用上一次快捷键写入值"
+    );
+  } finally {
+    deactivate();
+    resetIpoCache();
+    setFxRateFetcherForTesting(undefined);
+  }
+});
+
 // ── AGENTS.md §5.2 / §5.4 / §5.5 回归 ─────────────────────────
 
 /** 构造一个带完整上下文的树节点（confSymbol 与 item.symbol 可分列，用于验证符号身份匹配） */
@@ -693,9 +736,10 @@ void test("R2026-12-P1-6 回归 - 板块开关与条目过滤同源：基金分�
 void test("R2026-12-P1-7 回归 - 今日盈亏公式单一出口，Tooltip 关闭 HTML 渲染并转义外部报文名称", async () => {
   const { deriveTodayProfit } = await import("../src/utils/todayProfit.ts");
 
-  // 1. 反推优先级：真实涨跌额 > 今开 > 昨收 > 涨跌幅反推
+  // 1. 反推优先级：真实涨跌额 > 昨收价差（含跳空）> 涨跌幅反推 > 今开价差兜底
   assert.strictEqual(deriveTodayProfit({ price: 12, change: 1.5, open: 11, prevClose: 10, changePercent: 20 }, 100), 150);
-  assert.strictEqual(deriveTodayProfit({ price: 12, change: NaN, open: 11, prevClose: 10 }, 100), 100);
+  assert.strictEqual(deriveTodayProfit({ price: 12, change: NaN, open: 11, prevClose: 10 }, 100), 200, "昨收优先于今开：跳空部分也是今日盈亏");
+  assert.strictEqual(deriveTodayProfit({ price: 12, open: 11 }, 100), 100, "只有今开时才走今开兜底");
   assert.strictEqual(deriveTodayProfit({ price: 12, open: 0, prevClose: 10 }, 100), 200);
   assert.strictEqual(deriveTodayProfit({ price: 12, changePercent: 20 }, 100), 200, "由涨跌幅反推昨收：12 / 1.2 = 10");
   assert.strictEqual(deriveTodayProfit({ price: 12, changePercent: -100 }, 100), 0, "changePercent=-100 时锁定 prevPrice 防除零");
@@ -908,7 +952,7 @@ void test("R2026-12-P2-8 回归 - 预警规则消毒与增量回写（拒绝原�
     "btcusdt": { "symbol": "btcusdt" }
   }`);
   const cleaned = sanitizeAlerts(dirty);
-  assert.deepStrictEqual(Object.keys(cleaned), ["hk00700"], "只保留合法标的与合法阈值");
+  assert.deepStrictEqual(Object.keys(cleaned), ["hk700"], "只保留合法标的与合法阈值，且键归一为规范形态 hk700");
   assert.strictEqual(Object.prototype.hasOwnProperty.call(cleaned, "__proto__"), false);
   assert.strictEqual(({} as any).above, undefined, "消毒结果不得污染 Object.prototype");
 
@@ -922,15 +966,15 @@ void test("R2026-12-P2-8 回归 - 预警规则消毒与增量回写（拒绝原�
   assert.ok(next, "合法增量必须被接受");
   assert.deepStrictEqual(
     Object.keys(next!).sort(),
-    ["hk00700", "sh600519"],
+    ["hk700", "sh600519"],
     "同一标的的历史别名键必须被规范键取代，不得永久并存"
   );
   assert.strictEqual((next! as any)["sh600519"].above, 999);
-  assert.strictEqual((next! as any)["hk00700"].above, 300, "未触碰的标的必须原样保留");
+  assert.strictEqual((next! as any)["hk700"].above, 300, "未触碰的标的必须原样保留（键归一为 hk700）");
 
   // 3. 删除语义：rule 传 null 时剔除该标的全部键
   const removed = applyAlertRuleDelta(next as any, "sh600519", null);
-  assert.deepStrictEqual(Object.keys(removed!), ["hk00700"]);
+  assert.deepStrictEqual(Object.keys(removed!), ["hk700"]);
 
   // 4. 非法输入拒绝：非字符串键 / 危险键 / 空键
   assert.strictEqual(applyAlertRuleDelta(disk as any, "__proto__", { symbol: "x", above: 1 }), null);
@@ -1161,7 +1205,8 @@ void test("R2026-12-P1-2 回归 - 设置面板拦截分支的日志只落不可�
       await harness.fire({ command: "openExternal", url: "vscode://file/C:/Users/me/settings.json" });
     });
     const urlLog = urlLines.join("\n");
-    assert.ok(urlLog.includes("拦截到非 HTTP/HTTPS 外部链接请求"), urlLog);
+    assert.ok(urlLog.includes("拦截到非白名单外部链接请求"), urlLog);
+    assert.match(urlLog, /拦截到非白名单外部链接请求: #[0-9a-f]{6}/, urlLog);
     assert.ok(!urlLog.includes("settings.json") && !urlLog.includes("vscode://"), `日志不得回显原始 URL: ${urlLog}`);
 
     // 3. 处理器内部抛错必须被 guardMessageHandler 接住：既不冒未处理拒绝，也不炸掉面板
@@ -1211,7 +1256,14 @@ void test("R2026-12-P1-3 回归 - 设置面板与备份导入的代理地址全�
     await harness.fire({ command: "updateSetting", key: "binance.proxyUrl", value: "http://proxy.corp.example:3128/" });
     assert.strictEqual(readConfig().binance.proxyUrl, "http://proxy.corp.example:3128", readConfig().binance.proxyUrl);
     await harness.fire({ command: "updateSetting", key: "alpha.proxyUrl", value: "   " });
-    assert.strictEqual(readConfig().alpha.proxyUrl, "   ", "空白输入表示继承，不得被写成规范化后的默认地址");
+    // readConfig 会把空白派生为继承的全局代理，故须查原始落盘值：
+    // 空白必须原样保留，不得被写成规范化后的默认地址（否则继承语义丢失）。
+    assert.strictEqual(
+      vscode.workspace.getConfiguration("marketlens").get<string>("alpha.proxyUrl"),
+      "   ",
+      "空白输入表示继承，不得被写成规范化后的默认地址"
+    );
+    assert.strictEqual(readConfig().alpha.proxyUrl, "http://127.0.0.1:10808", "空白板块代理读取时继承全局");
 
     // 2b. 远程不安全协议与远程认证代理必须被拒绝且不落盘（S-3 / P-1）
     const binanceBeforeReject = readConfig().binance.proxyUrl;

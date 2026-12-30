@@ -39,6 +39,8 @@ interface IpoRuntimeState {
   /** 内存缓存：记录当天抓取的全量申购列表，避免单日重复请求 */
   cachedIpoDate: string | undefined;
   cachedIpoItems: IpoItem[] | undefined;
+  // 缓存写入时刻（毫秒）：当日缓存加 TTL，过期重抓，避免全天锁死旧数据
+  cachedFetchedAt: number | undefined;
   fetchGeneration: number;
   /** 在途中单例任务锁：彻底杜绝激活瞬间多入口并发重复弹窗 (IPO-13) */
   inFlightCheck: Promise<void> | null;
@@ -46,9 +48,16 @@ interface IpoRuntimeState {
   manualInFlightCheck: Promise<void> | null;
 }
 
+// 当日缓存 TTL：30 分钟；手动刷新绕过缓存（forceRefresh）
+const IPO_CACHE_TTL_MS = 30 * 60 * 1000;
+// 东财分页：pageSize=50，pageNumber 递增，上限 10 页防止异常响应无限翻页
+const IPO_PAGE_SIZE = 50;
+const IPO_MAX_PAGES = 10;
+
 const state: IpoRuntimeState = {
   cachedIpoDate: undefined,
   cachedIpoItems: undefined,
+  cachedFetchedAt: undefined,
   fetchGeneration: 0,
   inFlightCheck: null,
   manualInFlightCheck: null,
@@ -59,6 +68,7 @@ export function resetIpoCache(): void {
   state.fetchGeneration++;
   state.cachedIpoDate = undefined;
   state.cachedIpoItems = undefined;
+  state.cachedFetchedAt = undefined;
 }
 
 /** 测试辅助注入缓存（供单元测试注入 mock 数据，避免直连外网） */
@@ -66,6 +76,7 @@ export function setCachedIpoForTesting(items: IpoItem[], dateStr?: string): void
   state.fetchGeneration++;
   state.cachedIpoDate = dateStr || getBeijingTodayString();
   state.cachedIpoItems = [...items];
+  state.cachedFetchedAt = Date.now();
 }
 
 /** 获取北京时间今日日期字符串 (YYYY-MM-DD) */
@@ -95,35 +106,80 @@ function getNetworkOptions(custom?: { mode?: "direct" | "proxy"; proxyUrl?: stri
   return res;
 }
 
-/** 抓取 A 股今日新股申购列表 */
+// 字段严格提取：字符串 trim 后非空、有限数字转字符串，其余（null/对象/布尔）一律空串
+function strField(v: unknown): string {
+  if (typeof v === "string") return v.trim();
+  if (typeof v === "number" && Number.isFinite(v)) return String(v);
+  return "";
+}
+
+// 价格严格解析：有限正数（number 或纯数字字符串）才入账，非有限/占位返回 undefined
+function priceField(v: unknown): number | undefined {
+  if (typeof v === "number") return Number.isFinite(v) && v > 0 ? v : undefined;
+  if (typeof v === "string") {
+    const t = v.trim();
+    if (!/^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$/.test(t)) return undefined;
+    const n = Number(t);
+    return Number.isFinite(n) && n > 0 ? n : undefined;
+  }
+  return undefined;
+}
+
+// 东财 datacenter 分页拉取：常量 URL 为第一页模板，内部拼 pageNumber 递增。
+// 停止条件：本页返回 < pageSize、为空、或本页最旧日期已早于目标日（按日期降序，
+// 后续页只会更旧）、或达到上限页数。元素形状由调用方逐条守卫。
+async function fetchEastmoneyPaged(
+  baseUrl: string,
+  dateField: string,
+  targetDateStr: string,
+  opts: { mode: "direct" | "proxy"; proxyUrl?: string }
+): Promise<Array<Record<string, unknown>>> {
+  const all: Array<Record<string, unknown>> = [];
+  for (let page = 1; page <= IPO_MAX_PAGES; page++) {
+    const url = `${baseUrl}&pageNumber=${page}`;
+    const res = await smartNetworkGet<{ result?: { data?: unknown } }>(url, opts, { timeout: 6000 });
+    const data: unknown = res.data?.result?.data;
+    if (!Array.isArray(data)) break;
+    if (data.length === 0) break;
+    for (const raw of data) {
+      if (raw && typeof raw === "object") all.push(raw as Record<string, unknown>);
+    }
+    if (data.length < IPO_PAGE_SIZE) break;
+    // 本页最旧（末条）日期已早于目标日：目标日数据已全部覆盖，停止翻页
+    const lastRaw: unknown = data[data.length - 1];
+    const lastDate =
+      lastRaw && typeof lastRaw === "object"
+        ? strField((lastRaw as Record<string, unknown>)[dateField]).slice(0, 10)
+        : "";
+    if (lastDate && lastDate < targetDateStr) break;
+  }
+  return all;
+}
+
+// 抓取 A 股今日新股申购列表
 export async function fetchAShareIpos(
   targetDateStr: string,
   networkOpts?: { mode?: "direct" | "proxy"; proxyUrl?: string }
 ): Promise<IpoItem[]> {
   const opts = getNetworkOptions(networkOpts);
-  const res = await smartNetworkGet<{ result?: { data?: Array<Record<string, unknown>> } }>(
-    EASTMONEY_A_IPO_URL,
-    opts,
-    { timeout: 6000 }
-  );
-  const data = res.data?.result?.data;
-  if (!Array.isArray(data)) {
-    return [];
-  }
+  const data = await fetchEastmoneyPaged(EASTMONEY_A_IPO_URL, "APPLY_DATE", targetDateStr, opts);
 
   const items: IpoItem[] = [];
+  const seen = new Set<string>();
   for (const raw of data) {
-    const applyDate = String(raw.APPLY_DATE || "").slice(0, 10);
-    if (applyDate !== targetDateStr) {
-      continue;
-    }
-    const code = String(raw.SECURITY_CODE || "");
-    const name = String(raw.SECURITY_NAME || "");
-    const applyCode = raw.APPLY_CODE ? String(raw.APPLY_CODE) : code;
-    const price = typeof raw.ISSUE_PRICE === "number" ? raw.ISSUE_PRICE : String(raw.ISSUE_PRICE || "-");
-    const upper = typeof raw.ONLINE_APPLY_UPPER === "number" ? raw.ONLINE_APPLY_UPPER : 0;
+    const applyDate = strField(raw.APPLY_DATE).slice(0, 10);
+    if (applyDate !== targetDateStr) continue;
+    const code = strField(raw.SECURITY_CODE);
+    const name = strField(raw.SECURITY_NAME);
+    // 元素字段非法（缺代码/名称）跳过，不整源失败
+    if (!code || !name) continue;
+    if (seen.has(code)) continue;
+    seen.add(code);
+    const applyCode = strField(raw.APPLY_CODE) || code;
+    const price = priceField(raw.ISSUE_PRICE);
+    const upper = priceField(raw.ONLINE_APPLY_UPPER) ?? 0;
     const limitStr = upper > 0 ? `${(upper / 10000).toFixed(2)}万股` : undefined;
-    let market = raw.MARKET ? String(raw.MARKET).trim() : undefined;
+    let market = strField(raw.MARKET) || undefined;
     if (!market && /^\d{6}$/.test(code)) {
       const ex = inferAShareExchange(code);
       market = ex === "bj" ? "北交所" : ex === "sh" ? "上交所" : "深交所";
@@ -143,35 +199,29 @@ export async function fetchAShareIpos(
   return items;
 }
 
-/** 抓取 A 股今日可转债申购列表 */
+// 抓取 A 股今日可转债申购列表
 export async function fetchConvertibleBonds(
   targetDateStr: string,
   networkOpts?: { mode?: "direct" | "proxy"; proxyUrl?: string }
 ): Promise<IpoItem[]> {
   const opts = getNetworkOptions(networkOpts);
-  const res = await smartNetworkGet<{ result?: { data?: Array<Record<string, unknown>> } }>(
-    EASTMONEY_CB_URL,
-    opts,
-    { timeout: 6000 }
-  );
-  const data = res.data?.result?.data;
-  if (!Array.isArray(data)) {
-    return [];
-  }
+  const data = await fetchEastmoneyPaged(EASTMONEY_CB_URL, "PUBLIC_START_DATE", targetDateStr, opts);
 
   const items: IpoItem[] = [];
+  const seen = new Set<string>();
   for (const raw of data) {
-    const pubDate = String(raw.PUBLIC_START_DATE || "").slice(0, 10);
-    if (pubDate !== targetDateStr) {
-      continue;
-    }
-    const code = String(raw.SECURITY_CODE || "");
-    const name = String(raw.SECURITY_NAME_ABBR || raw.CORRECODE_NAME_ABBR || "");
-    const applyCode = raw.CORRECODE ? String(raw.CORRECODE) : undefined;
-    // 缺失时不伪造 100 元假值
-    const price = typeof raw.ISSUE_PRICE === "number" ? raw.ISSUE_PRICE : undefined;
-    const stockName = raw.SECURITY_SHORT_NAME ? String(raw.SECURITY_SHORT_NAME) : undefined;
-    const stockCode = raw.CONVERT_STOCK_CODE ? String(raw.CONVERT_STOCK_CODE) : undefined;
+    const pubDate = strField(raw.PUBLIC_START_DATE).slice(0, 10);
+    if (pubDate !== targetDateStr) continue;
+    const code = strField(raw.SECURITY_CODE);
+    const name = strField(raw.SECURITY_NAME_ABBR) || strField(raw.CORRECODE_NAME_ABBR);
+    if (!code || !name) continue;
+    if (seen.has(code)) continue;
+    seen.add(code);
+    const applyCode = strField(raw.CORRECODE) || undefined;
+    // 缺失/非有限时不伪造假值
+    const price = priceField(raw.ISSUE_PRICE);
+    const stockName = strField(raw.SECURITY_SHORT_NAME) || undefined;
+    const stockCode = strField(raw.CONVERT_STOCK_CODE) || undefined;
     const detail = stockName ? `正股: ${stockName}${stockCode ? ` (${stockCode})` : ""}` : undefined;
 
     items.push({
@@ -251,12 +301,27 @@ export async function fetchHkIpos(
 /** 全量聚合抓取今日可申购标的并返回网络执行状态 (IPO-2 / IPO-5) */
 export async function fetchTodayIposWithStatus(
   options: IpoFilterOptions = { includeAShare: true, includeConvertibleBond: true, includeHkShare: true },
-  date: Date = new Date()
+  date: Date = new Date(),
+  forceRefresh: boolean = false
 ): Promise<{ items: IpoItem[]; fetchFailed: boolean }> {
+  // 三项全关：直接返回空，绝不全量抓取浪费请求
+  if (
+    options.includeAShare === false &&
+    options.includeConvertibleBond === false &&
+    options.includeHkShare === false
+  ) {
+    return { items: [], fetchFailed: false };
+  }
   const targetDateStr = getBeijingTodayString(date);
 
-  // 若已有当日全量缓存，直接按当次选项过滤输出 (IPO-5)
-  if (state.cachedIpoDate === targetDateStr && state.cachedIpoItems !== undefined) {
+  // 当日缓存命中条件：日期一致 + 未超 TTL + 非手动强制刷新 (IPO-5)
+  if (
+    !forceRefresh &&
+    state.cachedIpoDate === targetDateStr &&
+    state.cachedIpoItems !== undefined &&
+    state.cachedFetchedAt !== undefined &&
+    date.getTime() - state.cachedFetchedAt < IPO_CACHE_TTL_MS
+  ) {
     return { items: filterIpoItems(state.cachedIpoItems, options), fetchFailed: false };
   }
 
@@ -307,6 +372,7 @@ export async function fetchTodayIposWithStatus(
   if (!fetchFailed) {
     state.cachedIpoDate = targetDateStr;
     state.cachedIpoItems = allItems;
+    state.cachedFetchedAt = date.getTime();
   }
 
   return { items: filterIpoItems(allItems, options), fetchFailed };
@@ -315,9 +381,10 @@ export async function fetchTodayIposWithStatus(
 /** 全量聚合抓取今日可申购标的（支持内存缓存） */
 export async function fetchTodayIpos(
   options: IpoFilterOptions = { includeAShare: true, includeConvertibleBond: true, includeHkShare: true },
-  date: Date = new Date()
+  date: Date = new Date(),
+  forceRefresh: boolean = false
 ): Promise<IpoItem[]> {
-  const { items } = await fetchTodayIposWithStatus(options, date);
+  const { items } = await fetchTodayIposWithStatus(options, date, forceRefresh);
   return items;
 }
 
@@ -498,7 +565,21 @@ async function doCheckAndTriggerIpoReminder(
     includeHkShare: ipoConfig.includeHkShare && (config.hkStock?.enabled !== false),
   };
 
-  const { items, fetchFailed } = await fetchTodayIposWithStatus(effectiveOptions, now);
+  // 有效选项全关（打新开关或板块总控全关）：不抓取。
+  // 手动时保持既有「今日暂无」提示路径；自动时静默返回且不消耗当日提醒配额。
+  if (
+    effectiveOptions.includeAShare === false &&
+    effectiveOptions.includeConvertibleBond === false &&
+    effectiveOptions.includeHkShare === false
+  ) {
+    if (manual) {
+      showInfoMessage("今日暂无可申购的新股或可转债。");
+    }
+    return;
+  }
+
+  // 手动刷新绕过当日缓存 TTL，强制重抓
+  const { items, fetchFailed } = await fetchTodayIposWithStatus(effectiveOptions, now, manual);
 
   if (items.length === 0) {
     if (manual) {

@@ -22,6 +22,12 @@ export function isDangerousConfigKey(key: string): boolean {
   return isDangerousKey(key);
 }
 
+export const MAX_GROUP_NAME_LENGTH = 64;
+export const MAX_SYMBOL_LENGTH = 128;
+export const MAX_DISPLAY_NAME_LENGTH = 64;
+export const MAX_WATCHLIST_GROUPS = 200;
+export const MAX_WATCHLIST_ITEMS = 5000;
+function truncate(value: string, max: number): string { return value.length > max ? value.slice(0, max) : value; }
 function positiveFinite(raw: unknown): number | undefined {
   return typeof raw === "number" && Number.isFinite(raw) && raw > 0 ? raw : undefined;
 }
@@ -41,8 +47,12 @@ export function sanitizeWatchlist(raw: unknown): Record<string, WatchConfigItem[
   }
 
   const result: Record<string, WatchConfigItem[]> = {};
-
-  for (const [group, items] of Object.entries(raw as Record<string, unknown>)) {
+  let totalItems = 0;
+  let groupCount = 0;
+  for (const [rawGroup, items] of Object.entries(raw as Record<string, unknown>)) {
+    const group = truncate(rawGroup.trim(), MAX_GROUP_NAME_LENGTH);
+    if (!group || groupCount >= MAX_WATCHLIST_GROUPS) continue;
+    groupCount++;
     // 与 sanitizeAlerts 同口径：原型污染键一律丢弃，防止备份导入触发 __proto__ setter
     if (isDangerousKey(group)) {
       continue;
@@ -55,7 +65,7 @@ export function sanitizeWatchlist(raw: unknown): Record<string, WatchConfigItem[
     const cleanItems: WatchConfigItem[] = [];
     for (const it of items) {
       if (typeof it === "string") {
-        const sym = it.trim();
+        const sym = truncate(it.trim(), MAX_SYMBOL_LENGTH);
         if (sym && !isDangerousKey(sym)) {
           const inferredType = resolveItemAssetType({ symbol: sym }, group) || "A_SHARE";
           // 链上标的的代码必须是合法合约地址，否则在导入阶段直接丢弃（P3-17 输入校验缺口）。
@@ -67,7 +77,7 @@ export function sanitizeWatchlist(raw: unknown): Record<string, WatchConfigItem[
       } else if (it && typeof it === "object" && !Array.isArray(it)) {
         const candidate = it as Record<string, unknown>;
         if (typeof candidate.symbol === "string") {
-          const sym = candidate.symbol.trim();
+          const sym = truncate(candidate.symbol.trim(), MAX_SYMBOL_LENGTH);
           if (sym && !isDangerousKey(sym)) {
             const rawType = candidate.type;
             const validAssetType: AssetType | undefined =
@@ -89,14 +99,14 @@ export function sanitizeWatchlist(raw: unknown): Record<string, WatchConfigItem[
             };
 
             if (typeof candidate.name === "string" && candidate.name.trim() !== "") {
-              item.name = candidate.name.trim();
+              item.name = truncate(candidate.name.trim(), MAX_DISPLAY_NAME_LENGTH);
             }
 
             if (typeof candidate.cost === "number" && Number.isFinite(candidate.cost) && candidate.cost >= 0) {
               item.cost = candidate.cost;
             }
 
-            if (typeof candidate.shares === "number" && Number.isFinite(candidate.shares) && candidate.shares > 0) {
+            if (typeof candidate.shares === "number" && Number.isFinite(candidate.shares) && candidate.shares >= 0) {
               item.shares = candidate.shares;
             }
 
@@ -105,7 +115,7 @@ export function sanitizeWatchlist(raw: unknown): Record<string, WatchConfigItem[
             }
 
             if (typeof candidate.alias === "string" && candidate.alias.trim() !== "") {
-              item.alias = candidate.alias.trim();
+              item.alias = truncate(candidate.alias.trim(), MAX_DISPLAY_NAME_LENGTH);
             }
 
             // 链上标的的代码必须是合法合约地址，否则在导入阶段直接丢弃（P3-17 输入校验缺口）。
@@ -119,7 +129,16 @@ export function sanitizeWatchlist(raw: unknown): Record<string, WatchConfigItem[
       }
     }
 
-    result[group] = cleanItems;
+    const seenExact = new Set<string>();
+    const deduped = cleanItems.filter((item) => {
+      const key = JSON.stringify(item);
+      if (seenExact.has(key)) return false;
+      seenExact.add(key);
+      return true;
+    });
+    const capped = deduped.slice(0, Math.max(0, MAX_WATCHLIST_ITEMS - totalItems));
+    totalItems += capped.length;
+    result[group] = capped;
   }
 
   return result;
@@ -129,7 +148,7 @@ export function sanitizeWatchlist(raw: unknown): Record<string, WatchConfigItem[
  * 归一化单条预警规则：数值必须为有限正数，非法一律丢弃。
  * 返回 null 表示这条规则没有任何生效阈值（等同删除）。
  */
-function normalizeAlertRule(raw: unknown): PriceAlertItem | null {
+function normalizeAlertRule(raw: unknown, fallbackSymbol?: string): PriceAlertItem | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     return null;
   }
@@ -143,18 +162,24 @@ function normalizeAlertRule(raw: unknown): PriceAlertItem | null {
     return null;
   }
 
-  const symbol = typeof candidate.symbol === "string" ? candidate.symbol.trim() : "";
+  const symbol = truncate(typeof candidate.symbol === "string" && candidate.symbol.trim() ? candidate.symbol.trim() : (fallbackSymbol || ""), MAX_SYMBOL_LENGTH);
   if (!symbol) {
     return null;
   }
 
-  const rule: PriceAlertItem = { symbol, enabled: typeof candidate.enabled === "boolean" ? candidate.enabled : true };
+  const enabled =
+    typeof candidate.enabled === "boolean" ? candidate.enabled
+    : candidate.enabled === "false" ? false
+    : candidate.enabled === "true" ? true
+    : candidate.enabled === undefined ? true
+    : false;
+  const rule: PriceAlertItem = { symbol, enabled };
   if (above !== undefined) rule.above = above;
   if (below !== undefined) rule.below = below;
   if (changePercent !== undefined) rule.changePercent = changePercent;
   if (rapidMove !== undefined) rule.rapidMove = rapidMove;
   if (typeof candidate.name === "string" && candidate.name.trim() !== "") {
-    rule.name = candidate.name.trim();
+    rule.name = truncate(candidate.name.trim(), MAX_DISPLAY_NAME_LENGTH);
   }
   return rule;
 }
@@ -166,19 +191,18 @@ function normalizeAlertRule(raw: unknown): PriceAlertItem | null {
  * 无有效阈值的规则、非有限/非正数的阈值。
  */
 export function sanitizeAlerts(raw: unknown): AlertsConfig {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-    return {};
-  }
-
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
   const result: AlertsConfig = Object.create(null);
-  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
-    if (isDangerousKey(key)) {
-      continue;
-    }
-    const rule = normalizeAlertRule(value);
-    if (rule) {
-      result[key] = rule;
-    }
+  const entries = Object.entries(raw as Record<string, unknown>)
+    .filter(([key]) => !isDangerousKey(key))
+    .sort(([a], [b]) => Number(normalizeSymbolKey(b) === b) - Number(normalizeSymbolKey(a) === a));
+  for (const [key, value] of entries) {
+    const rule = normalizeAlertRule(value, key);
+    if (!rule) continue;
+    const canonical = normalizeSymbolKey(key) || key.toLowerCase();
+    if (!canonical || isDangerousKey(canonical)) continue;
+    if (!isSameSymbol(rule.symbol, canonical)) continue;
+    if (!(canonical in result)) result[canonical] = rule;
   }
   return result;
 }
@@ -213,29 +237,16 @@ export function applyAlertRuleDelta(
     return null;
   }
 
-  const rule = normalizeAlertRule(rawRule);
-
-  const next: AlertsConfig = {};
-  for (const [existingKey, existingRule] of Object.entries(diskAlerts || {})) {
-    if (isDangerousKey(existingKey)) {
-      continue;
-    }
-    const existingCanonical = normalizeSymbolKey(existingKey) || existingKey.toLowerCase();
-    // 同一标的的规范键与历史别名键全部先剔除，再按需只写回规范键那一条。
-    // 别名判定同时走 isSameSymbol：`sh600519` / `SH600519` / `600519` 这类同标的多形态键
-    // 若并存，会让冷却键与静音判定按键形态分裂失效（§5.5）。
-    if (existingCanonical === canonicalKey || isSameSymbol(existingKey, canonicalKey)) {
-      continue;
-    }
-    const normalized = normalizeAlertRule(existingRule);
-    if (normalized) {
-      next[existingKey] = normalized;
-    }
+  let rule: PriceAlertItem | null = null;
+  if (rawRule !== null && rawRule !== undefined) {
+    rule = normalizeAlertRule(rawRule, trimmed);
+    if (!rule || !isSameSymbol(rule.symbol, canonicalKey)) return null;
   }
-
-  if (rule) {
-    next[canonicalKey] = rule;
+  const next: AlertsConfig = sanitizeAlerts(diskAlerts || {});
+  for (const existingKey of Object.keys(next)) {
+    if (existingKey === canonicalKey || isSameSymbol(existingKey, canonicalKey)) delete next[existingKey];
   }
+  if (rule) next[canonicalKey] = rule;
   return next;
 }
 
@@ -265,4 +276,20 @@ export function getWatchlistFingerprint(watchlist: RawWatchlistMap): string {
     }
   }
   return Array.from(allSymbols).sort().join(",");
+}
+
+/** 内容指纹：含分组/顺序/名称/别名/成本/数量，供树重建判定（区别于标的集合指纹） */
+export function getWatchlistContentFingerprint(watchlist: RawWatchlistMap): string {
+  const parts: string[] = [];
+  for (const [group, items] of Object.entries(watchlist || {})) {
+    parts.push(`#${group}`);
+    for (const it of items || []) {
+      if (typeof it === "string") { parts.push(it); continue; }
+      if (it && typeof it === "object") {
+        const o = it as Record<string, unknown>;
+        parts.push([o.symbol, o.type, o.name, o.alias, o.cost, o.shares, o.showInStatusBar].map((v) => String(v ?? "")).join("|"));
+      }
+    }
+  }
+  return parts.join("\n");
 }

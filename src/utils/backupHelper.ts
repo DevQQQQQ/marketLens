@@ -5,7 +5,14 @@ import { GROUP_SORT_MODES, MARKET_SECTIONS, isClosingSection } from "./config.ts
 import { logger } from "./logger.ts";
 import { sanitizeWatchlist, sanitizeAlerts } from "./configSanitize.ts";
 import { normalizeProxyUrlString, stripProxyCredentials, ProxyUrlValidationError } from "./proxyUrl.ts";
-import { isMasked, showInfoMessage } from "./feedback.ts";
+import { isMasked, maskNumbers, showInfoMessage } from "./feedback.ts";
+import { invalidatePendingAlertsWrites, runExclusiveAlertsWrite } from "./alertsWrite.ts";
+import { invalidatePendingWatchlistWrites, runExclusiveWatchlistWrite } from "./watchlistWrite.ts";
+
+function showBackupError(message: string): void {
+  if (isMasked()) return;
+  void vscode.window.showErrorMessage(maskNumbers(message));
+}
 
 /** MarketLens 标准备份数据结构 */
 export interface MarketLensBackupData {
@@ -179,7 +186,7 @@ export function generateBackupData(
           }
         : undefined,
     },
-    groupSortModes: groupSortModes ? { ...groupSortModes } : {},
+    ...(groupSortModes ? { groupSortModes: { ...groupSortModes } } : {}),
   };
 }
 
@@ -219,7 +226,9 @@ export function validateBackupData(raw: unknown): ValidationResult {
   }
 
   // 校验 watchlist 结构（若提供，必须是 key -> array 的对象）
+  // totalSymbols 为消毒后实际导入数（摘要展示口径）；上限判定另用原始条目数。
   let totalSymbols = 0;
+  let rawSymbolCount = 0;
   let groupCount = 0;
   let normalizedWatchlist: Record<string, WatchConfigItem[]> | undefined;
 
@@ -237,16 +246,17 @@ export function validateBackupData(raw: unknown): ValidationResult {
         return { valid: false, error: `分组【${group}】的标的列表必须为数组` };
       }
       groupCount += 1;
+      // 上限按原始条目数判定：sanitizeWatchlist 会静默截断到上限，
+      // 若按消毒后计数，超限备份会被截断放行而非拒绝，OPT-10 上限形同虚设。
+      rawSymbolCount += items.length;
     }
     if (groupCount > MAX_BACKUP_GROUPS) {
       return { valid: false, error: `分组数量超出上限（${groupCount} > ${MAX_BACKUP_GROUPS}），疑似异常备份文件` };
     }
     normalizedWatchlist = sanitizeWatchlist(settingsCandidate.watchlist);
-    for (const items of Object.values(normalizedWatchlist)) {
-      totalSymbols += items.length;
-    }
-    if (totalSymbols > MAX_BACKUP_SYMBOLS) {
-      return { valid: false, error: `自选标的数量超出上限（${totalSymbols} > ${MAX_BACKUP_SYMBOLS}），疑似异常备份文件` };
+    totalSymbols = Object.values(normalizedWatchlist).reduce((n, items) => n + items.length, 0);
+    if (rawSymbolCount > MAX_BACKUP_SYMBOLS) {
+      return { valid: false, error: `自选标的数量超出上限（${rawSymbolCount} > ${MAX_BACKUP_SYMBOLS}），疑似异常备份文件` };
     }
   }
 
@@ -267,23 +277,33 @@ export function validateBackupData(raw: unknown): ValidationResult {
     // 旧的手写归一化只判 typeof === "number"，会把 NaN / Infinity / 负阈值原样写回，
     // 且未过滤 __proto__ 等危险键；导入后 AlertManager 拿非有限阈值比较会永久静默。
     // Object.fromEntries 把 sanitizeAlerts 的 null 原型对象收敛回普通对象，保持备份结构一致。
+    // 同理按原始条目数判定上限：消毒会丢弃身份不匹配/非法规则，
+    // 按消毒后计数会让超限备份靠丢弃规则绕过上限。
+    const rawAlertCount = Object.keys(settingsCandidate.alerts).length;
     const sanitized = sanitizeAlerts(settingsCandidate.alerts);
     normalizedAlerts = Object.fromEntries(Object.entries(sanitized)) as Record<string, PriceAlertItem>;
+    // 摘要 alertCount 为消毒后实际导入数（确认框/成功回执口径），上限判定用原始数
     alertCount = Object.keys(normalizedAlerts).length;
-    if (alertCount > MAX_BACKUP_ALERTS) {
-      return { valid: false, error: `预警规则数量超出上限（${alertCount} > ${MAX_BACKUP_ALERTS}），疑似异常备份文件` };
+    if (rawAlertCount > MAX_BACKUP_ALERTS) {
+      return { valid: false, error: `预警规则数量超出上限（${rawAlertCount} > ${MAX_BACKUP_ALERTS}），疑似异常备份文件` };
     }
   }
 
   // 校验 groupSortModes 结构
   // 备份 JSON 是外部可控输入：排序模式必须按 GROUP_SORT_MODES 白名单收敛，
   // 不能 `as GroupSortMode` 盲转——非法值会一路进 globalState 并让排序分支静默走空。
-  const normalizedGroupSortModes: Record<string, GroupSortMode> = {};
+  let normalizedGroupSortModes: Record<string, GroupSortMode> | undefined;
   if (groupSortCandidate && typeof groupSortCandidate === "object" && !Array.isArray(groupSortCandidate)) {
-    for (const [grp, mode] of Object.entries(groupSortCandidate)) {
+    const entries = Object.entries(groupSortCandidate);
+    const collected: Record<string, GroupSortMode> = {};
+    for (const [grp, mode] of entries) {
       if (typeof mode === "string" && (GROUP_SORT_MODES as readonly string[]).includes(mode)) {
-        normalizedGroupSortModes[grp] = mode as GroupSortMode;
+        collected[grp.slice(0, 64)] = mode as GroupSortMode;
       }
+    }
+    // 缺失保持 undefined（不清现有排序）；显式空对象才表示清空；全非法视为未包含
+    if (entries.length === 0 || Object.keys(collected).length > 0) {
+      normalizedGroupSortModes = collected;
     }
   }
 
@@ -398,9 +418,13 @@ export function validateBackupData(raw: unknown): ValidationResult {
             }
           : undefined,
     },
-    groupSortModes: normalizedGroupSortModes,
+    ...(normalizedGroupSortModes !== undefined ? { groupSortModes: normalizedGroupSortModes } : {}),
   };
 
+  const hasRecognizedSetting = Object.values(normalizedData.settings).some((v) => v !== undefined);
+  if (!hasRecognizedSetting && normalizedGroupSortModes === undefined) {
+    return { valid: false, error: "备份文件不包含任何可识别的 MarketLens 设置" };
+  }
   return {
     valid: true,
     data: normalizedData,
@@ -439,8 +463,8 @@ export async function exportSettingsToFile(
       title: "导出 MarketLens 配置备份",
     });
 
-    if (!targetUri) {
-      return false; // 用户取消
+    if (!targetUri || isMasked()) {
+      return false;
     }
 
     const backupData = generateBackupData(config, groupSortModes, version);
@@ -461,7 +485,7 @@ export async function exportSettingsToFile(
     return true;
   } catch (err: unknown) {
     logger.error("导出配置文件异常", err);
-    void vscode.window.showErrorMessage(`导出配置失败: ${(err as Error)?.message || String(err)}`);
+    showBackupError(`导出配置失败: ${(err as Error)?.message || String(err)}`);
     return false;
   }
 }
@@ -488,8 +512,8 @@ export async function importSettingsFromFile(options: {
       title: "选择 MarketLens 配置备份文件 (.json)",
     });
 
-    if (!fileUris || fileUris.length === 0) {
-      return false; // 用户取消
+    if (!fileUris || fileUris.length === 0 || isMasked()) {
+      return false;
     }
 
     const uri = fileUris[0]!;
@@ -498,14 +522,14 @@ export async function importSettingsFromFile(options: {
     try {
       const fileBytes = await vscode.workspace.fs.readFile(uri);
       if (fileBytes.byteLength > MAX_BACKUP_FILE_BYTES) {
-        void vscode.window.showErrorMessage(
+        showBackupError(
           `导入失败：备份文件过大（${(fileBytes.byteLength / 1024 / 1024).toFixed(1)} MB，上限 ${MAX_BACKUP_FILE_BYTES / 1024 / 1024} MB），请确认选择的是 MarketLens 导出的 JSON 备份。`
         );
         return false;
       }
       rawText = Buffer.from(fileBytes).toString("utf-8");
     } catch (readErr: unknown) {
-      void vscode.window.showErrorMessage(`读取备份文件失败: ${(readErr as Error)?.message || String(readErr)}`);
+      showBackupError(`读取备份文件失败: ${(readErr as Error)?.message || String(readErr)}`);
       return false;
     }
 
@@ -513,16 +537,17 @@ export async function importSettingsFromFile(options: {
     try {
       parsed = JSON.parse(rawText);
     } catch {
-      void vscode.window.showErrorMessage("导入失败：所选文件不是合法的 JSON 格式。");
+      showBackupError("导入失败：所选文件不是合法的 JSON 格式。");
       return false;
     }
 
     const validation = validateBackupData(parsed);
     if (!validation.valid || !validation.data) {
-      void vscode.window.showErrorMessage(`导入失败：${validation.error || "文件数据结构不符合 MarketLens 备份格式"}`);
+      showBackupError(`导入失败：${validation.error || "文件数据结构不符合 MarketLens 备份格式"}`);
       return false;
     }
 
+    if (isMasked()) return false;
     const { data, summary } = validation;
     const symCount = summary?.totalSymbols ?? 0;
     const alertCount = summary?.alertCount ?? 0;
@@ -534,7 +559,7 @@ export async function importSettingsFromFile(options: {
       "取消"
     );
 
-    if (confirm !== "确认导入") {
+    if (confirm !== "确认导入" || isMasked()) {
       return false;
     }
 
@@ -684,27 +709,37 @@ export async function importSettingsFromFile(options: {
         : undefined;
     let groupSortUpdated = false;
 
+    invalidatePendingWatchlistWrites();
+    invalidatePendingAlertsWrites();
     try {
-      for (const [key, value] of writes) {
-        await cfg.update(key, value, target);
-        writtenCount.count++;
-      }
-
-      if (data.groupSortModes && options.globalState) {
-        await options.globalState.update("marketlens.groupSortModes", data.groupSortModes);
-        groupSortUpdated = true;
-      }
+      await runExclusiveWatchlistWrite(() =>
+        runExclusiveAlertsWrite(async () => {
+          for (const [key, value] of writes) {
+            await cfg.update(key, value, target);
+            writtenCount.count++;
+          }
+          if (data.groupSortModes && options.globalState) {
+            await options.globalState.update("marketlens.groupSortModes", data.groupSortModes);
+            groupSortUpdated = true;
+          }
+        })
+      );
     } catch (writeErr: unknown) {
       const rollbackFailedKeys: string[] = [];
-      for (let i = writtenCount.count - 1; i >= 0; i--) {
-        const [key, prevValue] = snapshots[i]!;
-        try {
-          await cfg.update(key, prevValue, target);
-        } catch (rbErr: unknown) {
-          rollbackFailedKeys.push(key);
-          logger.warn(`导入失败回滚配置键 ${key} 异常`, rbErr);
-        }
-      }
+      await runExclusiveWatchlistWrite(() =>
+        runExclusiveAlertsWrite(async () => {
+          for (let i = writtenCount.count - 1; i >= 0; i--) {
+            const [key, prevValue] = snapshots[i]!;
+            if (cfg.inspect(key)?.globalValue !== writes[i]![1]) continue;
+            try {
+              await cfg.update(key, prevValue, target);
+            } catch (rbErr: unknown) {
+              rollbackFailedKeys.push(key);
+              logger.warn(`导入失败回滚配置键 ${key} 异常`, rbErr);
+            }
+          }
+        })
+      );
       if (groupSortUpdated && options.globalState) {
         try {
           await options.globalState.update("marketlens.groupSortModes", prevGroupSortModes);
@@ -713,6 +748,8 @@ export async function importSettingsFromFile(options: {
           logger.warn("导入失败回滚 groupSortModes 异常", rbErr);
         }
       }
+      invalidatePendingWatchlistWrites();
+      invalidatePendingAlertsWrites();
       if (rollbackFailedKeys.length > 0) {
         throw new Error(
           `${(writeErr as Error)?.message || String(writeErr)}（回滚部分键失败: ${rollbackFailedKeys.join(", ")}）`
@@ -721,6 +758,8 @@ export async function importSettingsFromFile(options: {
       throw writeErr;
     }
 
+    invalidatePendingWatchlistWrites();
+    invalidatePendingAlertsWrites();
     // 5. 触发成功回调（界面刷新等）
     // 写盘已完成，此阶段失败不应误导用户认为配置未导入
     if (options.onSuccess) {
@@ -728,9 +767,11 @@ export async function importSettingsFromFile(options: {
         await options.onSuccess(data);
       } catch (refreshErr: unknown) {
         logger.error("配置已导入，但界面刷新阶段异常", refreshErr);
-        void vscode.window.showWarningMessage(
-          `配置已导入成功，但界面刷新失败：${(refreshErr as Error)?.message || String(refreshErr)}。请尝试执行 MarketLens: Refresh 命令手动刷新。`
-        );
+        if (!isMasked()) {
+          void vscode.window.showWarningMessage(maskNumbers(
+            `配置已导入成功，但界面刷新失败：${(refreshErr as Error)?.message || String(refreshErr)}。请尝试执行 MarketLens: Refresh 命令手动刷新。`
+          ));
+        }
         return true;
       }
     }
@@ -742,9 +783,7 @@ export async function importSettingsFromFile(options: {
   } catch (err: unknown) {
     logger.error("导入配置文件异常", err);
     const pathHint = backupPath ? `\n备份文件：${backupPath}` : "";
-    void vscode.window.showErrorMessage(
-      `导入配置失败: ${(err as Error)?.message || String(err)}${pathHint}`
-    );
+    showBackupError(`导入配置失败: ${(err as Error)?.message || String(err)}${pathHint}`);
     return false;
   }
 }

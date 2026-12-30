@@ -8,7 +8,7 @@
  * 1. 自动从 package.json 读取当前版本 (如 1.3.8 -> v1.3.8)
  * 2. 校验所在分支必须是 dev
  * 3. 校验发版前置门禁 (sync-version:check, lint, typecheck, test)
- * 4. 提交 dev: git add . -> git commit -m "chore(release): vX.Y.Z" -> git push origin dev
+ * 4. 提交 dev: git add -u -> git commit -m "chore(release): vX.Y.Z" -> git push origin dev
  * 5. 合并 main: git checkout main -> git pull origin main --rebase -> git merge dev -> git push origin main
  * 6. 打 Tag 发布: git tag vX.Y.Z -> git push origin vX.Y.Z (触发 GitHub Actions Release CI)
  * 7. 切回 dev: git checkout dev，恢复日常开发状态
@@ -31,9 +31,8 @@ const isDryRun = process.argv.includes('--dry-run');
 const skipChecks = process.argv.includes('--skip-checks');
 const autoConfirm = process.argv.includes('--yes') || process.argv.includes('-y');
 
-// 动态感知当前调用的包管理器（优先识别 pnpm，兼容 npm 与 yarn）
-const userAgent = process.env.npm_config_user_agent || '';
-const pm = userAgent.startsWith('pnpm') ? 'pnpm' : (userAgent.startsWith('yarn') ? 'yarn' : 'npm');
+// 包管理器固定为 npm（package.json packageManager），不再探测 pnpm/yarn。
+const pm = 'npm'; // npm 为唯一包管理器（见 package.json packageManager）
 
 /**
  * @param {string} title
@@ -160,11 +159,14 @@ async function main() {
       console.log(`正在执行类型检查 (${pm} run typecheck)...`);
       run(`${pm} run typecheck`);
 
-      console.log(`正在运行全量自动化测试 (${pm} test)...`);
-      run(`${pm} test`);
+      console.log('正在执行安全审计 (npm audit，官方 registry)...');
+      run('npm audit --audit-level=high --registry=https://registry.npmjs.org/');
+
+      console.log(`正在运行全量自动化测试与覆盖率门禁 (${pm} run test:coverage)...`);
+      run(`${pm} run test:coverage`);
 
       logSuccess('所有发版门禁均已 100% 验证通过！');
-    } catch (err) {
+    } catch (_err) {
       logError('发版前置门禁失败，已终止发版流程。请先修复报错后再试！');
       process.exit(1);
     }
@@ -173,6 +175,20 @@ async function main() {
   // 检查工作区状态
   logStep('3. 检查待提交工作区');
   const statusOutput = runOutput('git status --short');
+  // AGENTS.md §3：不得把个人文档、临时产物或未经审阅的新文件带进提交。
+  // 旧实现用 `git add .` 无差别暂存，任何未跟踪产物都会被静默提交；这里改为
+  // 「存在未跟踪文件即中止 + 只对已跟踪文件执行 git add -u」，新文件必须由人显式 git add。
+  // 仓库根的 marketlens-*.vsix 是本地待上传安装包（.gitignore 已放行以便在文件树可见），
+  // 它不会被 git add -u 暂存，也不参与发版提交，故从「未跟踪即中止」的名单里排除。
+  const untrackedOutput = runOutput('git ls-files --others --exclude-standard')
+    .split(/\r?\n/)
+    .filter((line) => line && !/^marketlens-[^/]*\.vsix$/.test(line))
+    .join('\n');
+  if (untrackedOutput) {
+    logError('检测到未跟踪文件，拒绝自动暂存（请先显式 git add 需要的文件，或清理后再发版）：');
+    console.log(untrackedOutput);
+    process.exit(1);
+  }
   if (statusOutput) {
     console.log('检测到以下待提交文件改动：');
     console.log(statusOutput);
@@ -181,7 +197,7 @@ async function main() {
   }
 
   console.log('\n即将执行的 Git 自动化流程：');
-  console.log(`  1. git add .`);
+  console.log(`  1. git add -u   （仅暂存已跟踪文件的改动，绝不自动纳入未跟踪文件）`);
   console.log(`  2. git commit -m "chore(release): ${tag}" (如果有未提交改动)`);
   console.log(`  3. git push origin dev`);
   console.log(`  4. git checkout main`);
@@ -200,7 +216,7 @@ async function main() {
 
   logStep(`4. 提交 dev 分支并推送`);
   if (statusOutput) {
-    run('git add .');
+    run('git add -u');
     run(`git commit -m "chore(release): ${tag}"`);
   }
   run('git push origin dev');
@@ -210,7 +226,7 @@ async function main() {
   run('git checkout main');
   try {
     run('git pull origin main --rebase');
-  } catch (err) {
+  } catch (_err) {
     logWarn('git pull origin main 遇到提醒（可能无 upstream 或首次同步），继续推进 merge');
   }
   run(`git merge dev -m "chore(merge): dev into main (${tag})"`);

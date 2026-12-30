@@ -2,7 +2,14 @@
 import type { MarketItem } from "../types";
 import { logger, describeForLog } from "../utils/logger.ts";
 import { normalizeAShareCode } from "../utils/symbolIdentity.ts";
-import { TencentBaseService, MIN_TENCENT_FIELDS, parseOptionalFloat } from "./tencentBaseService.ts";
+import {
+  TencentBaseService,
+  MIN_TENCENT_FIELDS,
+  parseOptionalFloat,
+  parseStrictFloat,
+  positiveOrUndefined,
+  nonNegativeOrUndefined,
+} from "./tencentBaseService.ts";
 
 /**
  * 腾讯行情 API 字段索引（经验证）
@@ -46,12 +53,15 @@ export class AShareService extends TencentBaseService {
 
   public parseResponse(text: string): MarketItem[] {
     const items: MarketItem[] = [];
+    const seen = new Set<string>();
 
     for (const line of text.split(";").map((l) => l.trim()).filter(Boolean)) {
       const match = line.match(/^v_([a-zA-Z0-9]+)="(.+)"$/);
       if (!match) { continue; }
 
-      const fullCode = match[1] ?? "";
+      // 身份归一：id 统一小写 sh/sz/bj 前缀，同身份重复返回只保留首个。
+      const fullCode = this.normalizeCode(match[1] ?? "");
+      if (seen.has(fullCode)) { continue; }
       const f = (match[2] ?? "").split("~");
       if (f.length < MIN_TENCENT_FIELDS) {
         logger.warn(
@@ -60,28 +70,43 @@ export class AShareService extends TencentBaseService {
         continue;
       }
 
-      const price     = parseFloat(f[F.PRICE] ?? "")      || 0;
-      const prevClose = parseFloat(f[F.PREV_CLOSE] ?? "") || 0;
-      const open      = parseFloat(f[F.OPEN] ?? "")       || 0;
-      const high      = parseFloat(f[F.HIGH] ?? "")       || 0;
-      const low       = parseFloat(f[F.LOW] ?? "")        || 0;
-      const rawChangeAmt = parseFloat(f[F.CHANGE_AMT] ?? "") || 0;
-      const rawChangePct = parseFloat(f[F.CHANGE_PCT] ?? "") || 0;
+      // 核心价格严格解析：缺失/占位/非有限/≤0（含停牌 0 价）整条跳过，
+      // 不得用 || 0 把无报价伪装成 0 元行情入账（与新浪备用源同口径）。
+      const price = parseStrictFloat(f[F.PRICE]);
+      if (price === undefined || price <= 0) {
+        logger.warn(
+          `[AShareService] 标的 ${describeForLog(fullCode)} 现价缺失或非正数，该标的本轮无报价`
+        );
+        continue;
+      }
+      seen.add(fullCode);
+
+      // 昨收/今开/最高/最低：非有限或 ≤0 按未供数（undefined），不得 Infinity/负数入账。
+      const prevClose = positiveOrUndefined(parseStrictFloat(f[F.PREV_CLOSE]));
+      const open = positiveOrUndefined(parseStrictFloat(f[F.OPEN]));
+      const high = positiveOrUndefined(parseStrictFloat(f[F.HIGH]));
+      const low = positiveOrUndefined(parseStrictFloat(f[F.LOW]));
+      // 涨跌字段缺失传 NaN 交 selfHeal 收敛；真实 -1 涨跌额必须保留，故不走可选解析。
+      const rawChangeAmt = parseStrictFloat(f[F.CHANGE_AMT]) ?? Number.NaN;
+      const rawChangePct = parseStrictFloat(f[F.CHANGE_PCT]) ?? Number.NaN;
 
       const { changeAmt, changePct } = this.selfHealChange(price, prevClose, rawChangeAmt, rawChangePct, fullCode);
 
-      // 成交量：腾讯接口 A 股单位为“手”，转换为“股”
-      const volume    = (parseFloat(f[F.VOLUME_LOTS] ?? "") || 0) * 100;
+      // 成交量：腾讯接口 A 股单位为“手”，转换为“股”；负数/非有限按未供数。
+      const rawVolume = nonNegativeOrUndefined(parseStrictFloat(f[F.VOLUME_LOTS]));
+      const volume = rawVolume === undefined ? undefined : rawVolume * 100;
       // 成交额：腾讯接口 A 股单位为“万元”，转换为“元”。
       // ⚠ `F.TURNOVER` = 37 落在上方 `f.length < MIN_TENCENT_FIELDS` 守卫的覆盖范围之外，
       // 必须走可选解析出口，禁止用 `|| 0` 把「上游未供数」伪装成「成交额为 0」（§5.5）。
-      const rawTurnover = parseOptionalFloat(f[F.TURNOVER]);
+      const rawTurnover = nonNegativeOrUndefined(parseOptionalFloat(f[F.TURNOVER]));
       const turnover  = rawTurnover === undefined ? undefined : rawTurnover * 10000;
 
       // ── 深度量价与估值指标解析（具备防越界与无效数据防御） ──
-      const turnoverRate = parseOptionalFloat(f[F.TURNOVER_RATE]);
+      // 换手率/振幅/量比负数无语义，按未供数；PE 可为负（亏损），保留有限负值
+      // （-1 占位已由 parseOptionalFloat 过滤）。
+      const turnoverRate = nonNegativeOrUndefined(parseOptionalFloat(f[F.TURNOVER_RATE]));
       const peTtm        = parseOptionalFloat(f[F.PE_TTM]);
-      const amplitude    = parseOptionalFloat(f[F.AMPLITUDE]);
+      const amplitude    = nonNegativeOrUndefined(parseOptionalFloat(f[F.AMPLITUDE]));
 
       const rawCircMv    = parseOptionalFloat(f[F.CIRC_MV]);
       // 腾讯返回单位为亿元，转换为基准货币“元”
@@ -91,7 +116,7 @@ export class AShareService extends TencentBaseService {
       const totalMarketValue = (rawTotalMv !== undefined && rawTotalMv > 0) ? rawTotalMv * 1e8 : undefined;
 
       const rawPb        = parseOptionalFloat(f[F.PB]);
-      // 指数无 PB 或返回 0.00 时过滤
+      // 指数无 PB 或返回 0.00 时过滤；PB 负数同样按未供数
       const pb           = (rawPb !== undefined && rawPb > 0) ? rawPb : undefined;
 
       const rawLimitUp   = parseOptionalFloat(f[F.LIMIT_UP]);
@@ -100,7 +125,7 @@ export class AShareService extends TencentBaseService {
       const rawLimitDown = parseOptionalFloat(f[F.LIMIT_DOWN]);
       const limitDown    = (rawLimitDown !== undefined && rawLimitDown > 0) ? rawLimitDown : undefined;
 
-      const volumeRatio  = parseOptionalFloat(f[F.VOLUME_RATIO]);
+      const volumeRatio  = nonNegativeOrUndefined(parseOptionalFloat(f[F.VOLUME_RATIO]));
 
       const rawAvgPrice  = parseOptionalFloat(f[F.AVG_PRICE]);
       const avgPrice     = (rawAvgPrice !== undefined && rawAvgPrice > 0) ? rawAvgPrice : undefined;
@@ -109,7 +134,7 @@ export class AShareService extends TencentBaseService {
       const iopv         = (rawIopv !== undefined && rawIopv > 0) ? rawIopv : undefined;
       const rawPremium   = parseOptionalFloat(f[F.PREMIUM_RATE]);
       const premiumRate  = iopv !== undefined
-        ? (rawPremium !== undefined ? rawPremium : (price > 0 ? Number((((price - iopv) / iopv) * 100).toFixed(2)) : undefined))
+        ? (rawPremium !== undefined ? rawPremium : Number((((price - iopv) / iopv) * 100).toFixed(2)))
         : undefined;
 
       items.push({
@@ -151,24 +176,29 @@ export class AShareService extends TencentBaseService {
 
   protected override parseSinaResponse(text: string): MarketItem[] {
     const items: MarketItem[] = [];
+    const seen = new Set<string>();
     for (const line of text.split(";").map((l) => l.trim()).filter(Boolean)) {
       const match = line.match(/^var\s+hq_str_([a-zA-Z0-9]+)="([^"]*)"$/);
       if (!match || !match[2]) { continue; }
 
-      const fullCode = (match[1] ?? "").toLowerCase();
+      const fullCode = this.normalizeCode(match[1] ?? "");
+      if (seen.has(fullCode)) { continue; }
       const f = match[2].split(",");
       if (f.length < 10) { continue; }
 
-      const price = parseFloat(f[3] ?? "") || 0;
-      const prevClose = parseFloat(f[2] ?? "") || 0;
-      const open = parseFloat(f[1] ?? "") || 0;
-      const high = parseFloat(f[4] ?? "") || 0;
-      const low = parseFloat(f[5] ?? "") || 0;
-      if (price <= 0 && prevClose <= 0) { continue; }
+      // 与主源同口径：现价必须有限且 >0，停牌 0 价不入账。
+      const price = parseStrictFloat(f[3]);
+      if (price === undefined || price <= 0) { continue; }
+      seen.add(fullCode);
+
+      const prevClose = positiveOrUndefined(parseStrictFloat(f[2]));
+      const open = positiveOrUndefined(parseStrictFloat(f[1]));
+      const high = positiveOrUndefined(parseStrictFloat(f[4]));
+      const low = positiveOrUndefined(parseStrictFloat(f[5]));
 
       const { changeAmt, changePct } = this.selfHealChange(price, prevClose, Number.NaN, Number.NaN, fullCode);
-      const volume = parseFloat(f[8] ?? "") || 0;
-      const rawTurnover = parseOptionalFloat(f[9]);
+      const volume = nonNegativeOrUndefined(parseStrictFloat(f[8]));
+      const turnover = nonNegativeOrUndefined(parseOptionalFloat(f[9]));
       const symbol = fullCode.replace(/^(sh|sz|bj)/i, "");
 
       items.push({
@@ -184,7 +214,7 @@ export class AShareService extends TencentBaseService {
         low,
         change: changeAmt,
         volume,
-        turnover: rawTurnover,
+        turnover,
         currency: this.currency,
         dataSource: "新浪财经 (备用源)",
       });

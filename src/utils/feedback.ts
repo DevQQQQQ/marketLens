@@ -17,7 +17,8 @@ export interface MaskSnapshot {
   maskMode: boolean;
 }
 
-let maskSnapshotSource: () => MaskSnapshot = () => ({ bossKeyActive: false, maskMode: false });
+// 注入前默认脱敏（fail-safe）
+let maskSnapshotSource: () => MaskSnapshot = () => ({ bossKeyActive: false, maskMode: true });
 
 /** 注入脱敏状态来源（由扩展入口在创建 StatusBar 后调用一次） */
 export function setMaskSnapshotSource(source: () => MaskSnapshot): void {
@@ -84,16 +85,53 @@ export const MASKED_VALUE_TEXT = "****";
  * 屏幕上唯一一处真实名称——这等于把打码结果原样奉还。
  * 只替换数字而保留标的名，是此前最实质的一处漏网（命令面板、输入选择框均属点名入口）。
  */
+const MASK_PRESERVED_PHRASES = [
+  "当前显示模式下此操作已停用", "请切换显示模式后重试", "确定要从自选中删除",
+  "已全部在自选列表中", "无需重复添加", "只常用大盘指数到自选看板", "已成功添加",
+  "常用大盘指数", "未在分组", "中找到标的", "现价已突破上限", "现价已跌破下限",
+  "现价已封涨停板", "涨停板打开", "现价回落至", "注意短线波动", "今日涨跌幅达到",
+  "颜色脱敏已开启", "颜色脱敏已关闭", "无红绿视觉刺激", "恢复红绿涨跌",
+  "伪装摸鱼模式已开启", "伪装摸鱼模式已关闭", "已退出专注模式", "行情已恢复",
+  "本轮共有", "只标的触发预警", "只标的", "触发预警", "管理预警", "查看详情",
+  "全部静音", "今日记录", "突破上限", "跌破下限", "设置预警", "设置持仓",
+  "设置标的", "展示简称", "预警规则", "所有预警", "持仓信息", "已设置别名为",
+  "已添加", "已删除", "已设置", "已清除", "已静音", "已复制", "已在最顶部",
+  "已将", "置顶", "请输入", "需大于", "现价", "当前", "单日", "涨跌幅",
+  "阈值", "百分比", "如输入", "表示", "涨跌超", "预警", "分组", "标的",
+  "自选", "列表为空", "请先添加", "选择要", "选择", "搜索股票", "币对或合约地址",
+  "持仓", "成本", "数量", "价格", "别名", "分钟", "标的代码", "合约地址",
+  "突破预警", "跌破预警", "封板", "炸板", "急拉", "跳水", "剧烈波动",
+  "短时", "盘中", "快速", "达到", "设定阈值", "现变动", "成功", "失败",
+  "导入", "导出", "配置", "备份", "文件", "确认导入", "取消", "删除",
+  "清除", "恢复默认", "清空", "今日", "记录", "切换为", "股/份",
+  "A股", "港股", "美股", "基金", "加密货币", "到", "吗",
+].sort((a, b) => b.length - a.length);
+
 export function maskNumbers(text: string): string {
-  if (!isMasked()) {
-    return text;
+  if (!isMasked()) return text;
+  const preserved: string[] = [];
+  const protect = (value: string): string => {
+    const encoded = String(preserved.length).split("")
+      .map((d) => String.fromCharCode(0xe100 + Number(d))).join("");
+    preserved.push(value);
+    return `\uE000${encoded}\uE001`;
+  };
+  let work = text.replace(/\$\([a-z0-9-]+\)/g, (m) => protect(m));
+  for (const phrase of MASK_PRESERVED_PHRASES) {
+    if (work.includes(phrase)) work = work.split(phrase).join(protect(phrase));
   }
-  return text
+  work = work
     .replace(/【[^】]*】/g, `【${MASKED_VALUE_TEXT}】`)
     .replace(/「[^」]*」/g, `「${MASKED_VALUE_TEXT}」`)
     .replace(/“[^”]*”/g, `“${MASKED_VALUE_TEXT}”`)
     .replace(/"[^"]*"/g, `"${MASKED_VALUE_TEXT}"`)
+    .replace(/[\u3400-\u9fff\uf900-\ufaff]+/g, MASKED_VALUE_TEXT)
+    .replace(/[A-Za-z][A-Za-z0-9._\-\/]*/g, MASKED_VALUE_TEXT)
     .replace(/\d+(?:[.,]\d+)?/g, MASKED_VALUE_TEXT);
+  return work.replace(/\uE000([\uE100-\uE109]+)\uE001/g, (_m, encoded: string) => {
+    const idx = Number(encoded.split("").map((c) => String(c.charCodeAt(0) - 0xe100)).join(""));
+    return preserved[idx] ?? MASKED_VALUE_TEXT;
+  });
 }
 
 /** 出口 B：脱敏态下整条收敛为中性占位（被动可见回显连名称一起藏） */

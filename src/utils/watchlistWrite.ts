@@ -11,6 +11,27 @@ import type { WatchlistConfig } from "../types/index.ts";
 import { sanitizeWatchlist } from "./configSanitize.ts";
 
 let writeChain: Promise<void> = Promise.resolve();
+let writeEpoch = 0;
+
+/** 整表替换（导入/清空/恢复）前调用：作废此前已排队未执行的增量写，防已删数据复活 */
+export function invalidatePendingWatchlistWrites(): void {
+  writeEpoch++;
+}
+
+/** 在串行链内执行整表写任务（导入/回滚），期间排队的增量写在结束后作废 */
+export async function runExclusiveWatchlistWrite<T>(task: () => Promise<T>): Promise<T> {
+  writeEpoch++;
+  let result!: T;
+  let error: unknown;
+  const run = async (): Promise<void> => {
+    try { result = await task(); } catch (err) { error = err; }
+  };
+  writeChain = writeChain.then(run, run);
+  await writeChain;
+  writeEpoch++;
+  if (error) throw error;
+  return result;
+}
 
 /**
  * 以磁盘现值为基准的 watchlist 原子「读→改→写」。
@@ -28,8 +49,9 @@ export async function mutateWatchlist(
   mutator: (watchlist: WatchlistConfig) => WatchlistConfig | undefined
 ): Promise<WatchlistConfig | undefined> {
   let result: WatchlistConfig | undefined;
-
+  const epochAtQueue = writeEpoch;
   const run = async (): Promise<void> => {
+    if (epochAtQueue !== writeEpoch) { result = undefined; return; }
     const cfg = vscode.workspace.getConfiguration("marketlens");
     const fresh = sanitizeWatchlist(cfg.get("watchlist", {}));
     const next = mutator(fresh);

@@ -22,6 +22,17 @@ function getGlobalTarget(): vscode.ConfigurationTarget {
   return vscode.ConfigurationTarget.Global;
 }
 
+/** 布尔消毒：只认 boolean 与显式 "true"/"false"，其余回落默认（字符串 "false" 不得反转） */
+export function sanitizeBoolean(raw: unknown, fallback: boolean): boolean {
+  if (typeof raw === "boolean") return raw;
+  if (raw === "true") return true;
+  if (raw === "false") return false;
+  return fallback;
+}
+function rawSectionObject(cfg: vscode.WorkspaceConfiguration, section: string): RawSectionConfig {
+  const raw = cfg.get<unknown>(section);
+  return raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as RawSectionConfig) : {};
+}
 interface RawSectionConfig {
   enabled?: boolean;
   statusBar?: boolean;
@@ -41,12 +52,15 @@ function readSectionBase(
   section: string,
   defaults: SectionReadDefaults
 ) {
-  const sectionObj = cfg.get<RawSectionConfig>(section) || {};
+  const sectionObj = rawSectionObject(cfg, section);
+  const rawMode = cfg.get<unknown>(`${section}.networkMode`) ?? sectionObj.networkMode;
+  const rawProxy = cfg.get<unknown>(`${section}.proxyUrl`) ?? sectionObj.proxyUrl;
   return {
-    enabled: cfg.get<boolean>(`${section}.enabled`) ?? sectionObj.enabled ?? true,
-    statusBar: cfg.get<boolean>(`${section}.statusBar`) ?? sectionObj.statusBar ?? true,
-    networkMode: (cfg.get<"proxy" | "direct">(`${section}.networkMode`) ?? sectionObj.networkMode ?? defaults.networkMode) as "proxy" | "direct",
-    proxyUrl: cfg.get<string>(`${section}.proxyUrl`) ?? sectionObj.proxyUrl ?? defaults.proxyUrl,
+    enabled: sanitizeBoolean(cfg.get<unknown>(`${section}.enabled`) ?? sectionObj.enabled, true),
+    statusBar: sanitizeBoolean(cfg.get<unknown>(`${section}.statusBar`) ?? sectionObj.statusBar, true),
+    networkMode: (rawMode === "proxy" || rawMode === "direct" ? rawMode : defaults.networkMode) as "proxy" | "direct",
+    // 留空继承全局：空字符串/非字符串回落 defaults.proxyUrl（全局代理）
+    proxyUrl: typeof rawProxy === "string" && rawProxy.trim() !== "" ? rawProxy : defaults.proxyUrl,
   };
 }
 
@@ -61,10 +75,11 @@ function readClosingSection(
   section: MarketClosingSection,
   defaults: SectionReadDefaults
 ) {
-  const sectionObj = cfg.get<RawSectionConfig>(section) || {};
+  const sectionObj = rawSectionObject(cfg, section);
   return {
     ...readSectionBase(cfg, section, defaults),
-    stopOnMarketClosed: cfg.get<boolean>(`${section}.stopOnMarketClosed`) ?? sectionObj.stopOnMarketClosed ?? true,
+    stopOnMarketClosed: sanitizeBoolean(
+      cfg.get<unknown>(`${section}.stopOnMarketClosed`) ?? sectionObj.stopOnMarketClosed, true),
   };
 }
 
@@ -82,7 +97,8 @@ export function readConfig(): MarketLensConfig {
   //（区间与 settingsWebview.NUMERIC_CONFIG_RANGES 对齐：proxyPort [1,65535]）
   const rawProxyPort = cfg.get<unknown>("proxyPort", DEFAULT_PROXY_PORT);
   let proxyPort = clampNumeric(rawProxyPort, 1, 65535, DEFAULT_PROXY_PORT);
-  let globalProxy = cfg.get<string>("proxyUrl") || `http://127.0.0.1:${proxyPort}`;
+  const rawGlobalProxy = cfg.get<unknown>("proxyUrl");
+  let globalProxy = typeof rawGlobalProxy === "string" && rawGlobalProxy.trim() !== "" ? rawGlobalProxy : `http://127.0.0.1:${proxyPort}`;
 
   // 若用户未主动在 VS Code 设置中显式配置自定义代理端口与地址，自适应读取操作系统代理环境变量
   if (!isCustomPort && !isCustomUrl) {
@@ -113,61 +129,55 @@ export function readConfig(): MarketLensConfig {
     alpha: readSectionBase(cfg, "alpha", { networkMode: "proxy", proxyUrl: globalProxy }),
   };
 
-  const explicitStatusBarEnabled = cfg.get<boolean>("statusBar.enabled");
+  const rawExplicit = cfg.get<unknown>("statusBar.enabled");
+  const explicitStatusBarEnabled = rawExplicit === undefined ? undefined : sanitizeBoolean(rawExplicit, true);
   const anyTabsStatusBar = [...Object.values(closingSections), ...Object.values(alwaysOnSections)].some(
-    (section) => section.statusBar
+    (section) => section.statusBar !== false
   );
   // 总控开关判定：显式关闭时彻底关闭状态栏；未显式关闭时，只要有任意板块开启轮播即保持状态栏展示
   const isStatusBarEnabled = computeStatusBarEnabled(explicitStatusBarEnabled, anyTabsStatusBar);
 
   return {
-    autoRefresh:     cfg.get<boolean>("autoRefresh", true),
+    autoRefresh:     sanitizeBoolean(cfg.get<unknown>("autoRefresh"), true),
     refreshInterval: clampNumeric(cfg.get<unknown>("refreshInterval", 5000), 1000, 300000, 5000),
-    maskMode:        cfg.get<boolean>("maskMode", false),
-    colorNeutral:    cfg.get<boolean>("colorNeutral", false),
+    maskMode:        sanitizeBoolean(cfg.get<unknown>("maskMode"), false),
+    colorNeutral:    sanitizeBoolean(cfg.get<unknown>("colorNeutral"), false),
     colorScheme:     cfg.get<string>("colorScheme", "redUpGreenDown") === "greenUpRedDown" ? "greenUpRedDown" : "redUpGreenDown",
     proxyPort,
     proxyUrl:        globalProxy,
 
     statusBar: {
       enabled: isStatusBarEnabled,
-      holdingEnabled: cfg.get<boolean>("statusBar.holdingEnabled", true),
-      holdingInterval: Math.min(
-        60,
-        Math.max(1, Math.round(cfg.get<number>("statusBar.holdingInterval", 3)) || 3)
-      ),
-      carouselInterval: Math.min(
-        60,
-        Math.max(1, Math.round(cfg.get<number>("statusBar.carouselInterval", 3)) || 3)
-      ),
-      inlineMax: Math.min(
-        5,
-        Math.max(1, Math.round(cfg.get<number>("statusBar.inlineMax", 3)) || 3)
-      ),
-      compact: cfg.get<boolean>("statusBar.compact", false),
+      holdingEnabled: sanitizeBoolean(cfg.get<unknown>("statusBar.holdingEnabled"), true),
+      holdingInterval: clampNumeric(cfg.get<unknown>("statusBar.holdingInterval", 3), 1, 60, 3),
+      carouselInterval: clampNumeric(cfg.get<unknown>("statusBar.carouselInterval", 3), 1, 60, 3),
+      inlineMax: clampNumeric(cfg.get<unknown>("statusBar.inlineMax", 3), 1, 5, 3),
+      compact: sanitizeBoolean(cfg.get<unknown>("statusBar.compact"), false),
     },
-    autoCollapseClosedGroups: cfg.get<boolean>("autoCollapseClosedGroups", true),
+    autoCollapseClosedGroups: sanitizeBoolean(cfg.get<unknown>("autoCollapseClosedGroups"), true),
 
     ...closingSections,
     ...alwaysOnSections,
 
     watchlist: sanitizeWatchlist(cfg.get("watchlist", {})),
     alerts: sanitizeAlerts(cfg.get("alerts", {})),
-    alertNotificationMode: cfg.get<"notification" | "statusBarOnly" | "both">("alertNotificationMode", "notification"),
+    alertNotificationMode: (["notification", "statusBarOnly", "both"].includes(String(cfg.get<unknown>("alertNotificationMode")))
+      ? cfg.get<unknown>("alertNotificationMode")
+      : "notification") as "notification" | "statusBarOnly" | "both",
     alertCooldownMinutes: clampNumeric(cfg.get<unknown>("alertCooldownMinutes", 15), 0, 1440, 15),
-    autoVolatilityAlert: cfg.get<boolean>("autoVolatilityAlert", true),
+    autoVolatilityAlert: sanitizeBoolean(cfg.get<unknown>("autoVolatilityAlert"), true),
 
     ipoReminder: {
-      enabled: cfg.get<boolean>("ipoReminder.enabled", true),
-      includeAShare: cfg.get<boolean>("ipoReminder.includeAShare", true),
-      includeConvertibleBond: cfg.get<boolean>("ipoReminder.includeConvertibleBond", true),
-      includeHkShare: cfg.get<boolean>("ipoReminder.includeHkShare", true),
+      enabled: sanitizeBoolean(cfg.get<unknown>("ipoReminder.enabled"), true),
+      includeAShare: sanitizeBoolean(cfg.get<unknown>("ipoReminder.includeAShare"), true),
+      includeConvertibleBond: sanitizeBoolean(cfg.get<unknown>("ipoReminder.includeConvertibleBond"), true),
+      includeHkShare: sanitizeBoolean(cfg.get<unknown>("ipoReminder.includeHkShare"), true),
     },
 
     portfolio: {
       // 消毒：仅接受 "USD"，其余非法值一律回落 "CNY"（§5.2 外部输入校验）
       baseCurrency: cfg.get<string>("portfolio.baseCurrency") === "USD" ? "USD" : "CNY",
-      sidebarSummaryEnabled: cfg.get<boolean>("portfolio.sidebarSummaryEnabled", true),
+      sidebarSummaryEnabled: sanitizeBoolean(cfg.get<unknown>("portfolio.sidebarSummaryEnabled"), true),
     },
   };
 }
@@ -197,6 +207,7 @@ export function computeStatusBarEnabled(
 
 export {
   getWatchlistFingerprint,
+  getWatchlistContentFingerprint,
   sanitizeWatchlist,
   sanitizeAlerts,
   applyAlertRuleDelta,
@@ -245,7 +256,7 @@ export async function migrateLegacyBinanceGroup(context: vscode.ExtensionContext
     if (rawWatchlist && typeof rawWatchlist === "object" && !Array.isArray(rawWatchlist)) {
       const keys = Object.keys(rawWatchlist);
       if (keys.includes("Binance") && !keys.includes("加密货币")) {
-        const newWatchlist: Record<string, unknown> = {};
+        const newWatchlist: Record<string, unknown> = Object.create(null);
         for (const k of keys) {
           if (k === "Binance") {
             newWatchlist["加密货币"] = rawWatchlist[k];
@@ -260,10 +271,9 @@ export async function migrateLegacyBinanceGroup(context: vscode.ExtensionContext
     }
   } catch (err) {
     logger.error("[Migration] 迁移 Binance 分组失败:", err);
-  } finally {
-    // 锁定迁移标记，保障用户未来自定义改名的自由，绝不再重复干预
-    await context.globalState.update(MIGRATION_BINANCE_GROUP_KEY, true);
+    return migrated; // 失败不锁标记，下次激活重试
   }
+  await context.globalState.update(MIGRATION_BINANCE_GROUP_KEY, true);
   return migrated;
 }
 
@@ -307,9 +317,9 @@ export async function migrateLegacyColorScheme(context: vscode.ExtensionContext)
     }
   } catch (err) {
     logger.error("[Migration] 迁移老用户 colorScheme 失败:", err);
-  } finally {
-    await context.globalState.update(MIGRATION_COLOR_SCHEME_KEY, true);
+    return migrated;
   }
+  await context.globalState.update(MIGRATION_COLOR_SCHEME_KEY, true);
   return migrated;
 }
 
@@ -371,7 +381,8 @@ export function applyProxyToAllSections(cfg: MarketLensConfig, proxyUrl: string,
  * `computeStatusBarEnabled(explicit, anyTabs)` 计算，与 `readConfig()` 同源。
  */
 export function readExplicitStatusBarEnabled(): boolean | undefined {
-  return getConfiguration("marketlens").get<boolean>("statusBar.enabled");
+  const raw = getConfiguration("marketlens").get<unknown>("statusBar.enabled");
+  return raw === undefined ? undefined : sanitizeBoolean(raw, true);
 }
 
 /**
@@ -392,25 +403,44 @@ export function recomputeStatusBarEnabled(
   return enabled;
 }
 
-/**
- * 磁盘持久化：将代理端口与地址全量扇出写入 VS Code 全局配置（包括所有板块，彻底杜绝遗漏）
- */
+async function persistEntriesWithRollback(
+  cfg: vscode.WorkspaceConfiguration,
+  entries: [string, unknown][]
+): Promise<void> {
+  const target = getGlobalTarget();
+  const previous = entries.map(([key]) => cfg.inspect(key)?.globalValue);
+  const written: number[] = [];
+  try {
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i];
+      if (!entry) continue;
+      await cfg.update(entry[0], entry[1], target);
+      written.push(i);
+    }
+  } catch (err) {
+    for (const i of written.reverse()) {
+      try {
+        const entry = entries[i];
+        if (entry && cfg.inspect(entry[0])?.globalValue === entry[1]) {
+          await cfg.update(entry[0], previous[i], target);
+        }
+      } catch (rollbackErr) {
+        logger.warn("[config] 多键写入回滚失败", rollbackErr);
+      }
+    }
+    throw err;
+  }
+}
+
 export async function persistProxyToAllSections(
   cfg: vscode.WorkspaceConfiguration,
   proxyUrl: string,
   port?: number
 ): Promise<void> {
-  const target = getGlobalTarget();
-  const updates: Thenable<void>[] = [
-    cfg.update("proxyUrl", proxyUrl, target),
-  ];
-  if (port !== undefined && port >= 1 && port <= 65535) {
-    updates.push(cfg.update("proxyPort", port, target));
-  }
-  for (const section of MARKET_SECTIONS) {
-    updates.push(cfg.update(`${section}.proxyUrl`, proxyUrl, target));
-  }
-  await Promise.all(updates);
+  const entries: [string, unknown][] = [["proxyUrl", proxyUrl]];
+  if (port !== undefined && port >= 1 && port <= 65535) entries.push(["proxyPort", port]);
+  for (const section of MARKET_SECTIONS) entries.push([`${section}.proxyUrl`, proxyUrl]);
+  await persistEntriesWithRollback(cfg, entries);
 }
 
 /**
@@ -420,14 +450,9 @@ export async function persistStatusBarToAllSections(
   cfg: vscode.WorkspaceConfiguration,
   enabled: boolean
 ): Promise<void> {
-  const target = getGlobalTarget();
-  const updates: Thenable<void>[] = [
-    cfg.update("statusBar.enabled", enabled, target),
-  ];
-  for (const section of MARKET_SECTIONS) {
-    updates.push(cfg.update(`${section}.statusBar`, enabled, target));
-  }
-  await Promise.all(updates);
+  const entries: [string, unknown][] = [["statusBar.enabled", enabled]];
+  for (const section of MARKET_SECTIONS) entries.push([`${section}.statusBar`, enabled]);
+  await persistEntriesWithRollback(cfg, entries);
 }
 
 /**
@@ -444,20 +469,19 @@ export async function persistSectionStatusBarAndRecompute(
   sectionKey: string,
   value: boolean
 ): Promise<boolean> {
-  const target = getGlobalTarget();
-  const explicitMaster = cfg.get<boolean>("statusBar.enabled");
-  await cfg.update(sectionKey, value, target);
-  const anyActive = MARKET_SECTIONS.some((sec) => {
-    return `${sec}.statusBar` === sectionKey
+  const rawMaster = cfg.get<unknown>("statusBar.enabled");
+  const explicitMaster = rawMaster === undefined ? undefined : sanitizeBoolean(rawMaster, true);
+  const anyActive = MARKET_SECTIONS.some((sec) =>
+    `${sec}.statusBar` === sectionKey
       ? value
-      : (cfg.get<boolean>(`${sec}.statusBar`) ?? true);
-  });
+      : sanitizeBoolean(cfg.get<unknown>(`${sec}.statusBar`), true) !== false
+  );
   const nextMaster = value === true
     ? anyActive
     : computeStatusBarEnabled(explicitMaster, anyActive);
-  if (explicitMaster !== nextMaster) {
-    await cfg.update("statusBar.enabled", nextMaster, target);
-  }
+  const entries: [string, unknown][] = [[sectionKey, value]];
+  if (explicitMaster !== nextMaster) entries.push(["statusBar.enabled", nextMaster]);
+  await persistEntriesWithRollback(cfg, entries);
   return nextMaster;
 }
 

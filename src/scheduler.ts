@@ -5,8 +5,8 @@ import { WatchlistProvider, GroupItem } from "./ui/watchlistProvider.ts";
 import type { WatchlistTreeElement } from "./ui/watchlistProvider.ts";
 import { StatusBar } from "./ui/statusBar.ts";
 import type { MarketLensConfig, MarketItem, WatchlistConfig, AssetType, MarketSection, Market24hSection, MarketClosingSection, SectionToggleOptions } from "./types/index.ts";
-import { GLOBAL_STATE_QUOTE_CACHE_KEY, MARKET_SECTIONS, MARKET_24H_SECTIONS, isMarket24hSection } from "./types/index.ts";
-import { isFundGroupName, resolveGroupSection } from "./utils/sectionResolve.ts";
+import { GLOBAL_STATE_QUOTE_CACHE_KEY, MARKET_SECTIONS, MARKET_CLOSING_SECTIONS, MARKET_24H_SECTIONS, isMarket24hSection } from "./types/index.ts";
+import { isFundGroupName, resolveGroupSection, resolveItemSection } from "./utils/sectionResolve.ts";
 import { extractTargetsFromWatchlist } from "./utils/targetExtract.ts";
 import { extractStatusBarQuotes } from "./utils/statusBarQuotes.ts";
 import { pruneQuoteCache } from "./utils/quoteCache.ts";
@@ -14,7 +14,7 @@ import { extractHoldingQuotes } from "./utils/holdingQuotes.ts";
 import { normalizeSymbolKey } from "./utils/symbolIdentity.ts";
 import { logger, describeForLog } from "./utils/logger.ts";
 import { isAShareMarketOpen, isHKMarketOpen, isUSMarketOpen, evaluateAdaptiveThrottle, shouldSkipMarketPolling, isHolidayCalendarReliable } from "./utils/marketHours.ts";
-import { readConfig } from "./utils/config.ts";
+import { getWatchlistContentFingerprint, readConfig } from "./utils/config.ts";
 
 
 import { computePortfolioSummary, setLiveFxRates, type PortfolioSummary, type LiveFxRates } from "./utils/portfolio.ts";
@@ -67,7 +67,10 @@ export class RefreshScheduler implements vscode.Disposable {
   // 强制刷新意图的持久载体：在飞轮询期间收到强刷请求时置位，当前轮结束后由 finally 补跑。
   // 与「仅 300ms×2 的 retryTimer 窗口」不同，它不会因窗口耗尽而静默丢弃用户意图（P2-3）。
   private pendingForceRefresh = false;
+  private pendingForceCustomWatchlist: WatchlistConfig | undefined;
+  private readonly pendingGroupRefreshes = new Map<string, GroupItem>();
   private hasLoadedInitialQuotes = false;
+  private readonly loadedClosingSections = new Set<MarketClosingSection>();
   private isRefreshing = false;
   private persistTimer: ReturnType<typeof setTimeout> | undefined;
   /**
@@ -241,7 +244,7 @@ export class RefreshScheduler implements vscode.Disposable {
         : shouldSkipMarketPolling({
             stopOnMarketClosed: config[section]?.stopOnMarketClosed ?? true,
             isMarketOpen: CLOSING_SECTION_OPEN_CHECKERS[section](),
-            hasLoadedInitialQuotes: this.hasLoadedInitialQuotes,
+            hasLoadedInitialQuotes: this.loadedClosingSections.has(section as MarketClosingSection),
             forceAll,
             specificGroupName,
             holidayCalendarReliable,
@@ -251,11 +254,18 @@ export class RefreshScheduler implements vscode.Disposable {
     return extractTargetsFromWatchlist(config.watchlist, { enabled, skip, specificGroupName });
   }
 
+  private async pollTargets(config: MarketLensConfig, targets: ReturnType<typeof extractTargetsFromWatchlist>) {
+    const net = (section: MarketSection) => ({ mode: config[section].networkMode, proxyUrl: config[section].proxyUrl });
+    return this.marketManager.pollAll(targets, net("aShare"), net("hkStock"), net("usStock"), net("binance"), net("alpha"),
+      { mode: config.fund?.networkMode ?? "direct", proxyUrl: config.fund?.proxyUrl });
+  }
+
   public saveToQuoteCache(q: MarketItem, updateTimestamp: boolean = true): void {
-    if (!q) return;
-    if (updateTimestamp || !q.updateTime) {
-      q.updateTime = Date.now();
-    }
+    if (!q || typeof q.symbol !== "string") return;
+    const incoming = typeof q.updateTime === "number" && Number.isFinite(q.updateTime) && q.updateTime > 0 ? q.updateTime : undefined;
+    const existing = this.quoteCache.get(normalizeSymbolKey(q.symbol)) || this.quoteCache.get(q.symbol);
+    if (existing && typeof existing.updateTime === "number" && incoming !== undefined && existing.updateTime > incoming) return;
+    if (updateTimestamp && incoming === undefined) q.updateTime = Date.now();
     const normSym = normalizeSymbolKey(q.symbol);
     const normId = normalizeSymbolKey(q.id);
     if (normSym) this.quoteCache.set(normSym, q);
@@ -274,8 +284,12 @@ export class RefreshScheduler implements vscode.Disposable {
       if (!cached || typeof cached !== "object") return;
 
       let count = 0;
+      const now = Date.now();
       for (const item of Object.values(cached)) {
-        if (item && typeof item === "object" && typeof item.symbol === "string" && typeof item.price === "number") {
+        if (item && typeof item === "object" && typeof item.symbol === "string" && item.symbol.length <= 128 &&
+          typeof item.price === "number" && Number.isFinite(item.price) && item.price > 0 &&
+          typeof item.updateTime === "number" && Number.isFinite(item.updateTime) &&
+          item.updateTime <= now + 5 * 60 * 1000 && now - item.updateTime <= 30 * 24 * 60 * 60 * 1000) {
           // 恢复历史行情，保留其原始 updateTime（不虚伪刷新为当前时间）
           this.saveToQuoteCache(item, false);
           count++;
@@ -330,7 +344,7 @@ export class RefreshScheduler implements vscode.Disposable {
     try {
       const serialized: Record<string, MarketItem> = {};
       for (const quote of this.quoteCache.values()) {
-        if (quote && typeof quote.symbol === "string" && typeof quote.price === "number") {
+        if (quote && typeof quote.symbol === "string" && typeof quote.price === "number" && Number.isFinite(quote.price) && quote.price > 0) {
           const key = normalizeSymbolKey(quote.symbol) || quote.symbol;
           if (!serialized[key]) {
             serialized[key] = quote;
@@ -349,9 +363,24 @@ export class RefreshScheduler implements vscode.Disposable {
   public async fetchAndCacheSymbols(
     items: { symbol: string; type: AssetType; groupName: string }[]
   ): Promise<MarketItem[]> {
-    if (!items || items.length === 0) {
-      return [];
+    if (!items || items.length === 0 || this.disposed) return [];
+    const deadline = Date.now() + 15000;
+    while (this.isRefreshing && !this.disposed) {
+      if (Date.now() > deadline) { this.pendingForceRefresh = true; return []; }
+      await new Promise((resolve) => setTimeout(resolve, 50));
     }
+    if (this.disposed) return [];
+    this.isRefreshing = true;
+    try {
+      return await this.fetchAndCacheSymbolsLocked(items);
+    } finally {
+      this.finishRefreshCycle(true);
+    }
+  }
+
+  private async fetchAndCacheSymbolsLocked(
+    items: { symbol: string; type: AssetType; groupName: string }[]
+  ): Promise<MarketItem[]> {
     const config = readConfig();
     const targets = {
       funds: [] as string[],
@@ -363,6 +392,9 @@ export class RefreshScheduler implements vscode.Disposable {
     };
 
     for (const item of items) {
+      const section = resolveItemSection(item, item.groupName);
+      if (section && config[section]?.enabled === false) continue;
+      if (section && isMarket24hSection(section) && this.isProxySuspended(section)) continue;
       if (item.type === "A_SHARE") {
         if (isFundGroupName(item.groupName)) {
           targets.funds.push(item.symbol);
@@ -385,22 +417,11 @@ export class RefreshScheduler implements vscode.Disposable {
       // 避免「删标的后 10 分钟内重新添加 → 最长 10 分钟无行情、只能手动强刷」的静默卡死（P2-4）。
       this.marketManager.clearInvalidForSymbols(targets.cryptos, targets.bscTokens);
 
-      const { quotes } = await this.marketManager.pollAll(
-        targets,
-        { mode: config.aShare.networkMode, proxyUrl: config.aShare.proxyUrl },
-        { mode: config.hkStock.networkMode, proxyUrl: config.hkStock.proxyUrl },
-        { mode: config.usStock.networkMode, proxyUrl: config.usStock.proxyUrl },
-        { mode: config.binance.networkMode, proxyUrl: config.binance.proxyUrl },
-        { mode: config.alpha.networkMode, proxyUrl: config.alpha.proxyUrl },
-        { mode: config.fund?.networkMode ?? "direct", proxyUrl: config.fund?.proxyUrl }
-      );
+      const { quotes } = await this.pollTargets(config, targets);
 
-      for (const q of quotes) {
-        this.saveToQuoteCache(q);
-      }
-      if (quotes.length > 0) {
-        this.schedulePersistQuoteCache();
-      }
+      if (this.disposed) return [];
+      for (const q of quotes) this.saveToQuoteCache(q);
+      if (quotes.length > 0) this.schedulePersistQuoteCache();
       return quotes;
     } catch (err) {
       logger.error("[scheduler] fetchAndCacheSymbols 异常", err);
@@ -526,9 +547,8 @@ export class RefreshScheduler implements vscode.Disposable {
     // 调度执行，若把触发点放在早退之后，在线汇率将永不更新，总账会静默停在静态兜底。
     this.maybeRefreshFxRates();
     let config = readConfig();
-    if (customWatchlist) {
-      config.watchlist = customWatchlist;
-    }
+    const diskFingerprintAtStart = getWatchlistContentFingerprint(config.watchlist);
+    if (customWatchlist) config.watchlist = customWatchlist;
     // 资源节流控制：若状态栏未开启且侧边栏视图不可见，且非显式强制唤醒刷新，暂停后台打网
     const isStatusBarActive = config.statusBar?.enabled !== false;
     const isTreeViewActive = this.treeView.visible;
@@ -543,6 +563,7 @@ export class RefreshScheduler implements vscode.Disposable {
       // finally 补跑（P2-3）。retryTimer 仅作「尽早接管」的尽力而为，不再是意图的唯一载体。
       if (forceRefreshAll) {
         this.pendingForceRefresh = true;
+        if (customWatchlist) this.pendingForceCustomWatchlist = customWatchlist;
         if (this.retryCount < this.MAX_RETRY_COUNT && (!this.retryTimer || !this.retryIsForce)) {
           if (this.retryTimer) {
             clearTimeout(this.retryTimer);
@@ -566,21 +587,13 @@ export class RefreshScheduler implements vscode.Disposable {
     try {
       // 首次加载或明确要求强制刷新时，确保必定拉取并复位失效抑制黑名单
       // 当网络连续全失败 >= 3 次时，非显式强制刷新下不再强制 forceAll，允许休市市场跳过
-      const forceAll = forceRefreshAll || (!this.hasLoadedInitialQuotes && this.consecutiveNetworkFailures < 3);
+      const forceAll = forceRefreshAll;
       if (forceRefreshAll) {
         this.clearProxySuspensions();
         this.marketManager.clearInvalidCache();
       }
       const targets = this.extractTargets(config, undefined, forceAll);
-      const { quotes, failedTencentSections, failedCryptoSections } = await this.marketManager.pollAll(
-        targets,
-        { mode: config.aShare.networkMode, proxyUrl: config.aShare.proxyUrl },
-        { mode: config.hkStock.networkMode, proxyUrl: config.hkStock.proxyUrl },
-        { mode: config.usStock.networkMode, proxyUrl: config.usStock.proxyUrl },
-        { mode: config.binance.networkMode, proxyUrl: config.binance.proxyUrl },
-        { mode: config.alpha.networkMode, proxyUrl: config.alpha.proxyUrl },
-        { mode: config.fund?.networkMode ?? "direct", proxyUrl: config.fund?.proxyUrl }
-      );
+      const { quotes, failedTencentSections, failedCryptoSections } = await this.pollTargets(config, targets);
 
       if (this.disposed) {
         return;
@@ -588,7 +601,7 @@ export class RefreshScheduler implements vscode.Disposable {
 
       // await 期间落盘的热更新（板块开关/预警删改）立即生效，避免旧快照把 UI 闪回
       config = readConfig();
-      if (customWatchlist) {
+      if (customWatchlist && getWatchlistContentFingerprint(config.watchlist) === diskFingerprintAtStart) {
         config.watchlist = customWatchlist;
       }
 
@@ -680,10 +693,12 @@ export class RefreshScheduler implements vscode.Disposable {
         this.cryptoFailedSections = [];
       }
 
-      if (quotes.length > 0) {
-        this.consecutiveNetworkFailures = 0;
+      if (failedTencentSections.length > 0 || failedCryptoSections.length > 0) {
+        this.consecutiveNetworkFailures = Math.max(
+          this.consecutiveNetworkFailures + 1,
+          this.consecutiveTencentFailures, this.consecutiveCryptoFailures);
       } else if (hasAnyTargets) {
-        this.consecutiveNetworkFailures++;
+        this.consecutiveNetworkFailures = 0;
       }
 
       const isWatchlistCompletelyEmpty =
@@ -697,18 +712,19 @@ export class RefreshScheduler implements vscode.Disposable {
 
       // 行情变动与休市降频评估
       let hasPriceChanged = false;
-      if (!forceRefreshAll && this.hasLoadedInitialQuotes && quotes.length > 0) {
+      if (forceRefreshAll || !this.hasLoadedInitialQuotes) {
+        hasPriceChanged = true;
+      } else if (quotes.length > 0) {
         for (const q of quotes) {
           const cached = this.quoteCache.get(normalizeSymbolKey(q.symbol)) || this.quoteCache.get(q.symbol);
-          if (!cached || cached.price !== q.price) {
+          if (!cached || cached.price !== q.price || cached.changePercent !== q.changePercent ||
+              cached.change !== q.change || cached.open !== q.open || cached.high !== q.high ||
+              cached.low !== q.low || cached.volume !== q.volume || cached.turnover !== q.turnover) {
             hasPriceChanged = true;
             break;
           }
         }
-      } else if (!this.hasLoadedInitialQuotes) {
-        hasPriceChanged = true;
       }
-
       for (const q of quotes) {
         this.saveToQuoteCache(q);
       }
@@ -740,7 +756,19 @@ export class RefreshScheduler implements vscode.Disposable {
       this.alertManager.checkQuotes(quotes, config);
 
       const wasFirstLoad = !this.hasLoadedInitialQuotes;
-      if (quotes.length > 0 || this.hasLoadedInitialQuotes) {
+      const closingCounts: Record<MarketClosingSection, number> = {
+        fund: targets.funds.length, aShare: targets.aShares.length,
+        hkStock: targets.hkStocks.length, usStock: targets.usStocks.length,
+      };
+      const closingNames: Record<MarketClosingSection, string> = {
+        fund: "基金", aShare: "A股", hkStock: "港股", usStock: "美股",
+      };
+      for (const section of MARKET_CLOSING_SECTIONS) {
+        if (closingCounts[section] === 0 || !failedTencentSections.includes(closingNames[section])) {
+          this.loadedClosingSections.add(section);
+        }
+      }
+      if (this.loadedClosingSections.size >= MARKET_CLOSING_SECTIONS.length) {
         this.hasLoadedInitialQuotes = true;
       }
 
@@ -776,18 +804,8 @@ export class RefreshScheduler implements vscode.Disposable {
       return;
     }
     if (this.isRefreshing) {
-      // 若当前已有刷新在执行，复用 retryTimer 延迟 300ms 排队重试，避免静默丢弃用户操作
-      if (!this.retryTimer && this.retryCount < this.MAX_RETRY_COUNT) {
-        this.retryCount++;
-        this.retryIsForce = false;
-        logger.info(`分组 ${describeForLog(group.groupName)} 刷新遇到并发冲突，已加入重试队列 (第 ${this.retryCount} 次)`);
-        this.retryTimer = setTimeout(() => {
-          this.retryTimer = undefined;
-          void this.refreshGroup(group);
-        }, this.RETRY_DELAY_MS);
-      } else {
-        logger.info(`分组 ${describeForLog(group.groupName)} 刷新跳过：当前已有刷新与重试队列在执行中`);
-      }
+      this.pendingGroupRefreshes.set(group.groupName, group);
+      logger.info(`分组 ${describeForLog(group.groupName)} 刷新已排队，当前轮结束后执行`);
       return;
     }
     this.retryCount = 0;
@@ -807,15 +825,7 @@ export class RefreshScheduler implements vscode.Disposable {
       }
 
       const targets = this.extractTargets(config, group.groupName, true);
-      const { quotes, failedCryptoSections } = await this.marketManager.pollAll(
-        targets,
-        { mode: config.aShare.networkMode, proxyUrl: config.aShare.proxyUrl },
-        { mode: config.hkStock.networkMode, proxyUrl: config.hkStock.proxyUrl },
-        { mode: config.usStock.networkMode, proxyUrl: config.usStock.proxyUrl },
-        { mode: config.binance.networkMode, proxyUrl: config.binance.proxyUrl },
-        { mode: config.alpha.networkMode, proxyUrl: config.alpha.proxyUrl },
-        { mode: config.fund?.networkMode ?? "direct", proxyUrl: config.fund?.proxyUrl }
-      );
+      const { quotes, failedCryptoSections } = await this.pollTargets(config, targets);
 
       if (this.disposed) {
         return;
@@ -848,7 +858,7 @@ export class RefreshScheduler implements vscode.Disposable {
             const proxyTarget = rawProxyTarget.includes("@") ? stripProxyCredentials(rawProxyTarget) : rawProxyTarget;
             if (!isDisplayMasked(this.statusBar.isBossKeyActive(), Boolean(this.statusBar.isMaskModeActive?.()))) {
               void vscode.window.showWarningMessage(
-                `[MarketLens] ${group.groupName} 代理仍不可达（当前配置: ${proxyTarget}），已继续暂停自动轮询。请确认代理软件已启动。`
+                `[MarketLens] ${group.groupName} 行情通道不可达（当前配置: ${proxyTarget}），已继续暂停自动轮询。可能是代理未启动，或当前节点地区被上游拦截（如币安 451），请确认代理与节点。`
               );
             }
           }
@@ -892,23 +902,32 @@ export class RefreshScheduler implements vscode.Disposable {
    */
   private finishRefreshCycle(onlyScheduleIfTimerMissing: boolean): void {
     this.isRefreshing = false;
+    if (this.disposed) {
+      this.pendingForceRefresh = false;
+      this.pendingForceCustomWatchlist = undefined;
+      this.pendingGroupRefreshes.clear();
+      return;
+    }
+    if (this.paused) return;
     if (this.pendingForceRefresh) {
       this.pendingForceRefresh = false;
-      // 只回收强制刷新的重试定时器：分组刷新排的重试（retryIsForce=false）必须保留，
-      // 否则用户点击的分组刷新会被一次并发强刷静默吞掉。
+      const custom = this.pendingForceCustomWatchlist;
+      this.pendingForceCustomWatchlist = undefined;
       if (this.retryTimer !== undefined && this.retryIsForce) {
         clearTimeout(this.retryTimer);
         this.retryTimer = undefined;
         this.retryIsForce = false;
       }
-      if (!this.disposed && !this.paused) {
-        this.runRefresh(true);
-      }
+      this.runRefresh(true, custom);
       return;
     }
-    if (!this.disposed && !this.paused && (!onlyScheduleIfTimerMissing || this.timer === undefined)) {
-      this.scheduleNextTick();
+    const nextGroup = this.pendingGroupRefreshes.values().next().value as GroupItem | undefined;
+    if (nextGroup) {
+      this.pendingGroupRefreshes.delete(nextGroup.groupName);
+      void this.refreshGroup(nextGroup).catch((err) => logger.error("排队分组刷新异常", err));
+      return;
     }
+    if (!onlyScheduleIfTimerMissing || this.timer === undefined) this.scheduleNextTick();
   }
 
   /**
@@ -971,8 +990,14 @@ export class RefreshScheduler implements vscode.Disposable {
   public start(): void {
     // 与 dispose() 对称：允许「停用后重新启用」的合法路径撤销终止标志
     this.disposed = false;
+    const hadPending = this.pendingForceRefresh || this.pendingGroupRefreshes.size > 0;
     this.stop();
     this.paused = false;
+    if (hadPending) {
+      this.pendingForceRefresh = false;
+      this.pendingForceCustomWatchlist = undefined;
+      this.pendingGroupRefreshes.clear();
+    }
     this.consecutiveUnchangedCount = 0;
     this.isThrottled = false;
     this.consecutiveNetworkFailures = 0;
@@ -992,7 +1017,6 @@ export class RefreshScheduler implements vscode.Disposable {
     }
     this.retryCount = 0;
     this.retryIsForce = false;
-    this.pendingForceRefresh = false;
     this.paused = true;
     this.isThrottled = false;
     this.consecutiveUnchangedCount = 0;

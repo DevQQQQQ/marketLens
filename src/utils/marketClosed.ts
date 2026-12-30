@@ -42,10 +42,10 @@ export function isItemMarketClosed(
   groupName: string = "",
   now: Date = new Date()
 ): boolean {
-  if (isFundGroupName(groupName)) {
+  const assetType = resolveItemAssetType(item, groupName);
+  if (isFundGroupName(groupName) && (assetType === "A_SHARE" || assetType === undefined)) {
     return !isAShareMarketOpen(now);
   }
-  const assetType = resolveItemAssetType(item, groupName);
   if (!assetType) {
     return false;
   }

@@ -33,6 +33,10 @@ tsconfig.test.json
 tsconfig.electron.json
 
 .CHANGELOG.full.bak
+README.md
+README.pkg.md
 README.en.md
 pnpm-lock.yaml
+pnpm-workspace.yaml
 .nvmrc
+.npmrc

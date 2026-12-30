@@ -130,7 +130,7 @@ void test("smartNetworkGet - 核心网络调度、直连模式、代理回退与
       "所有端口失败必须阻止直连"
     );
 
-    // 冷却期内再次请求必须立即拦截
+    // 显式自定义代理失败不得写全局冷却熔断误伤其他代理：再次请求仍走同一通用拒绝
     await assert.rejects(
       async () => {
         await smartNetworkGet("http://example.com/dead2", {
@@ -138,9 +138,10 @@ void test("smartNetworkGet - 核心网络调度、直连模式、代理回退与
           proxyUrl: "http://127.0.0.1:9999",
         });
       },
-      /端口探测处于冷却中/,
-      "熔断冷却期内必须拒绝重试"
+      /\[MarketLens\] 代理连接失败。已阻止直连。/,
+      "显式自定义代理失败后再次请求必须仍为通用拒绝，不得被全局冷却拦截"
     );
+    assert.strictEqual(getProxyStatus().inCooldown, false, "显式自定义代理失败不得进入全局冷却");
 
     // 6. Gzip 压缩响应与重定向能力回归
     setCustomHttpExecutor(async (opts) => {
@@ -466,7 +467,7 @@ void test("parseProxy - URL 不含认证信息时 auth 必须为 undefined", () 
   assert.strictEqual(res.auth, undefined);
 });
 
-void test("parseProxy - 异常输入必须安全 fallback 到默认本地代理", () => {
+void test("parseProxy - 空输入 fallback 默认本地代理，显式非法输入必须抛错不得静默改道", () => {
   // 该用例验证「无可用代理配置时回退默认本地代理」，必须隔离宿主环境变量与探测缓存：
   // validateAndNormalizeProxyUrl("") 会读取 HTTP(S)_PROXY/ALL_PROXY 与 cachedWorkingPort，
   // 开发者本机或 CI 若注入了代理环境变量，结果会随环境漂移（如 127.0.0.1:6783）。
@@ -479,18 +480,15 @@ void test("parseProxy - 异常输入必须安全 fallback 到默认本地代理"
   resetProxyCache();
 
   try {
-    // new URL() 会对非法 URL 抛 TypeError（如含控制字符、null 字节等）
-    const edgeCases = [
-      "",
-      "not a url at all",
-      "http://",
-    ];
-    for (const bad of edgeCases) {
-      const res = parseProxy(bad);
-      assert.strictEqual(res.host, "127.0.0.1", `parseProxy(${JSON.stringify(bad)}) 必须 fallback 到 127.0.0.1`);
-      assert.strictEqual(res.port, 10808, `parseProxy(${JSON.stringify(bad)}) 必须 fallback 到默认端口`);
-      assert.strictEqual(res.protocol, "http");
-      assert.strictEqual(res.auth, undefined);
+    // 空串表示「未配置」，仍走缓存/系统/默认本地代理
+    const res = parseProxy("");
+    assert.strictEqual(res.host, "127.0.0.1", "parseProxy(\"\") 必须 fallback 到 127.0.0.1");
+    assert.strictEqual(res.port, 10808, "parseProxy(\"\") 必须 fallback 到默认端口");
+    assert.strictEqual(res.protocol, "http");
+    assert.strictEqual(res.auth, undefined);
+    // 显式非法代理必须明确抛错，绝不静默改道默认端口（审计 P1）
+    for (const bad of ["not a url at all", "http://", "ftp://127.0.0.1:21", "http://127.0.0.1:99999"]) {
+      assert.throws(() => parseProxy(bad), Error, `parseProxy(${JSON.stringify(bad)}) 必须抛错`);
     }
   } finally {
     for (const key of proxyEnvKeys) {

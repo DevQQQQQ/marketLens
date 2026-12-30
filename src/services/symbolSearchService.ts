@@ -22,8 +22,11 @@ export const TENCENT_SMARTBOX_URL = "https://smartbox.gtimg.cn/s3/";
 interface CacheEntry {
   timestamp: number;
   items: SearchResultItem[];
+  ttlMs: number;
 }
 const SEARCH_CACHE_TTL_MS = 60 * 1000;
+// 空结果只短暂缓存：避免上游瞬时无结果被 60s 锁死，也避免重复空搜打满接口
+const SEARCH_EMPTY_CACHE_TTL_MS = 5 * 1000;
 const MAX_SEARCH_CACHE_SIZE = 200;
 /** 搜索服务运行时状态：集中管理模块级可变缓存，便于统一重置与测试隔离。 */
 interface SymbolSearchRuntimeState {
@@ -106,7 +109,14 @@ export function parseSmartboxResponse(rawText: string): SearchResultItem[] {
         type: "A_SHARE",
         pinyin: pinyin !== "*" ? pinyin : undefined,
         defaultGroup: isFund ? SECTION_DEFAULT_GROUP_NAMES.fund : SECTION_DEFAULT_GROUP_NAMES.aShare,
-        hint: isFund ? `场内基金/ETF (${fullSymbol})` : `A股 (${fullSymbol})`,
+        // 指数（ZS）/债券（ZQ）与普通 A 股同属 A_SHARE 报价通道，但提示须如实区分
+        hint: isFund
+          ? `场内基金/ETF (${fullSymbol})`
+          : rawType === "ZS"
+            ? `指数 (${fullSymbol})`
+            : rawType === "ZQ"
+              ? `债券 (${fullSymbol})`
+              : `A股 (${fullSymbol})`,
       });
       continue;
     }
@@ -125,7 +135,7 @@ export function parseSmartboxResponse(rawText: string): SearchResultItem[] {
         type: "HK_STOCK",
         pinyin: pinyin !== "*" ? pinyin : undefined,
         defaultGroup: SECTION_DEFAULT_GROUP_NAMES.hkStock,
-        hint: `港股 (${fullSymbol})`,
+        hint: rawType === "ZS" ? `港股指数 (${fullSymbol})` : `港股 (${fullSymbol})`,
       });
       continue;
     }
@@ -143,11 +153,22 @@ export function parseSmartboxResponse(rawText: string): SearchResultItem[] {
         type: "US_STOCK",
         pinyin: pinyin !== "*" ? pinyin : undefined,
         defaultGroup: SECTION_DEFAULT_GROUP_NAMES.usStock,
-        hint: `美股 (${ticker})`,
+        hint: rawType === "ZS" ? `美股指数 (${ticker})` : `美股 (${ticker})`,
       });
       continue;
     }
   }
+
+  // 去重：同 type+symbol 只保留首条（上游偶有重复条目）
+  const seenKeys = new Set<string>();
+  const deduped = results.filter((r) => {
+    const key = `${r.type}:${r.symbol}`;
+    if (seenKeys.has(key)) return false;
+    seenKeys.add(key);
+    return true;
+  });
+  results.length = 0;
+  results.push(...deduped);
 
   // 市场权重重排：A股/基金 (0) > 港股 (1) > 美股 (2)
   // 确保同名跨市场（如“中国银行”）优先呈现 A 股主板，避免误选美股 ADR
@@ -168,36 +189,55 @@ export function parseSmartboxResponse(rawText: string): SearchResultItem[] {
  * Binance 与 DEX Alpha 维持原有的代码/币对/合约直接输入方式，不接入此处的联想检索
  * 内部自持 60s TTL 缓存与防抖支持
  */
-export async function searchSymbols(
+export interface SearchSymbolsResult {
+  items: SearchResultItem[];
+  // 抓取/配置错误信息；无结果但请求成功时缺省，用于区分「错误」与「无匹配」
+  error?: string;
+}
+
+// 代理地址指纹：只入哈希不入明文，避免含凭据的 proxyUrl 驻留缓存键
+function proxyFingerprint(proxyUrl: string | undefined): string {
+  if (!proxyUrl) return "-";
+  let h = 5381;
+  for (let i = 0; i < proxyUrl.length; i++) {
+    h = ((h << 5) + h + proxyUrl.charCodeAt(i)) >>> 0;
+  }
+  return h.toString(36);
+}
+
+export async function searchSymbolsWithStatus(
   query: string,
   customNetworkOpts?: { mode?: "direct" | "proxy"; proxyUrl?: string }
-): Promise<SearchResultItem[]> {
+): Promise<SearchSymbolsResult> {
   const trimmed = query.trim();
   if (!trimmed) {
-    return [];
+    return { items: [] };
   }
 
   // 明确排除链上 DEX 合约地址或显式加密货币币对（如 BTCUSDT），避免浪费腾讯股票接口请求
   if (isContractAddress(trimmed) || /^[a-zA-Z0-9]+(?:USDT|USDC|FDUSD)$/i.test(trimmed)) {
-    return [];
-  }
-
-  const cacheKey = trimmed.toLowerCase();
-  const cached = state.searchCache.get(cacheKey);
-  if (cached && Date.now() - cached.timestamp < SEARCH_CACHE_TTL_MS) {
-    return cached.items;
+    return { items: [] };
   }
 
   const url = `${TENCENT_SMARTBOX_URL}?t=all&q=${encodeURIComponent(trimmed)}`;
 
   try {
     // 组装出网参数，优先遵循 A股 板块网络设置（Smartbox 位于腾讯国内域名）；
-    // readConfig 置于 try 内：配置读取异常时搜索优雅降级为空结果，而非向调用方 reject
+    // readConfig 置于 try 内：配置读取异常时以 error 状态返回，而非向调用方 reject
     const config = readConfig();
     const netOpts: { mode: "direct" | "proxy"; proxyUrl?: string } = {
       mode: customNetworkOpts?.mode ?? config.aShare?.networkMode ?? "direct",
       ...(customNetworkOpts?.proxyUrl || config.aShare?.proxyUrl ? { proxyUrl: customNetworkOpts?.proxyUrl || config.aShare?.proxyUrl } : {}),
     };
+
+    // 缓存键纳入网络配置：切换直连/代理或更换代理后不得命中旧出口的结果；
+    // proxyUrl 只以哈希指纹入键，明文凭据不驻留。
+    const cacheKey =
+      `${trimmed.toLowerCase()}|${netOpts.mode}|${netOpts.mode === "proxy" ? proxyFingerprint(netOpts.proxyUrl) : "-"}`;
+    const cached = state.searchCache.get(cacheKey);
+    if (cached && Date.now() - cached.timestamp < cached.ttlMs) {
+      return { items: cached.items };
+    }
 
     const res = await smartNetworkGet<ArrayBuffer>(url, netOpts, {
       responseType: "arraybuffer",
@@ -216,21 +256,32 @@ export async function searchSymbols(
 
     const items = parseSmartboxResponse(rawText);
 
-    // 写入内存短期缓存
+    // 写入内存短期缓存（空结果短 TTL，见 SEARCH_EMPTY_CACHE_TTL_MS）
     if (state.searchCache.size >= MAX_SEARCH_CACHE_SIZE) {
-      // 清除最老的一半条目
       const keys = Array.from(state.searchCache.keys());
       for (let i = 0; i < Math.floor(keys.length / 2); i++) {
         const k = keys[i];
         if (k) state.searchCache.delete(k);
       }
     }
-    state.searchCache.set(cacheKey, { timestamp: Date.now(), items });
+    state.searchCache.set(cacheKey, {
+      timestamp: Date.now(),
+      items,
+      ttlMs: items.length > 0 ? SEARCH_CACHE_TTL_MS : SEARCH_EMPTY_CACHE_TTL_MS,
+    });
 
-    return items;
+    return { items };
   } catch (err: unknown) {
-    // 用户搜索词属于外部输入，不得原样进 OutputChannel（showLogs 是官方反馈渠道，贴 issue 即外发）
-    logger.debug(`[symbolSearchService] search failed for query ${describeForLog(trimmed)}:`, err);
-    return [];
+    // 错误不写缓存、不与无结果混淆：warn 级别记录并以 error 状态返回。
+    // 用户搜索词属于外部输入，不得原样进 OutputChannel。
+    logger.warn(`[symbolSearchService] search failed for query ${describeForLog(trimmed)}:`, err);
+    return { items: [], error: String((err as Error)?.message || err) };
   }
+}
+
+export async function searchSymbols(
+  query: string,
+  customNetworkOpts?: { mode?: "direct" | "proxy"; proxyUrl?: string }
+): Promise<SearchResultItem[]> {
+  return (await searchSymbolsWithStatus(query, customNetworkOpts)).items;
 }

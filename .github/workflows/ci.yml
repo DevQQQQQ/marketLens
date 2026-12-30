@@ -6,6 +6,16 @@ on:
   pull_request:
     branches: [ main, dev ]
 
+# 最小权限：CI 只读仓库，不需要写 token。
+permissions:
+  contents: read
+
+# 同一分支/PR 的旧跑次在新提交到达时取消，避免排队浪费与结果互相覆盖；
+# main/dev 的 push 跑次不取消，保证每个提交都有完整结论。
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   ci:
     name: Lint, Test & Build
@@ -13,13 +23,13 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      # 与本地门禁运行时同源：版本由仓库根 .nvmrc 单一维护（当前 26.15.0，自带 npm 11.21.3）。
+      # 与本地门禁运行时同源：版本由仓库根 .nvmrc 单一维护（当前 26.15.1，自带 npm 11.21.3）。
       # setup-node 的 node-version-file 只支持 nvm 格式（纯版本号），.nvmrc 必须保持单行 `x.y.z`。
       # 本地 `nvm use`（Windows nvm-windows 不自动读 .nvmrc）与 CI 都读同一份文件；升级时只改 .nvmrc。
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version-file: .nvmrc
           cache: 'npm'
@@ -38,10 +48,11 @@ jobs:
       - name: Verify version & docs sync
         run: npm run sync-version:check
 
-      # 只扫生产依赖。devDependencies 里的 @vscode/vsce / eslint / cross-spawn 等
-      # 来自工具链自身（打包、lint），在运行时不加载，CI 会被它们的 CVE 噪声永久挡住。
+      # 全量审计（含 devDependencies）：生产依赖为 0，只扫 --omit=dev 是恒过空转。
+      # 锁文件 resolved 指向 npmmirror（不支持 audit 端点），故显式指定官方 registry；
+      # audit 只把依赖树发给官方 registry，不带凭据。
       - name: Security audit (npm audit)
-        run: npm audit --audit-level=high --omit=dev
+        run: npm audit --audit-level=high --registry=https://registry.npmjs.org/
 
       - name: Run unit tests & coverage report
         run: npm run test:coverage
@@ -49,11 +60,14 @@ jobs:
       - name: Build extension
         run: npm run build
 
+      # CI 打包走 package:ci：CHANGELOG 按最近 3 版切片 → vsce 打包（极简占位 README）→ check-vsix，
+      # 结束后无条件还原 CHANGELOG.md；不触发 prepackage 的 sync-version --clean-all（避免删包/改写文档），
+      # 产物体积口径与发版包一致。
       - name: Verify package (.vsix)
-        run: npm run package
+        run: npm run package:ci
 
       - name: Upload VSIX package
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: marketlens-vsix
           path: "*.vsix"
@@ -61,32 +75,35 @@ jobs:
 
   # 真实宿主冒烟测试：在官方 VS Code (Electron) 里激活扩展并执行最小命令链路。
   # mock 测试覆盖逻辑分支，但 TreeView 折叠 / 状态栏 / Webview 转义 / 老板键等强宿主特性
-  # 只有真实 Electron 宿主才能暴露 API 差异（见 docs/项目全面体检报告.md 演进规划）。
+  # 只有真实 Electron 宿主才能暴露 API 差异（演进规划见本地个人体检报告，docs/ 不进仓库）。
   test-electron:
-    name: Electron smoke (${{ matrix.os }})
+    name: Electron smoke (${{ matrix.os }} / VS Code ${{ matrix.vscode-version }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
+        # 双宿主覆盖：stable（最新）+ 最低承诺版（engines.vscode ^1.85.0 的 1.85.0）。
+        # 避免"只在最新版冒烟、最低承诺版从未被真实宿主加载"的测试盲区。
+        vscode-version: [stable, "1.85.0"]
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       # 缓存真实宿主 VS Code 下载产物（@vscode/test-electron 默认落在 .vscode-test）。
-      # 该目录里是 VS Code (Electron) 本体，其版本由 @vscode/test-electron 决定，
-      # 与 Node 运行时版本无关，故 key 只绑定 OS + 锁文件哈希，不绑定 Node 版本。
+      # 该目录里是 VS Code (Electron) 本体，其版本由 matrix.vscode-version 决定，
+      # 故 key 绑定 OS + VS Code 版本 + 锁文件哈希，不绑定 Node 版本。
       # 命中后 @vscode/test-electron 会校验已下载 VS Code 版本，不符则自动重新下载。
       # 前缀 vscode-test-v1 供将来手动失效（如切换下载源或 VS Code 大版本）。
       - name: Cache VS Code (electron)
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: .vscode-test
-          key: vscode-test-v1-${{ matrix.os }}-${{ hashFiles('package-lock.json') }}
+          key: vscode-test-v1-${{ matrix.os }}-${{ matrix.vscode-version }}-${{ hashFiles('package-lock.json') }}
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version-file: .nvmrc
           cache: 'npm'
@@ -94,13 +111,17 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      # TEST_VSCODE_VERSION 被 test-electron/runTest.ts 读取，决定下载哪个 VS Code 版本冒烟。
       # Linux 无显示服务器，必须用 xvfb 提供虚拟显示才能拉起 Electron GUI。
       # Windows/macOS 的 runner 自带显示能力，无需 xvfb。
       - name: Run electron smoke tests (Linux via xvfb)
         if: runner.os == 'Linux'
+        env:
+          TEST_VSCODE_VERSION: ${{ matrix.vscode-version }}
         run: xvfb-run -a npm run test:electron
 
       - name: Run electron smoke tests (Windows/macOS)
         if: runner.os != 'Linux'
+        env:
+          TEST_VSCODE_VERSION: ${{ matrix.vscode-version }}
         run: npm run test:electron
-

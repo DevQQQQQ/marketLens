@@ -57,7 +57,7 @@ void test("OPT-2 getZonedTimeParts/getZonedDateString - 同一分钟命中缓存
   assert.strictEqual(p1.totalMinutes, 10 * 60);
 
   const p2 = getZonedTimeParts(beijingFormatter, new Date("2026-11-23T02:00:50Z"));
-  assert.strictEqual(p1, p2, "同一 UTC 分钟内必须复用同一缓存结果对象");
+  assert.deepStrictEqual(p1, p2, "同一 UTC 分钟内缓存结果必须一致（返回副本防外部篡改）");
 
   const p3 = getZonedTimeParts(beijingFormatter, new Date("2026-11-23T02:01:00Z"));
   assert.notStrictEqual(p1, p3, "跨分钟必须重算");
@@ -213,7 +213,7 @@ void test("OPT-8 parseTickerItem - BTC/ETH 计价对如实标注，稳定币与�
   assert.strictEqual(svc.parseTickerItem(mk("BTCETH")).currency, "ETH");
   assert.strictEqual(svc.parseTickerItem(mk("BTCUSDT")).currency, "USDT");
   assert.strictEqual(svc.parseTickerItem(mk("BTCUSDC")).currency, "USDT");
-  assert.strictEqual(svc.parseTickerItem(mk("FOOBAR")).currency, "USDT", "未识别后缀沿用 U 本位口径");
+  assert.strictEqual(svc.parseTickerItem(mk("FOOBAR")).currency, undefined, "未识别后缀不得冒充 USDT");
 });
 
 void test("OPT-8 BTC/ETH 计价持仓保留原生桶但不折算进基准总账（无法币汇率依据）", () => {
@@ -226,9 +226,9 @@ void test("OPT-8 BTC/ETH 计价持仓保留原生桶但不折算进基准总账�
   assert.ok(summary.byCurrency["BTC"], "原生 BTC 桶必须保留供对账展示");
   assert.ok(Math.abs(summary.byCurrency["BTC"]!.marketVal - 0.1) < 1e-9);
   assert.strictEqual(summary.total.marketVal, 1000, "基准总账只含可法币折算持仓");
-  assert.strictEqual(summary.total.count, 1);
+  assert.strictEqual(summary.total.count, 2);
   assert.strictEqual(summary.bySection["binance"]!.marketVal, 0);
-  assert.strictEqual(summary.bySection["binance"]!.count, 0);
+  assert.strictEqual(summary.bySection["binance"]!.count, 1);
   assert.strictEqual(summary.holdingsCount, 2, "有效持仓计数仍含 BTC 计价标的");
 
   assert.strictEqual(toBaseCurrency(100, "BTC", "CNY"), 0);
@@ -263,6 +263,7 @@ const ashareExecutor = (sectors: ReturnType<typeof makeSector>[]) => async (opts
   if (url.includes("clist")) return ok({ data: { diff: sectors } });
   if (url.includes("getTopicZTPool")) return ok({ data: { tc: 5 } });
   if (url.includes("getTopicDTPool")) return ok({ data: { tc: 2 } });
+  if (url.includes("gtimg")) return ok(new TextEncoder().encode("").buffer);
   return ok({});
 };
 

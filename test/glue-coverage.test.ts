@@ -218,6 +218,11 @@ void test("commands/index.ts - 命令分支全覆盖（行情中心、今日预�
 
     // 节点命令在老板键下的拦截守卫（pinToTop / removeItem / setAlert / setHolding）
     await vscode.commands.executeCommand("marketlens.toggleBossKey");
+    // 本用例上文把脱敏快照源改成了静态桩，覆盖了 activate 注入的真实来源
+    // （statusBar 老板键/maskMode）。走 isMasked() 的命令（addCommonIndices /
+    // checkTodayIpo）读的是快照源，必须与真实老板键同步，否则测的是桩脱钩
+    // 而非守卫本身；生产路径下快照源由 extension.ts 绑定真实状态。
+    setMaskSnapshotSource(() => ({ bossKeyActive: true, maskMode: false }));
     const beforeGuard = getCalls().length;
     for (const id of [
       "marketlens.pinToTop",
@@ -238,6 +243,7 @@ void test("commands/index.ts - 命令分支全覆盖（行情中心、今日预�
       "老板键激活期间节点命令与回显类命令必须保持完全静默"
     );
     await vscode.commands.executeCommand("marketlens.toggleBossKey");
+    setMaskSnapshotSource(() => ({ bossKeyActive: false, maskMode: false }));
 
     // refreshGroup 传入真实 GroupItem 节点
     const groupNode = new GroupItem("A股", [stockNode]);

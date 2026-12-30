@@ -77,7 +77,7 @@
   "command.checkTodayIpo": "MarketLens: 查看今日申购与打新日历",
   "command.toggleStatusBarItem": "MarketLens: 在状态栏显示 / 隐藏此标的",
   "command.setAlias": "MarketLens: 设置标的展示简称 / 别名...",
-  "command.showPortfolioSummary": "查看持仓总资产总账 (Alt+P)",
+  "command.showPortfolioSummary": "查看持仓总资产总账 (Ctrl+Alt+P / Cmd+Alt+P)",
   "configuration.statusBar.compact.description": "【通用设置】状态栏紧凑模式：省略实时现价，仅展示标的名称与涨跌幅，大幅节省状态栏空间",
   "configuration.ipoReminder.enabled.description": "是否开启交易日今日打新与申购提醒（09:15~15:00 期间触发）。",
   "configuration.ipoReminder.includeAShare.description": "是否包含 A 股新股申购提醒。",

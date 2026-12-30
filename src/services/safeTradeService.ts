@@ -7,23 +7,62 @@ import { mapWithConcurrency, DEFAULT_CONCURRENCY_LIMIT } from "../utils/concurre
 import { InvalidSymbolCache } from "../utils/invalidSymbolCache.ts";
 
 export interface SafeTradeTickerFields {
-  buy?: string;
-  sell?: string;
-  low?: string;
-  high?: string;
-  open?: string;
-  last?: string;
-  vol?: string;
-  volume?: string;
-  amount?: string;
-  price_change_percent?: string;
+  buy?: string | number;
+  sell?: string | number;
+  low?: string | number;
+  high?: string | number;
+  open?: string | number;
+  last?: string | number;
+  vol?: string | number;
+  volume?: string | number;
+  amount?: string | number;
+  // 上游有时返回 number 而非 string，解析层必须容忍，禁止直接 .replace 抛错
+  price_change_percent?: string | number;
+  id?: string;
+  name?: string;
 }
 
 export interface SafeTradeTickerResponse extends SafeTradeTickerFields {
-  at?: number;
-  id?: string;
-  name?: string;
+  at?: number | string;
   ticker?: SafeTradeTickerFields;
+}
+
+// 计价资产后缀（小写、按长度降序）：显示名拆分与 currency 识别共用
+const QUOTE_ASSETS = [
+  "fdusd", "usdt", "usdc", "busd", "tusd",
+  "doge", "try", "eur", "gbp", "jpy", "aud", "brl", "ars", "mxn", "zar",
+  "pln", "uah", "ngn", "idr", "php", "vnd", "cad", "chf", "hkd", "twd",
+  "thb", "nzd", "sek", "nok", "dkk", "czk", "huf", "ron", "cop", "pen",
+  "clp", "kes", "rub", "inr", "btc", "eth", "bnb", "sol", "xrp", "dai", "usd",
+] as const;
+
+const STABLE_QUOTES: ReadonlySet<string> = new Set(["usdt", "usdc", "fdusd", "busd", "tusd", "dai"]);
+
+// 严格全串数值解析：容忍 string|number 与百分号后缀，拒绝 "12abc"、NaN、Infinity
+function strictNum(v: unknown): number | undefined {
+  if (typeof v === "number") return Number.isFinite(v) ? v : undefined;
+  if (typeof v !== "string") return undefined;
+  let t = v.trim();
+  if (t.endsWith("%")) t = t.slice(0, -1).trim();
+  if (!/^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$/.test(t)) return undefined;
+  const n = Number(t);
+  return Number.isFinite(n) ? n : undefined;
+}
+
+function posNum(v: unknown): number | undefined {
+  const n = strictNum(v);
+  return n !== undefined && n > 0 ? n : undefined;
+}
+
+function nonNegNum(v: unknown): number | undefined {
+  const n = strictNum(v);
+  return n !== undefined && n >= 0 ? n : undefined;
+}
+
+function httpStatus(err: unknown): number | undefined {
+  const e = err as { response?: { status?: unknown }; status?: unknown } | null | undefined;
+  const st = e?.response?.status ?? e?.status;
+  return typeof st === "number" && Number.isFinite(st) ? st : undefined;
 }
 
 /** fetchQuotes 的结果：行情 + 本次调用是否发生网络/代理级失败（区别于 400/404 的失效标的） */
@@ -68,8 +107,7 @@ export class SafeTradeService {
   }
 
   public formatDisplayName(market: string): string {
-    const quotes = ["usdt", "usdc", "btc", "eth"];
-    for (const q of quotes) {
+    for (const q of QUOTE_ASSETS) {
       if (market.endsWith(q) && market.length > q.length) {
         const base = market.slice(0, -q.length).toUpperCase();
         return `${base}/${q.toUpperCase()}`;
@@ -80,32 +118,49 @@ export class SafeTradeService {
 
   public parseTicker(rawSymbol: string, market: string, data: SafeTradeTickerResponse): MarketItem | null {
     if (!data || typeof data !== "object") return null;
-    // SafeTrade /api/v2/trade/public/tickers/:market 直接返回扁平字段，同时兼容旧版 { at, ticker } 嵌套结构
+    // SafeTrade 直接返回扁平字段，同时兼容旧版 { at, ticker } 嵌套结构
     const t = data.ticker ?? data;
-    const lastPrice = parseFloat(t.last ?? "");
-    if (!Number.isFinite(lastPrice) || lastPrice <= 0) return null;
+    if (!t || typeof t !== "object") return null;
 
-    const rawHigh = parseFloat(t.high ?? "");
-    const rawLow = parseFloat(t.low ?? "");
-    const rawOpen = parseFloat(t.open ?? "");
-    const rawVol = parseFloat(t.volume ?? t.vol ?? "");
-    const rawAmount = parseFloat(t.amount ?? "");
-    const high = Number.isFinite(rawHigh) ? rawHigh : undefined;
-    const low = Number.isFinite(rawLow) ? rawLow : undefined;
-    const open = Number.isFinite(rawOpen) ? rawOpen : undefined;
-    const volume = Number.isFinite(rawVol) ? rawVol : undefined;
-    const turnover = Number.isFinite(rawAmount) ? rawAmount : undefined;
-
-    let changePercent = 0;
-    if (t.price_change_percent) {
-      const cleanPercent = t.price_change_percent.replace("%", "").trim();
-      const parsedPct = parseFloat(cleanPercent);
-      changePercent = Number.isFinite(parsedPct) ? parsedPct : 0;
+    // 身份核对：返回的 id 若存在必须与请求 market 归一后一致，串话数据拒绝入账；
+    // name 仅当呈交易对形态（归一后以已知计价后缀结尾）时核对，纯展示名（如币种全称）不误杀。
+    for (const idCandidate of [data.id, t.id]) {
+      if (typeof idCandidate === "string" && idCandidate.trim()) {
+        if (this.normalizeSymbol(idCandidate) !== market) return null;
+      }
+    }
+    for (const nameCandidate of [data.name, t.name]) {
+      if (typeof nameCandidate === "string" && nameCandidate.trim()) {
+        const norm = this.normalizeSymbol(nameCandidate);
+        const pairLike = QUOTE_ASSETS.some((q) => norm.endsWith(q) && norm.length > q.length);
+        if (pairLike && norm !== market) return null;
+      }
     }
 
-    // 涨跌额推算：若存在有效涨跌幅且昨收不为0
+    const lastPrice = posNum(t.last);
+    if (lastPrice === undefined) return null;
+
+    // high/low/open 负数或非有限按缺失；vol/amount 负数或非有限按缺失
+    const high = posNum(t.high);
+    const low = posNum(t.low);
+    const open = posNum(t.open);
+    const volume = nonNegNum(t.volume ?? t.vol);
+    const turnover = nonNegNum(t.amount);
+
+    // price_change_percent 可能是 number：严格解析，禁止 .replace 抛错；
+    // 极端值（<=-100）与正价格矛盾，视为脏数据，改由 open 推导或收敛为 0，
+    // 防止 prev 推导出现负数/无穷。
+    let changePercent = strictNum(t.price_change_percent);
+    if (changePercent !== undefined && changePercent <= -100) changePercent = undefined;
     let change = 0;
-    if (lastPrice > 0 && changePercent !== 0) {
+    if (changePercent === undefined) {
+      if (open !== undefined) {
+        changePercent = ((lastPrice - open) / open) * 100;
+        change = lastPrice - open;
+      } else {
+        changePercent = 0;
+      }
+    } else if (changePercent !== 0) {
       const prevPrice = lastPrice / (1 + changePercent / 100);
       if (Number.isFinite(prevPrice) && prevPrice > 0) {
         change = lastPrice - prevPrice;
@@ -113,12 +168,26 @@ export class SafeTradeService {
     }
 
     const name = (typeof data.name === "string" && data.name.trim()) ? data.name.trim() : this.formatDisplayName(market);
-    const updateTime = data.at ? data.at * 1000 : Date.now();
 
-    const upper = market.toUpperCase();
-    let currency: MarketItem["currency"] = "USDT";
-    if (upper.endsWith("BTC")) currency = "BTC";
-    else if (upper.endsWith("ETH")) currency = "ETH";
+    // at 时间戳校验：容忍秒/毫秒；未来（超 5 分钟容差）、过旧（超 24h）或非有限一律不用，
+    // updateTime 如实缺失，禁止用 Date.now() 冒充刚更新。
+    let updateTime: number | undefined = undefined;
+    const atRaw = strictNum(data.at);
+    if (atRaw !== undefined && atRaw > 0) {
+      const atMs = atRaw > 1e12 ? atRaw : atRaw * 1000;
+      const now = Date.now();
+      if (atMs <= now + 5 * 60 * 1000 && atMs >= now - 24 * 60 * 60 * 1000) {
+        updateTime = atMs;
+      }
+    }
+
+    // currency：稳定币计价按 U 本位，BTC/ETH 如实标注，其他计价或未知后缀一律 undefined
+    const quote = QUOTE_ASSETS.find((q) => market.endsWith(q) && market.length > q.length);
+    const currency: MarketItem["currency"] =
+      quote === "btc" ? "BTC"
+      : quote === "eth" ? "ETH"
+      : quote !== undefined && STABLE_QUOTES.has(quote) ? "USDT"
+      : undefined;
 
     const standardSymbol = rawSymbol.toLowerCase().startsWith("safetrade:")
       ? `safetrade:${market}`
@@ -172,18 +241,24 @@ export class SafeTradeService {
         },
       });
 
+      const item = this.parseTicker(symbol, market, resp.data);
+      if (!item) {
+        // 200 但无有效 last 或身份不符：计失败（连续达阈值进 TTL 抑制），
+        // 不是网络错误，也绝不能 clearSuppression 把坏标的当成功清零。
+        this.suppression.incrementFailure(market);
+        return { item: null, networkError: false };
+      }
       this.suppression.clearSuppression([market]);
-      return { item: this.parseTicker(symbol, market, resp.data), networkError: false };
+      return { item, networkError: false };
     } catch (err: unknown) {
-      const errObj = err as { response?: { status?: number }; message?: string } | null;
-      const status = errObj?.response?.status;
+      const status = httpStatus(err);
       if (status === 404 || status === 400) {
         this.suppression.markInvalid(market);
         return { item: null, networkError: false };
       }
-      // 非 400/404：属于网络/代理/超时级别故障，与「标的失效」是两回事，
-      // 必须单独上报，否则批量返回空数组时调用方无法区分「全下架」和「断网」。
-      this.suppression.incrementFailure(market);
+      // 429/5xx/网络/代理错误：不计失效、不 incrementFailure，仅上报网络错误。
+      // 429 尊重 Retry-After 的方式是不重试（批量场景避免长睡），下轮轮询恢复。
+      const errObj = err as { message?: string } | null;
       logger.debug(`[SafeTradeService] 获取 ${describeForLog(symbol)} 失败:`, errObj?.message || err);
       return { item: null, networkError: true };
     }

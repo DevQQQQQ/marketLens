@@ -10,7 +10,7 @@ export interface ParsedItemInput {
   type: "A_SHARE" | "HK_STOCK" | "US_STOCK" | "CRYPTO" | "ALPHA_TOKEN";
   defaultGroup: string;
   hint: string;
-  alternativeGroup?: string;
+  alternativeGroup?: string | undefined;
   alternativeType?: "A_SHARE" | "HK_STOCK" | "US_STOCK" | "CRYPTO" | "ALPHA_TOKEN";
 }
 
@@ -37,7 +37,7 @@ export function extractContractAddressFromUrl(input: string): string | null {
   // 2. 匹配常见 DEX/区块链浏览器中的 Solana Base58 地址 (32~44位)
   // 格式如 /solana/<address>, /coin/<address>, /pools/<address>, /token/<address>, /account/<address>
   const solanaMatch = trimmed.match(
-    /(?:dexscreener\.com\/[^\/]+\/|pump\.fun\/(?:coin\/)?|geckoterminal\.com\/[^\/]+\/pools\/|birdeye\.so\/token\/|gmgn\.ai\/[^\/]+\/token\/|solscan\.io\/(?:token|account)\/)([1-9A-HJ-NP-Za-km-z]{32,44})/i
+    /(?:dexscreener\.com\/[^\/]+\/|pump\.fun\/(?:coin\/)?|geckoterminal\.com\/[^\/]+\/pools\/|birdeye\.so\/token\/|gmgn\.ai\/[^\/]+\/token\/|solscan\.io\/(?:token|account)\/)([1-9A-HJ-NP-Za-km-z]{32,44})(?![1-9A-HJ-NP-Za-km-z])/i
   );
   if (solanaMatch) {
     return solanaMatch[1] ?? null;
@@ -62,7 +62,7 @@ export function validateAndParseInput(input: string): { error?: string; parsed?:
   }
 
   // SafeTrade 网页 URL（如 https://safetrade.com/exchange/PEARL-USDT 或 /trade/pearlusdt）
-  const safeTradeUrlMatch = trimmed.match(/safetrade\.com\/(?:exchange|trade)\/([a-zA-Z0-9_\-]+)/i);
+  const safeTradeUrlMatch = trimmed.match(/^https?:\/\/(?:www\.)?safetrade\.com\/(?:exchange|trade)\/([a-zA-Z0-9_\-]+)(?:[\/?#]|$)/i);
   if (safeTradeUrlMatch && safeTradeUrlMatch[1]) {
     const market = safeTradeUrlMatch[1].toLowerCase().replace(/[\-_]/g, "");
     return {
@@ -108,8 +108,11 @@ export function validateAndParseInput(input: string): { error?: string; parsed?:
   }
 
   // 2. 港股代码校验（支持 5 位纯数字如 00700，或 hk00700 / r_hk00700）
-  const hkExplicitMatch = trimmed.match(/^(?:r_)?hk(\d{1,5})$/i);
+  const hkExplicitMatch = trimmed.match(/^(?:r_)?hk0*(\d{1,5})$/i);
   if (hkExplicitMatch && hkExplicitMatch[1]) {
+    if (/^0+$/.test(hkExplicitMatch[1])) {
+      return { error: "港股代码不能为 0，请输入有效代码（如 hk00700）" };
+    }
     const code = hkExplicitMatch[1].padStart(5, "0");
     return {
       parsed: {
@@ -121,6 +124,9 @@ export function validateAndParseInput(input: string): { error?: string; parsed?:
     };
   }
   if (/^\d{5}$/.test(trimmed)) {
+    if (/^0+$/.test(trimmed)) {
+      return { error: "港股代码不能为 0，请输入有效代码（如 00700）" };
+    }
     return {
       parsed: {
         symbol: `hk${trimmed}`,
@@ -148,8 +154,9 @@ export function validateAndParseInput(input: string): { error?: string; parsed?:
       parsed: {
         symbol: fullSymbol,
         type: "A_SHARE",
-        defaultGroup: SECTION_DEFAULT_GROUP_NAMES.aShare,
+        defaultGroup: isFund ? SECTION_DEFAULT_GROUP_NAMES.fund : SECTION_DEFAULT_GROUP_NAMES.aShare,
         hint: isFund ? `场内基金/ETF (${fullSymbol})` : `A股代码 (${fullSymbol})`,
+        alternativeGroup: isFund ? SECTION_DEFAULT_GROUP_NAMES.aShare : undefined,
       },
     };
   }
@@ -157,6 +164,10 @@ export function validateAndParseInput(input: string): { error?: string; parsed?:
   // 4. 美股指数（如 .IXIC, .DJI）
   if (trimmed.startsWith(".")) {
     const sym = trimmed.toUpperCase();
+    const KNOWN_US_INDICES = new Set([".IXIC", ".DJI", ".INX", ".NDX", ".SPX", ".RUT", ".VIX"]);
+    if (!KNOWN_US_INDICES.has(sym)) {
+      return { error: `不支持的美股指数代码 ${sym}，仅支持 .IXIC / .DJI / .INX / .NDX / .SPX / .RUT / .VIX` };
+    }
     return {
       parsed: {
         symbol: sym,
@@ -264,6 +275,9 @@ export function validateAndParseInput(input: string): { error?: string; parsed?:
       };
     }
 
+    if (!/^[A-Z]{1,5}$/.test(cleanUpper)) {
+      return { error: "⚠️ 格式不合法！美股代码为 1~5 位字母（如 AAPL），币对如 BTCUSDT，链上合约请粘贴完整地址" };
+    }
     return {
       parsed: {
         symbol: cleanUpper,

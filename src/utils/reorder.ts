@@ -5,6 +5,7 @@ import { isSameSymbol } from "./symbolIdentity.ts";
 export interface ReorderItemDescriptor {
   sourceGroup: string;
   sourceSymbol: string;
+  sourceIndex?: number;
 }
 
 /**
@@ -73,11 +74,17 @@ export function batchReorderWatchlist<T extends { symbol?: string } = WatchConfi
     const groupList = updated[sourceGroup];
     if (!groupList) continue;
 
-    const idx = groupList.findIndex(
-      (it) =>
-        isSameSymbol(it?.symbol || "", sourceSymbol) ||
-        it?.symbol?.toLowerCase() === sourceSymbol.toLowerCase()
-    );
+    let idx = -1;
+    if (descriptor.sourceIndex !== undefined && groupList[descriptor.sourceIndex] &&
+        (isSameSymbol(groupList[descriptor.sourceIndex]?.symbol || "", sourceSymbol) ||
+         groupList[descriptor.sourceIndex]?.symbol?.toLowerCase() === sourceSymbol.toLowerCase())) {
+      idx = descriptor.sourceIndex;
+    } else {
+      idx = groupList.findIndex(
+        (it) => isSameSymbol(it?.symbol || "", sourceSymbol) ||
+          it?.symbol?.toLowerCase() === sourceSymbol.toLowerCase()
+      );
+    }
     if (idx !== -1) {
       const [removed] = groupList.splice(idx, 1);
       extractedItems.push(removed!);

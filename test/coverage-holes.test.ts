@@ -54,24 +54,34 @@ function stopServer(server: http.Server): Promise<void> {
   });
 }
 
-void test("testLocalPort - 2xx/407 判活，5xx 与无响应超时判死", async () => {
+void test("testLocalPort - CONNECT 200/407 判活，普通 HTTP 服务与 5xx/超时判死", async () => {
   let code = 200;
   let hang = false;
+  // 普通 HTTP 请求一律回 200：严格探活不得把任意本地 HTTP 服务认作代理（审计 P3）
   const server = http.createServer((_req, res) => {
-    if (hang) return; // 挂起不响应，触发 PORT_PROBE_TIMEOUT_MS 超时分支
-    res.writeHead(code, { "Content-Type": "text/plain" });
+    res.writeHead(200, { "Content-Type": "text/plain" });
     res.end("x");
+  });
+  const connectSockets = new Set<Duplex>();
+  server.on("connect", (_req, socket) => {
+    connectSockets.add(socket);
+    socket.on("close", () => connectSockets.delete(socket));
+    if (hang) return; // 挂起不响应，触发 PORT_PROBE_TIMEOUT_MS 超时分支
+    socket.write(`HTTP/1.1 ${code} X\r\n\r\n`);
+    socket.end();
   });
   const port = await startServer(server);
   try {
-    assert.strictEqual(await testLocalPort(port), true, "200 必须判活");
+    assert.strictEqual(await testLocalPort(port), true, "CONNECT 200 必须判活");
     code = 407;
-    assert.strictEqual(await testLocalPort(port), true, "407（代理要求认证）必须判活");
+    assert.strictEqual(await testLocalPort(port), true, "CONNECT 407（代理要求认证）必须判活");
     code = 500;
-    assert.strictEqual(await testLocalPort(port), false, "500 必须判死");
+    assert.strictEqual(await testLocalPort(port), false, "CONNECT 500 必须判死（普通 HTTP 200 不得冒充代理）");
     hang = true;
     assert.strictEqual(await testLocalPort(port), false, "无响应必须在探测超时后返回 false");
   } finally {
+    // CONNECT 隧道 socket 已从 HTTP server 脱离，closeAllConnections 关不掉挂起的那条
+    for (const socket of connectSockets) socket.destroy();
     await stopServer(server);
   }
 });
@@ -81,6 +91,11 @@ void test("detectAvailablePort - 系统代理命中、缓存复用与非本地�
   const server = http.createServer((_req, res) => {
     res.writeHead(200);
     res.end("ok");
+  });
+  // 严格探活走 CONNECT：模拟真实代理对隧道请求回 200
+  server.on("connect", (_req, socket) => {
+    socket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+    socket.end();
   });
   const port = await startServer(server);
   try {
@@ -355,13 +370,19 @@ void test("getSettingsWebviewHtml - 全字段反向数据与空默认数据双�
 
   const htmlInverse = getSettingsWebviewHtml("nonceA", "1.4.6", "https://file.vscode", inverse as any);
   const htmlDefault = getSettingsWebviewHtml("nonceB", "1.4.6");
+  // inverse 含 maskMode: true，属脱敏态：watchlist/alerts/真实代理端口按最小数据
+  // 契约不得下发；同一份数据关掉 maskMode 后才应完整渲染，两侧都要断言。
+  const htmlUnmasked = getSettingsWebviewHtml("nonceC", "1.4.6", "https://file.vscode", { ...inverse, maskMode: false } as any);
 
   assert.ok(htmlInverse.includes("<!DOCTYPE html"), "反向数据必须渲染出完整 HTML");
   assert.ok(htmlDefault.includes("<!DOCTYPE html"), "空数据必须渲染出完整 HTML");
   assert.ok(htmlInverse.includes("script-src 'nonce-nonceA'"), "反向数据 CSP nonce 必须注入");
   assert.ok(htmlDefault.includes("script-src 'nonce-nonceB'"), "默认数据 CSP nonce 必须注入");
-  assert.ok(htmlInverse.includes("7890"), "反向数据 proxyPort 必须进入渲染结果");
+  assert.ok(htmlUnmasked.includes('id="globalProxyPort" value="7890"'), "非脱敏反向数据 proxyPort 必须进入渲染结果");
+  assert.ok(htmlInverse.includes('id="globalProxyPort" value="10808"'), "脱敏态 proxyPort 必须收敛为默认端口，不得下发真实代理端口");
   assert.ok(htmlDefault.includes("10808"), "默认数据必须回落默认代理端口 10808");
-  assert.ok(htmlInverse.includes("贵州茅台"), "反向数据 watchlist 标的名必须进入渲染结果");
+  assert.ok(!htmlInverse.includes("贵州茅台"), "maskMode 反向数据 watchlist 标的名不得进入 Webview 镜像（脱敏最小数据）");
+  assert.ok(!htmlInverse.includes("sh600519"), "maskMode 反向数据 watchlist/alerts 标的代码不得进入 Webview 镜像");
+  assert.ok(htmlUnmasked.includes("贵州茅台"), "非脱敏反向数据 watchlist 标的名必须进入渲染结果");
   assert.ok(htmlInverse.includes("greenUpRedDown"), "反向数据 colorScheme 必须进入渲染结果");
 });
